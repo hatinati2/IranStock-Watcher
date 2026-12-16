@@ -58,7 +58,7 @@ DEFAULTS = {
     "telegram_api_hash": "",
 }
 
-app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
+app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"), static_url_path=PANEL_PATH + "/static")
 app.secret_key = SESSION_SECRET
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
