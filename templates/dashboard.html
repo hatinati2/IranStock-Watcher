@@ -193,8 +193,11 @@
               <input name="telegram_token" type="password" value="{{ settings.telegram_token }}" autocomplete="off">
               <label>Chat ID شخصی</label>
               <input name="telegram_chat_id" value="{{ settings.telegram_chat_id }}">
-              <label>آیدی کانال (اختیاری)</label>
-              <input name="telegram_channel_id" value="{{ settings.telegram_channel_id }}" placeholder="@MyStockChannel یا -100...">
+              <label>کانال پیام‌های ناظر TSETMC</label>
+              <input name="telegram_tsetmc_channel_id" value="{{ settings.telegram_tsetmc_channel_id }}" placeholder="@TSETMC_Channel یا -100...">
+              <label>کانال اطلاعیه‌های کدال</label>
+              <input name="telegram_codal_channel_id" value="{{ settings.telegram_codal_channel_id }}" placeholder="@Codal_Channel یا -100...">
+              <p class="note">پیام‌های ناظر فقط به کانال اول و اطلاعیه‌های کدال فقط به کانال دوم ارسال می‌شوند. چت شخصی، در صورت تنظیم، هر دو نوع پیام را دریافت می‌کند.</p>
               <label>لینک پراکسی یا کانفیگ</label>
               <textarea name="telegram_proxy" rows="3" placeholder="socks5://... یا vless://... یا hysteria2://... یا لینک t.me/proxy">{{ settings.telegram_proxy }}</textarea>
               <div class="two-col">
