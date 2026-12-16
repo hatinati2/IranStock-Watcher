@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>دیده‌بان بورس ایران</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">IRAN STOCK WATCHER</div>
+        <h1>دیده‌بان بورس ایران</h1>
+        <p class="muted">پایش پیام ناظر TSETMC و اطلاعیه‌های کدال</p>
+      </div>
+      <form method="post" action="{{ url_for('panel.logout') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="ghost" type="submit">خروج</button>
+      </form>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <section class="status-grid">
+      <div class="stat-card">
+        <span class="stat-label">وضعیت پایش</span>
+        <strong id="run-state" class="{{ 'ok' if running else 'muted' }}">{{ 'در حال اجرا' if running else 'متوقف' }}</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">نمادهای انتخاب‌شده</span>
+        <strong>{{ watchlist|length }}</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">اعلان‌های در صف</span>
+        <strong id="pending-count">{{ pending_count }}</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">آدرس پنل</span>
+        <strong class="url-small">HTTP · :{{ request.environ.get('SERVER_PORT', '') }}{{ panel_path }}</strong>
+      </div>
+    </section>
+
+    <section class="action-bar">
+      <form method="post" action="{{ url_for('panel.start_monitor') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="primary" type="submit">▶ شروع پایش</button>
+      </form>
+      <form method="post" action="{{ url_for('panel.stop_monitor') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="danger" type="submit">■ توقف پایش</button>
+      </form>
+      <span class="hint">پایش کدال با فاصله مستقل انجام می‌شود.</span>
+    </section>
+
+    <div class="layout">
+      <main class="main-column">
+        <details class="panel" open>
+          <summary>جست‌وجو و افزودن نماد</summary>
+          <div class="panel-body">
+            <label for="symbol-query">نام یا نماد را جست‌وجو کن</label>
+            <div class="search-row">
+              <input id="symbol-query" type="search" placeholder="مثلاً وبملت، خودرو، وگردش">
+              <button type="button" class="secondary" id="search-button">جست‌وجو</button>
+            </div>
+            <div id="search-results" class="search-results"></div>
+            <div class="divider"></div>
+            <div class="section-title">فهرست نمادهای تحت پایش</div>
+            {% if watchlist %}
+              <div class="watchlist">
+                {% for item in watchlist %}
+                  <div class="watch-item">
+                    <div>
+                      <strong>{{ item.symbol }}</strong>
+                      <span class="muted">{{ item.name }}</span>
+                      <small>{{ item.flow }}</small>
+                    </div>
+                    <form method="post" action="{{ url_for('panel.watchlist_delete') }}">
+                      <input type="hidden" name="csrf" value="{{ csrf }}">
+                      <input type="hidden" name="ins_code" value="{{ item.ins_code }}">
+                      <button class="icon-button" title="حذف نماد" type="submit">×</button>
+                    </form>
+                  </div>
+                {% endfor %}
+              </div>
+            {% else %}
+              <p class="empty">هنوز نمادی انتخاب نشده است.</p>
+            {% endif %}
+          </div>
+        </details>
+
+        <details class="panel" open>
+          <summary>پیام‌ها و اطلاعیه‌های دریافت‌شده</summary>
+          <div class="panel-body">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>زمان شمسی</th><th>منبع</th><th>نماد</th><th>عنوان</th><th>وضعیت ارسال</th></tr></thead>
+                <tbody id="messages-body">
+                {% for item in messages %}
+                  <tr>
+                    <td class="nowrap">{{ item.published_at }}</td>
+                    <td><span class="source {{ item.source }}">{{ 'کدال' if item.source == 'codal' else 'پیام ناظر' }}</span></td>
+                    <td><strong>{{ item.symbol }}</strong></td>
+                    <td class="title-cell">
+                      {% if item.url %}<a href="{{ item.url }}" target="_blank" rel="noopener">{{ item.title }}</a>{% else %}{{ item.title }}{% endif %}
+                      {% if item.body %}<small>{{ item.body }}</small>{% endif %}
+                    </td>
+                    <td><span class="delivery-status">{{ item.delivery_status }}</span></td>
+                  </tr>
+                {% else %}
+                  <tr><td colspan="5" class="empty">هنوز گزارشی دریافت نشده است.</td></tr>
+                {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </main>
+
+      <aside class="side-column">
+        <details class="panel">
+          <summary>تنظیمات پایش و تاریخ شروع</summary>
+          <div class="panel-body">
+            <form method="post" action="{{ url_for('panel.update_settings') }}" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label>تاریخ شروع شمسی</label>
+              <input name="start_date" value="{{ settings.start_date }}" placeholder="۱۴۰۵/۰۹/۲۵" required>
+              <div class="two-col">
+                <div><label>فاصله TSETMC (ثانیه)</label><input name="poll_interval" type="number" min="20" max="600" value="{{ settings.poll_interval }}"></div>
+                <div><label>فاصله کدال (ثانیه)</label><input name="codal_interval" type="number" min="60" max="1800" value="{{ settings.codal_interval }}"></div>
+              </div>
+              <label class="check-line"><input type="checkbox" name="send_history" {% if settings.send_history == '1' %}checked{% endif %}> ارسال سوابق TSETMC از تاریخ انتخابی</label>
+              <label class="check-line"><input type="checkbox" name="codal_enabled" {% if settings.codal_enabled == '1' %}checked{% endif %}> پایش کدال برای نمادهای انتخاب‌شده</label>
+              <label>فقط شامل کلمات (اختیاری)</label>
+              <input name="include_keywords" value="{{ settings.include_keywords }}" placeholder="افشا، افزایش سرمایه">
+              <label>نادیده گرفتن کلمات (اختیاری)</label>
+              <input name="exclude_keywords" value="{{ settings.exclude_keywords }}" placeholder="اصلاحیه">
+              <button class="primary full" type="submit">ذخیره تنظیمات پایش</button>
+            </form>
+            <form method="post" action="{{ url_for('panel.test_codal') }}" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="secondary full" type="submit">آزمایش دریافت کدال</button>
+            </form>
+          </div>
+        </details>
+
+        <details class="panel">
+          <summary>تلگرام و پروکسی</summary>
+          <div class="panel-body">
+            <form method="post" action="{{ url_for('panel.update_settings') }}" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="start_date" value="{{ settings.start_date }}">
+              <input type="hidden" name="poll_interval" value="{{ settings.poll_interval }}">
+              <input type="hidden" name="codal_interval" value="{{ settings.codal_interval }}">
+              {% if settings.codal_enabled == '1' %}<input type="hidden" name="codal_enabled" value="on">{% endif %}
+              {% if settings.send_history == '1' %}<input type="hidden" name="send_history" value="on">{% endif %}
+              <input type="hidden" name="include_keywords" value="{{ settings.include_keywords }}">
+              <input type="hidden" name="exclude_keywords" value="{{ settings.exclude_keywords }}">
+              <label>توکن ربات تلگرام</label>
+              <input name="telegram_token" type="password" value="{{ settings.telegram_token }}" autocomplete="off">
+              <label>Chat ID شخصی</label>
+              <input name="telegram_chat_id" value="{{ settings.telegram_chat_id }}">
+              <label>آیدی کانال (اختیاری)</label>
+              <input name="telegram_channel_id" value="{{ settings.telegram_channel_id }}" placeholder="@MyStockChannel یا -100...">
+              <label>لینک پراکسی یا کانفیگ</label>
+              <textarea name="telegram_proxy" rows="3" placeholder="socks5://... یا vless://... یا hysteria2://... یا لینک t.me/proxy">{{ settings.telegram_proxy }}</textarea>
+              <div class="two-col">
+                <div><label>API ID (فقط MTProxy)</label><input name="telegram_api_id" value="{{ settings.telegram_api_id }}"></div>
+                <div><label>API Hash (فقط MTProxy)</label><input name="telegram_api_hash" type="password" value="{{ settings.telegram_api_hash }}" autocomplete="off"></div>
+              </div>
+              <button class="primary full" type="submit">ذخیره تنظیمات تلگرام</button>
+            </form>
+            <form method="post" action="{{ url_for('panel.test_telegram') }}" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="secondary full" type="submit">آزمایش ارسال تلگرام</button>
+            </form>
+            <p class="note">برای VLESS و Hysteria2 باید sing-box روی سرور نصب باشد. MTProxy مستقیم از مسیر MTProto به API ID و API Hash نیاز دارد.</p>
+          </div>
+        </details>
+
+        <details class="panel">
+          <summary>وضعیت سرویس و خطاها</summary>
+          <div class="panel-body diagnostics">
+            <div><span>آخرین دریافت TSETMC</span><strong id="tsetmc-last">-</strong></div>
+            <div><span>آخرین دریافت کدال</span><strong id="codal-last">-</strong></div>
+            <div><span>خطای TSETMC</span><strong id="tsetmc-error">-</strong></div>
+            <div><span>خطای کدال</span><strong id="codal-error">-</strong></div>
+            <div><span>خطای تلگرام</span><strong id="telegram-error">-</strong></div>
+          </div>
+        </details>
+      </aside>
+    </div>
+    <footer>IranStock Watcher · پنل HTTP · داده‌ها روی همین سرور ذخیره می‌شوند</footer>
+  </div>
+  <script>
+    const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
+    const panelBase = {{ panel_path|tojson }};
+    const searchInput = document.getElementById('symbol-query');
+    const resultBox = document.getElementById('search-results');
+    async function runSearch() {
+      const q = searchInput.value.trim();
+      if (q.length < 2) { resultBox.innerHTML = ''; return; }
+      resultBox.textContent = 'در حال جست‌وجو...';
+      try {
+        const response = await fetch(panelBase + '/api/symbol-search?q=' + encodeURIComponent(q));
+        const rows = await response.json();
+        resultBox.innerHTML = '';
+        if (!Array.isArray(rows)) { resultBox.textContent = rows.error || 'خطا در جست‌وجو'; return; }
+        if (!rows.length) { resultBox.textContent = 'نمادی پیدا نشد.'; return; }
+        rows.forEach(row => {
+          const form = document.createElement('form');
+          form.method = 'post'; form.action = panelBase + '/watchlist/add'; form.className = 'result-item';
+          const fields = {csrf: csrfToken, ins_code: row.ins_code, symbol: row.symbol, name: row.name, flow: row.flow};
+          Object.entries(fields).forEach(([name, value]) => {
+            const input = document.createElement('input'); input.type = 'hidden'; input.name = name; input.value = value || ''; form.appendChild(input);
+          });
+          const label = document.createElement('span');
+          label.textContent = row.symbol + ' — ' + row.name + ' · ' + row.flow;
+          const button = document.createElement('button'); button.type = 'submit'; button.className = 'small primary'; button.textContent = 'افزودن';
+          form.append(label, button); resultBox.appendChild(form);
+        });
+      } catch (e) { resultBox.textContent = 'خطا در ارتباط با TSETMC: ' + e; }
+    }
+    document.getElementById('search-button').addEventListener('click', runSearch);
+    searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runSearch(); } });
+    async function refreshStatus() {
+      try {
+        const response = await fetch(panelBase + '/api/status');
+        const s = await response.json();
+        const run = document.getElementById('run-state');
+        run.textContent = s.running ? 'در حال اجرا' : 'متوقف';
+        run.className = s.running ? 'ok' : 'muted';
+        document.getElementById('pending-count').textContent = s.pending;
+        document.getElementById('tsetmc-last').textContent = s.tsetmc_last_ok || '-';
+        document.getElementById('codal-last').textContent = s.codal_last_ok || '-';
+        document.getElementById('tsetmc-error').textContent = s.tsetmc_error || '-';
+        document.getElementById('codal-error').textContent = s.codal_error || '-';
+        document.getElementById('telegram-error').textContent = s.telegram_error || '-';
+      } catch (_) {}
+    }
+    async function refreshMessages() {
+      try {
+        const response = await fetch(panelBase + '/api/messages');
+        const rows = await response.json();
+        const body = document.getElementById('messages-body');
+        body.innerHTML = '';
+        if (!rows.length) {
+          const tr = document.createElement('tr'); const td = document.createElement('td');
+          td.colSpan = 5; td.className = 'empty'; td.textContent = 'هنوز گزارشی دریافت نشده است.';
+          tr.appendChild(td); body.appendChild(tr); return;
+        }
+        rows.forEach(item => {
+          const tr = document.createElement('tr');
+          [item.published_at, item.source === 'codal' ? 'کدال' : 'پیام ناظر', item.symbol, item.title, item.delivery_status].forEach((value, index) => {
+            const td = document.createElement('td'); td.textContent = value || '-';
+            if (index === 0) td.className = 'nowrap';
+            if (index === 3) {
+              td.className = 'title-cell';
+              if (item.url) {
+                const a = document.createElement('a'); a.href = item.url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = value || '-';
+                td.textContent = ''; td.appendChild(a);
+              }
+            }
+            tr.appendChild(td);
+          });
+          body.appendChild(tr);
+        });
+      } catch (_) {}
+    }
+    refreshStatus();
+    setInterval(refreshStatus, 5000);
+    setInterval(refreshMessages, 10000);
+  </script>
+</body>
+</html>
