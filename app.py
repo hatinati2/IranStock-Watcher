@@ -948,28 +948,34 @@ def pending_count():
 @login_required
 def update_settings():
     try:
-        parse_jalali(request.form.get("start_date", ""))
-        values = {
-            "start_date": request.form.get("start_date", "").strip(),
-            "poll_interval": str(max(20, min(600, int(request.form.get("poll_interval", "45"))))),
-            "codal_interval": str(max(60, min(1800, int(request.form.get("codal_interval", "120"))))),
-            "codal_enabled": "1" if request.form.get("codal_enabled") == "on" else "0",
-            "send_history": "1" if request.form.get("send_history") == "on" else "0",
-            "include_keywords": request.form.get("include_keywords", "").strip(),
-            "exclude_keywords": request.form.get("exclude_keywords", "").strip(),
-            "telegram_token": request.form.get("telegram_token", "").strip(),
-            "telegram_chat_id": request.form.get("telegram_chat_id", "").strip(),
-            "telegram_channel_id": request.form.get("telegram_channel_id", "").strip(),
-            "telegram_proxy": request.form.get("telegram_proxy", "").strip(),
-            "telegram_api_id": request.form.get("telegram_api_id", "").strip(),
-            "telegram_api_hash": request.form.get("telegram_api_hash", "").strip(),
-        }
+        # The settings panel and Telegram panel are separate forms. Only update
+        # the group that was submitted so saving one never clears the other.
+        if "telegram_token" in request.form:
+            values = {
+                "telegram_token": request.form.get("telegram_token", "").strip(),
+                "telegram_chat_id": request.form.get("telegram_chat_id", "").strip(),
+                "telegram_channel_id": request.form.get("telegram_channel_id", "").strip(),
+                "telegram_proxy": request.form.get("telegram_proxy", "").strip(),
+                "telegram_api_id": request.form.get("telegram_api_id", "").strip(),
+                "telegram_api_hash": request.form.get("telegram_api_hash", "").strip(),
+            }
+        else:
+            start_date = request.form.get("start_date", "").strip()
+            parse_jalali(start_date)
+            values = {
+                "start_date": start_date,
+                "poll_interval": str(max(20, min(600, int(request.form.get("poll_interval", "45"))))),
+                "codal_interval": str(max(60, min(1800, int(request.form.get("codal_interval", "120"))))),
+                "codal_enabled": "1" if request.form.get("codal_enabled") == "on" else "0",
+                "send_history": "1" if request.form.get("send_history") == "on" else "0",
+                "include_keywords": request.form.get("include_keywords", "").strip(),
+                "exclude_keywords": request.form.get("exclude_keywords", "").strip(),
+            }
         save_settings(values)
         flash("تنظیمات ذخیره شد.", "success")
     except Exception as exc:
         flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
-
 
 @bp.route("/api/symbol-search")
 @login_required
