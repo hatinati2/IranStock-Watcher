@@ -245,31 +245,30 @@ class WatcherWebTests(unittest.TestCase):
         self.assertTrue(all(row["source"] == "codal" for row in rows))
         self.assertEqual(watcher.pending_count(), len(symbols) * 2)
 
-    def test_dashboard_uses_calendar_date_picker_and_accepts_iso_date(self):
+    def test_dashboard_uses_only_jalali_calendar_and_saves_jalali_date(self):
         self.login()
         page = self.client.get(watcher.PANEL_PATH + "/")
-        self.assertIn(b'name="start_date" type="date"', page.data)
-        self.assertRegex(page.data, rb'value="[0-9]{4}-[0-9]{2}-[0-9]{2}"')
+        self.assertIn(b'تقویم کاملاً شمسی است', page.data)
+        self.assertIn(b'id="jalali-calendar"', page.data)
+        self.assertIn(b'name="start_date" type="hidden"', page.data)
+        self.assertIn(b'شنبه', page.data)
+        self.assertNotIn(b'type="date"', page.data)
 
         match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
         self.assertIsNotNone(match)
         csrf = match.group(1).decode()
-        selected = "2026-12-17"
         response = self.client.post(watcher.PANEL_PATH + "/settings", data={
             "csrf": csrf,
-            "start_date": selected,
+            "start_date": "۱۴۰۵/۱۰/۰۱",
             "poll_interval": "45",
             "codal_interval": "120",
             "codal_enabled": "on",
             "send_history": "on",
         })
         self.assertEqual(response.status_code, 302)
-        expected = watcher.jdatetime.date.fromgregorian(
-            date=watcher.date.fromisoformat(selected)
-        ).strftime("%Y/%m/%d")
-        self.assertEqual(watcher.get_settings()["start_date"], expected)
+        self.assertEqual(watcher.get_settings()["start_date"], "1405/10/01")
 
-    def test_invalid_calendar_date_does_not_raise_server_error(self):
+    def test_invalid_jalali_date_does_not_raise_server_error(self):
         self.login()
         page = self.client.get(watcher.PANEL_PATH + "/")
         match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
@@ -277,12 +276,23 @@ class WatcherWebTests(unittest.TestCase):
         csrf = match.group(1).decode()
         response = self.client.post(watcher.PANEL_PATH + "/settings", data={
             "csrf": csrf,
-            "start_date": "2026-99-99",
+            "start_date": "۱۴۰۵/۹۹/۹۹",
             "poll_interval": "45",
             "codal_interval": "120",
         })
         self.assertEqual(response.status_code, 302)
         self.assertEqual(watcher.get_settings()["start_date"], "1405/09/25")
+
+    def test_jalali_calendar_month_grid_starts_on_saturday_and_has_correct_days(self):
+        self.login()
+        data = watcher.jalali_calendar_data(1405, 9)
+        self.assertEqual(data["month_name"], "آذر")
+        self.assertEqual(data["days_in_month"], 30)
+        self.assertEqual(data["cells"][0], None)
+        self.assertEqual(data["cells"][-1], 30)
+        response = self.client.get(watcher.PANEL_PATH + "/api/jalali-calendar?year=1405&month=9")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["month_title"], "آذر ۱۴۰۵")
 
     def test_persian_date_input_is_normalized_for_codal_api(self):
         self.login()
