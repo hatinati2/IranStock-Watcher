@@ -1,0 +1,1101 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""IranStock Watcher - Persian web panel for Ubuntu Server."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
+from functools import wraps
+from pathlib import Path
+
+import jdatetime
+import requests
+from flask import Flask, Blueprint, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.security import check_password_hash
+
+ROOT = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/opt/iranstock-watcher/data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
+PANEL_PATH = "/" + re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("PANEL_PATH", "iran-stock"))
+PORT = int(os.environ.get("APP_PORT", "8085"))
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "change-this-secret-before-use")
+ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
+ADMIN_PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
+API_ROOT = "https://cdn.tsetmc.com/api"
+CODAL_URL = "https://search.codal.ir/api/search/v2/q"
+PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+ARABIC_FIX = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "‌": "", "‍": ""})
+
+DEFAULTS = {
+    "start_date": jdatetime.date.today().strftime("%Y/%m/%d"),
+    "poll_interval": "45",
+    "codal_interval": "120",
+    "codal_enabled": "1",
+    "send_history": "1",
+    "include_keywords": "",
+    "exclude_keywords": "",
+    "telegram_token": "",
+    "telegram_chat_id": "",
+    "telegram_channel_id": "",
+    "telegram_proxy": "",
+    "telegram_api_id": "",
+    "telegram_api_hash": "",
+}
+
+app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
+app.secret_key = SESSION_SECRET
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Strict",
+    SESSION_COOKIE_SECURE=False,
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 12,
+)
+bp = Blueprint("panel", __name__)
+worker_lock = threading.Lock()
+codal_request_lock = threading.Lock()
+codal_last_request = 0.0
+codal_cooldown_until = 0.0
+dispatch_lock = threading.Lock()
+singbox_lock = threading.RLock()
+singbox_process = None
+singbox_port = None
+singbox_fingerprint = ""
+worker_instance = None
+
+
+def db_connect():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+def init_db():
+    with db_connect() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS watchlist (
+            ins_code TEXT PRIMARY KEY, symbol TEXT NOT NULL, name TEXT DEFAULT '', flow TEXT DEFAULT '',
+            added_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, external_id TEXT NOT NULL,
+            symbol TEXT NOT NULL, title TEXT NOT NULL, body TEXT DEFAULT '', published_at TEXT DEFAULT '',
+            url TEXT DEFAULT '', created_at TEXT NOT NULL, UNIQUE(source, external_id)
+        );
+        CREATE TABLE IF NOT EXISTS deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL,
+            destination TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
+            last_error TEXT DEFAULT '', sent_at TEXT DEFAULT '',
+            UNIQUE(message_id, destination),
+            FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(id DESC);
+        CREATE INDEX IF NOT EXISTS idx_deliveries_pending ON deliveries(status, next_attempt);
+        """)
+        for key, value in DEFAULTS.items():
+            con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
+
+
+def get_settings():
+    result = dict(DEFAULTS)
+    with db_connect() as con:
+        result.update({r["key"]: r["value"] for r in con.execute("SELECT key,value FROM settings")})
+    return result
+
+
+def save_settings(values: dict):
+    with db_connect() as con:
+        for key, value in values.items():
+            if key in DEFAULTS:
+                con.execute(
+                    "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, str(value)),
+                )
+
+
+def state_get(key: str, default=None):
+    with db_connect() as con:
+        row = con.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+    if not row:
+        return default
+    try:
+        return json.loads(row["value"])
+    except Exception:
+        return row["value"]
+
+
+def state_set(key: str, value):
+    with db_connect() as con:
+        con.execute(
+            "INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+
+
+def get_watchlist():
+    with db_connect() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM watchlist ORDER BY symbol COLLATE NOCASE")]
+
+
+def clean(value):
+    return str(value or "").replace("\u200c", "‌").strip()
+
+
+def normalize_symbol(value):
+    return re.sub(r"\s+", "", clean(value).translate(ARABIC_FIX)).lower()
+
+
+def parse_jalali(value: str) -> date:
+    digits = str(value or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2))
+    match = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", digits)
+    if not match:
+        raise ValueError("تاریخ باید به شکل ۱۴۰۵/۰۹/۲۵ وارد شود.")
+    jy, jm, jd = (int(match.group(i)) for i in (1, 2, 3))
+    return jdatetime.date(jy, jm, jd).togregorian()
+
+
+def jalali_text(gregorian: date) -> str:
+    return jdatetime.date.fromgregorian(date=gregorian).strftime("%Y/%m/%d").translate(PERSIAN_DIGITS)
+
+
+def jalali_today_ascii() -> str:
+    return jdatetime.date.today().strftime("%Y/%m/%d")
+
+
+def digits_ascii(value):
+    return str(value or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2))
+
+
+def parse_tsetmc_date(message):
+    raw = message.get("dEven") or message.get("date") or ""
+    text = re.sub(r"\D", "", digits_ascii(raw))
+    if len(text) < 8:
+        return None
+    try:
+        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    except ValueError:
+        return None
+
+
+def format_tsetmc_time(message):
+    day = parse_tsetmc_date(message)
+    day_text = jalali_text(day) if day else "نامشخص"
+    clock = re.sub(r"\D", "", str(message.get("hEven") or message.get("time") or ""))[-6:].zfill(6)
+    if clock.strip("0"):
+        clock = f"{clock[:2]}:{clock[2:4]}:{clock[4:6]}"
+        return f"{day_text} {clock.translate(PERSIAN_DIGITS)}"
+    return day_text
+
+
+def codal_field(obj, *names, default=""):
+    if not isinstance(obj, dict):
+        return default
+    for name in names:
+        if name in obj and obj[name] not in (None, ""):
+            return obj[name]
+    wanted = {n.casefold() for n in names}
+    for key, value in obj.items():
+        if str(key).casefold() in wanted and value not in (None, ""):
+            return value
+    return default
+
+
+def codal_date(report):
+    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent"))
+    m = re.search(r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})", raw)
+    if not m:
+        compact = re.sub(r"\D", "", raw)
+        m = re.match(r"(\d{4})(\d{2})(\d{2})", compact) if len(compact) >= 8 else None
+    if not m:
+        return None
+    y, mo, d = map(int, m.groups())
+    try:
+        if 1200 <= y <= 1600:
+            return jdatetime.date(y, mo, d).togregorian()
+        if 1700 <= y <= 2500:
+            return date(y, mo, d)
+    except ValueError:
+        return None
+    return None
+
+
+def codal_datetime_text(report):
+    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent"))
+    m = re.search(r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})(?:[ T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", raw)
+    if not m:
+        d = codal_date(report)
+        return jalali_text(d) if d else clean(raw).translate(PERSIAN_DIGITS)
+    y, mo, day = map(int, m.group(1, 2, 3))
+    try:
+        if 1200 <= y <= 1600:
+            jdate = jdatetime.date(y, mo, day)
+        else:
+            jdate = jdatetime.date.fromgregorian(date=date(y, mo, day))
+        result = jdate.strftime("%Y/%m/%d")
+    except ValueError:
+        return clean(raw).translate(PERSIAN_DIGITS)
+    if m.group(4) and m.group(5):
+        result += f" {int(m.group(4)):02d}:{int(m.group(5)):02d}:{int(m.group(6) or 0):02d}"
+    return result.translate(PERSIAN_DIGITS)
+
+
+def codal_xml(raw: bytes):
+    root = ET.fromstring(raw)
+    out = {"Letters": [], "Total": "0"}
+    for node in root.iter():
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag == "Total":
+            out["Total"] = node.text or "0"
+        if tag == "CodalLetterHeaderDto":
+            item = {}
+            for child in list(node):
+                name = child.tag.rsplit("}", 1)[-1]
+                if not list(child):
+                    item[name] = child.text or ""
+            if item:
+                out["Letters"].append(item)
+    return out
+
+
+def codal_search(symbol: str, page: int, from_date: str, to_date: str):
+    global codal_last_request, codal_cooldown_until
+    params = {
+        "Audited": "true", "AuditorRef": -1, "Category": -1, "Childs": "false",
+        "CompanyState": -1, "CompanyType": -1, "Consolidatable": "true",
+        "IsNotAudited": "false", "Length": -1, "LetterType": -1, "Mains": "true",
+        "NotAudited": "true", "NotConsolidatable": "true", "PageNumber": max(1, page),
+        "Publisher": "false", "ReportingType": -1, "TracingNo": -1, "search": "true",
+        "Symbol": symbol, "FromDate": from_date, "ToDate": to_date,
+    }
+    with codal_request_lock:
+        now = time.monotonic()
+        if codal_cooldown_until > now:
+            raise RuntimeError(f"کدال به‌طور موقت محدودیت داده است؛ {int(codal_cooldown_until-now)} ثانیه مکث.")
+        delay = 2.5 - (now - codal_last_request)
+        if delay > 0:
+            time.sleep(delay)
+        codal_last_request = time.monotonic()
+        response = requests.get(
+            CODAL_URL, params=params, timeout=25,
+            headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+                "Referer": "https://www.codal.ir/", "Origin": "https://www.codal.ir",
+            },
+        )
+        if response.status_code == 429:
+            retry = int(response.headers.get("Retry-After", "1800") or 1800)
+            codal_cooldown_until = time.monotonic() + max(60, retry)
+            raise RuntimeError(f"کدال HTTP 429؛ تا {max(60,retry)} ثانیه درخواست تازه متوقف شد.")
+        response.raise_for_status()
+        raw = response.content
+    try:
+        result = response.json()
+    except Exception:
+        result = codal_xml(raw)
+    if not isinstance(result, dict) or not isinstance(result.get("Letters"), list):
+        result = codal_xml(raw)
+    return result
+
+
+def codal_pages(result):
+    try:
+        total = int(digits_ascii(result.get("Total", 0)).replace(",", ""))
+        return (total + 19) // 20 if total else 0
+    except Exception:
+        return None
+
+
+def api_json(url):
+    response = requests.get(url, timeout=20, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+        "Accept": "application/json,text/plain,*/*", "Referer": "https://tsetmc.ir/",
+        "Origin": "https://tsetmc.ir",
+    })
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError("پاسخ TSETMC قابل شناسایی نیست.")
+    return payload
+
+
+def search_symbols(query):
+    encoded = urllib.parse.quote(query, safe="")
+    payload = api_json(f"{API_ROOT}/Instrument/GetInstrumentSearch/{encoded}")
+    rows = payload.get("instrumentSearch", [])
+    results = []
+    for row in rows if isinstance(rows, list) else []:
+        code = str(row.get("insCode") or "")
+        symbol = clean(row.get("lVal18AFC"))
+        if code and symbol:
+            results.append({
+                "ins_code": code, "symbol": symbol, "name": clean(row.get("lVal30")),
+                "flow": clean(row.get("flowTitle")),
+            })
+    return results[:30]
+
+
+def destinations(settings):
+    output = []
+    if settings.get("telegram_chat_id", "").strip():
+        output.append(settings["telegram_chat_id"].strip())
+    channel = settings.get("telegram_channel_id", "").strip()
+    if channel and channel not in output:
+        output.append(channel)
+    return output
+
+
+def record_message(source, external_id, symbol, title, body, published, link, settings):
+    now = datetime.now().isoformat(timespec="seconds")
+    targets = destinations(settings) if settings.get("telegram_token", "").strip() else []
+    with db_connect() as con:
+        con.execute(
+            """INSERT OR IGNORE INTO messages(source,external_id,symbol,title,body,published_at,url,created_at)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (source, str(external_id), symbol, title, body, published, link, now),
+        )
+        row = con.execute("SELECT id FROM messages WHERE source=? AND external_id=?", (source, str(external_id))).fetchone()
+        message_id = row["id"]
+        for target in targets:
+            con.execute(
+                "INSERT OR IGNORE INTO deliveries(message_id,destination,status) VALUES(?,?,'pending')",
+                (message_id, target),
+            )
+    return message_id
+
+
+def get_message_rows(limit=250):
+    with db_connect() as con:
+        rows = con.execute("""
+            SELECT m.*,
+            (SELECT COUNT(*) FROM deliveries d WHERE d.message_id=m.id) AS delivery_count,
+            (SELECT COUNT(*) FROM deliveries d WHERE d.message_id=m.id AND d.status='sent') AS sent_count,
+            (SELECT COUNT(*) FROM deliveries d WHERE d.message_id=m.id AND d.status='pending') AS pending_count,
+            (SELECT COUNT(*) FROM deliveries d WHERE d.message_id=m.id AND d.status='failed') AS failed_count
+            FROM messages m ORDER BY m.id DESC LIMIT ?
+        """, (limit,)).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        if not item["delivery_count"]:
+            item["delivery_status"] = "ذخیره شد"
+        elif item["sent_count"] == item["delivery_count"]:
+            item["delivery_status"] = "ارسال شد"
+        elif item["failed_count"]:
+            item["delivery_status"] = "نیازمند تلاش مجدد"
+        else:
+            item["delivery_status"] = "در صف ارسال"
+        result.append(item)
+    return result
+
+
+def add_delivery_log(message, delivery, status, error=""):
+    with db_connect() as con:
+        con.execute(
+            "UPDATE deliveries SET status=?, attempts=attempts+1, next_attempt=?, last_error=?, sent_at=? WHERE id=?",
+            (status, time.time() + (delivery or 0), error[:1000], datetime.now().isoformat(timespec="seconds") if status == "sent" else "", message),
+        )
+
+
+def telegram_proxy(settings):
+    raw = (settings.get("telegram_proxy") or "").strip()
+    if not raw:
+        return {"kind": "direct"}
+    if raw.startswith(("t.me/proxy", "https://t.me/proxy", "http://t.me/proxy", "tg://proxy")):
+        parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
+        q = urllib.parse.parse_qs(parsed.query)
+        secret = (q.get("secret") or [""])[0].lower()
+        server = (q.get("server") or [""])[0]
+        port = int((q.get("port") or ["0"])[0])
+        if not server or not port or not secret:
+            raise ValueError("لینک MTProxy باید شامل server، port و secret باشد.")
+        return {"kind": "mtproto", "server": server, "port": port, "secret": secret}
+    if raw.startswith(("t.me/socks", "https://t.me/socks", "tg://socks")):
+        parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
+        q = urllib.parse.parse_qs(parsed.query)
+        server = (q.get("server") or [""])[0]
+        port = int((q.get("port") or ["0"])[0])
+        user = (q.get("user") or [""])[0]
+        password = (q.get("pass") or [""])[0]
+        auth = (urllib.parse.quote(user, safe="") + ":" + urllib.parse.quote(password, safe="") + "@") if user or password else ""
+        return {"kind": "http", "url": f"socks5h://{auth}{server}:{port}"}
+    p = urllib.parse.urlsplit(raw)
+    scheme = p.scheme.lower()
+    if scheme in {"http", "https", "socks5", "socks5h", "socks4", "socks4a"}:
+        if not p.hostname or not p.port:
+            raise ValueError("آدرس پراکسی باید شامل سرور و پورت باشد.")
+        return {"kind": "http", "url": raw}
+    if scheme == "vless":
+        return {"kind": "singbox", "protocol": "VLESS", "outbound": parse_vless(raw)}
+    if scheme in {"hysteria2", "hy2"}:
+        return {"kind": "singbox", "protocol": "Hysteria2", "outbound": parse_hy2(raw)}
+    raise ValueError("نوع پراکسی پشتیبانی نمی‌شود. HTTP/SOCKS5، VLESS، Hysteria2 یا لینک t.me/proxy را وارد کن.")
+
+
+def parse_vless(raw):
+    p = urllib.parse.urlsplit(raw)
+    server, port, uid = p.hostname, p.port, urllib.parse.unquote(p.username or "")
+    if not server or not port or not uid:
+        raise ValueError("لینک VLESS ناقص است.")
+    q = urllib.parse.parse_qs(p.query)
+    security = (q.get("security") or ["none"])[0].lower()
+    out = {"type": "vless", "tag": "proxy-out", "server": server, "server_port": port, "uuid": uid}
+    flow = (q.get("flow") or [""])[0]
+    if flow:
+        out["flow"] = flow
+    if security in {"tls", "reality"}:
+        tls = {"enabled": True, "server_name": (q.get("sni") or q.get("serverName") or [server])[0]}
+        fp = (q.get("fp") or q.get("fingerprint") or [""])[0]
+        if fp:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        if security == "reality":
+            pbk = (q.get("pbk") or q.get("publicKey") or [""])[0]
+            if not pbk:
+                raise ValueError("VLESS Reality به پارامتر pbk نیاز دارد.")
+            reality = {"enabled": True, "public_key": pbk}
+            sid = (q.get("sid") or q.get("shortId") or [""])[0]
+            if sid:
+                reality["short_id"] = sid
+            tls["reality"] = reality
+        out["tls"] = tls
+    net = (q.get("type") or q.get("network") or ["tcp"])[0].lower()
+    path = (q.get("path") or [""])[0]
+    host = (q.get("host") or q.get("authority") or [""])[0]
+    if net in {"ws", "websocket"}:
+        transport = {"type": "ws"}
+        if path:
+            transport["path"] = path
+        if host:
+            transport["headers"] = {"Host": host}
+        out["transport"] = transport
+    elif net in {"grpc", "gun"}:
+        out["transport"] = {"type": "grpc", "service_name": (q.get("serviceName") or [path.lstrip("/")])[0]}
+    elif net in {"httpupgrade", "http-upgrade"}:
+        out["transport"] = {"type": "httpupgrade", "path": path}
+    elif net not in {"tcp", "raw", ""}:
+        raise ValueError("نوع انتقال VLESS پشتیبانی نشده است.")
+    return out
+
+
+def parse_hy2(raw):
+    p = urllib.parse.urlsplit(raw)
+    server, port = p.hostname, p.port
+    password = urllib.parse.unquote(p.username or p.password or "")
+    if not server or not port or not password:
+        raise ValueError("لینک Hysteria2 باید سرور، پورت و رمز داشته باشد.")
+    q = urllib.parse.parse_qs(p.query)
+    tls = {"enabled": True, "server_name": (q.get("sni") or [server])[0], "alpn": (q.get("alpn") or ["h3"])[0].split(",")}
+    insecure = (q.get("insecure") or q.get("allowInsecure") or [""])[0]
+    if insecure in {"1", "true", "yes"}:
+        tls["insecure"] = True
+    out = {"type": "hysteria2", "tag": "proxy-out", "server": server, "server_port": port, "password": password, "tls": tls}
+    obfs = (q.get("obfs") or [""])[0]
+    obfs_password = (q.get("obfs-password") or q.get("obfs_password") or [""])[0]
+    if obfs:
+        if not obfs_password:
+            raise ValueError("Hysteria2 obfs-password ندارد.")
+        out["obfs"] = {"type": obfs, "password": obfs_password}
+    return out
+
+
+def start_singbox(outbound):
+    global singbox_process, singbox_port, singbox_fingerprint
+    exe = os.environ.get("SING_BOX_PATH") or shutil.which("sing-box")
+    if not exe:
+        raise RuntimeError("sing-box نصب نیست؛ install_singbox.sh را اجرا کن.")
+    config_probe = {"outbounds": [outbound]}
+    fingerprint = hashlib.sha256(json.dumps(config_probe, sort_keys=True).encode()).hexdigest()
+    with singbox_lock:
+        if singbox_process and singbox_process.poll() is None and singbox_fingerprint == fingerprint and singbox_port:
+            return f"socks5h://127.0.0.1:{singbox_port}"
+        if singbox_process and singbox_process.poll() is None:
+            singbox_process.terminate()
+            try:
+                singbox_process.wait(timeout=3)
+            except Exception:
+                singbox_process.kill()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            local_port = sock.getsockname()[1]
+        config = {
+            "log": {"level": "warn", "timestamp": True},
+            "inbounds": [{"type": "socks", "tag": "local-in", "listen": "127.0.0.1", "listen_port": local_port}],
+            "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
+            "route": {"final": "proxy-out"},
+        }
+        cfg_path = DATA_DIR / "singbox-runtime.json"
+        log_path = DATA_DIR / "singbox.log"
+        cfg_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        check = subprocess.run([exe, "check", "-c", str(cfg_path)], capture_output=True, text=True, timeout=20)
+        if check.returncode:
+            raise RuntimeError("sing-box کانفیگ را نپذیرفت: " + (check.stderr or check.stdout)[-1200:])
+        log = open(log_path, "a", encoding="utf-8")
+        singbox_process = subprocess.Popen([exe, "run", "-c", str(cfg_path)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        singbox_port = local_port
+        singbox_fingerprint = fingerprint
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if singbox_process.poll() is not None:
+                raise RuntimeError("sing-box اجرا نشد؛ فایل singbox.log را بررسی کن.")
+            try:
+                with socket.create_connection(("127.0.0.1", local_port), timeout=.2):
+                    return f"socks5h://127.0.0.1:{local_port}"
+            except OSError:
+                time.sleep(.2)
+        raise RuntimeError("پراکسی محلی sing-box در زمان مجاز آماده نشد.")
+
+
+def send_telegram_batch(settings, destination, messages):
+    token = settings.get("telegram_token", "").strip()
+    if not token:
+        raise RuntimeError("توکن ربات وارد نشده است.")
+    proxy = telegram_proxy(settings.get("telegram_proxy", ""))
+    if proxy["kind"] == "mtproto":
+        api_id = settings.get("telegram_api_id", "").strip()
+        api_hash = settings.get("telegram_api_hash", "").strip()
+        if not api_id or not api_hash:
+            raise RuntimeError("برای MTProxy مستقیم، API ID و API Hash لازم است؛ برای SOCKS/HTTP/VLESS/Hysteria2 لازم نیست.")
+        from telethon import TelegramClient, connection
+        from telethon.sessions import StringSession
+        if proxy["secret"].startswith("ee"):
+            try:
+                import TelethonFakeTLS
+                conn = TelethonFakeTLS.ConnectionTcpMTProxyFakeTLS
+                secret = proxy["secret"][2:]
+            except Exception as exc:
+                raise RuntimeError("پشتیبانی FakeTLS نصب نیست: " + str(exc))
+        else:
+            conn = connection.ConnectionTcpMTProxyRandomizedIntermediate
+            secret = proxy["secret"]
+        client = TelegramClient(StringSession(), int(api_id), api_hash,
+                                connection=conn, proxy=(proxy["server"], proxy["port"], secret),
+                                timeout=25, request_retries=1, connection_retries=1)
+        async def run_mtproto():
+            await client.start(bot_token=token)
+            try:
+                target = int(destination) if destination.lstrip("-").isdigit() else destination
+                for text in messages:
+                    await client.send_message(target, text)
+                    await asyncio.sleep(1.1)
+            finally:
+                await client.disconnect()
+        asyncio.run(run_mtproto())
+        return
+
+    proxy_url = proxy.get("url", "")
+    if proxy["kind"] == "singbox":
+        proxy_url = start_singbox(proxy["outbound"])
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    with requests.Session() as client:
+        for text in messages:
+            response = client.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={"chat_id": destination, "text": text},
+                proxies=proxies, timeout=(12, 35),
+            )
+            payload = response.json()
+            if response.status_code == 429 or payload.get("error_code") == 429:
+                retry = (payload.get("parameters") or {}).get("retry_after", 5)
+                raise RuntimeError(f"محدودیت تلگرام؛ {retry} ثانیه دیگر تلاش می‌شود.")
+            if not response.ok or not payload.get("ok"):
+                raise RuntimeError(str(payload.get("description") or f"Telegram HTTP {response.status_code}"))
+            time.sleep(1.1)
+
+
+def enqueue_message(source, external_id, symbol, title, body, published, link, settings):
+    return record_message(source, external_id, symbol, title, body, published, link, settings)
+
+
+def notification_text(row):
+    if row["source"] == "codal":
+        return (
+            "📊 اطلاعیه جدید کدال\n"
+            f"نماد: {row['symbol']}\n"
+            f"زمان: {row['published_at']}\n"
+            f"عنوان: {row['title']}\n"
+            f"لینک: {row['url']}"
+        )
+    return (
+        "🔔 پیام جدید ناظر\n"
+        f"نماد: {row['symbol']}\n"
+        f"زمان: {row['published_at']}\n"
+        f"عنوان: {row['title']}\n\n"
+        f"{row['body']}"
+    )[:3900]
+
+
+def dispatch_outbox():
+    if not dispatch_lock.acquire(blocking=False):
+        return
+    try:
+        settings = get_settings()
+        if not settings.get("telegram_token"):
+            return
+        with db_connect() as con:
+            targets = [r["destination"] for r in con.execute(
+                "SELECT DISTINCT destination FROM deliveries WHERE status='pending' AND next_attempt<=?", (time.time(),)
+            )]
+        if not targets:
+            return
+
+        def deliver_target(target):
+            with db_connect() as con:
+                rows = con.execute("""
+                    SELECT d.id AS delivery_id, d.attempts, m.*
+                    FROM deliveries d JOIN messages m ON m.id=d.message_id
+                    WHERE d.destination=? AND d.status='pending' AND d.next_attempt<=?
+                    ORDER BY d.id LIMIT 30
+                """, (target, time.time())).fetchall()
+            for row in rows:
+                text = notification_text(dict(row))
+                try:
+                    send_telegram_batch(settings, target, [text])
+                    with db_connect() as con:
+                        con.execute(
+                            "UPDATE deliveries SET status='sent', attempts=attempts+1, last_error='', sent_at=? WHERE id=?",
+                            (datetime.now().isoformat(timespec="seconds"), row["delivery_id"]),
+                        )
+                except Exception as exc:
+                    attempts = int(row["attempts"]) + 1
+                    delay = min(900, max(10, 2 ** min(attempts, 9)))
+                    with db_connect() as con:
+                        con.execute(
+                            "UPDATE deliveries SET status='pending', attempts=?, next_attempt=?, last_error=? WHERE id=?",
+                            (attempts, time.time() + delay, str(exc)[:1000], row["delivery_id"]),
+                        )
+                    break
+
+        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+            list(pool.map(deliver_target, targets))
+    finally:
+        dispatch_lock.release()
+
+
+def store_tsetmc(item, message, settings):
+    published = parse_tsetmc_date(message)
+    if not published:
+        return
+    title = clean(message.get("tseTitle") or message.get("title")) or "پیام جدید ناظر"
+    body = clean(message.get("tseDesc") or message.get("content") or message.get("desc"))
+    external = next((str(message[k]) for k in ("tseMsgIdn", "msgId", "id", "idn") if message.get(k) not in (None, "")), "")
+    if not external:
+        external = hashlib.sha1(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    clock = re.sub(r"\D", "", str(message.get("hEven") or ""))[-6:].zfill(6)
+    publish_text = jalali_text(published) + (f" {clock[:2]}:{clock[2:4]}:{clock[4:]}" if clock.strip("0") else "")
+    return enqueue_message("tsetmc", external, item["symbol"], title, body, publish_text.translate(PERSIAN_DIGITS), "", settings)
+
+
+def poll_tsetmc(settings, watchlist):
+    start = parse_jalali(settings["start_date"])
+    include = [x.strip() for x in settings.get("include_keywords", "").split(",") if x.strip()]
+    exclude = [x.strip() for x in settings.get("exclude_keywords", "").split(",") if x.strip()]
+    for item in watchlist:
+        code = item["ins_code"]
+        payload = api_json(f"{API_ROOT}/Msg/GetMsgByInsCode/{urllib.parse.quote(code, safe='')}")
+        messages = payload.get("msg", [])
+        if not isinstance(messages, list):
+            continue
+        seen_key = "tsetmc_seen_" + code
+        seen = set(state_get(seen_key, []) or [])
+        history_key = "tsetmc_history_done_" + code + "_" + start.isoformat()
+        history_done = bool(state_get(history_key, False))
+        new_seen = []
+        for message in sorted(messages, key=lambda x: (parse_tsetmc_date(x) or date.max, str(x.get("hEven", "")))):
+            published = parse_tsetmc_date(message)
+            if not published or published < start:
+                continue
+            title = clean(message.get("tseTitle") or message.get("title"))
+            body = clean(message.get("tseDesc") or message.get("content") or message.get("desc"))
+            combined = title + " " + body
+            if include and not any(word in combined for word in include):
+                continue
+            if exclude and any(word in combined for word in exclude):
+                continue
+            ext = next((str(message[k]) for k in ("tseMsgIdn", "msgId", "id", "idn") if message.get(k) not in (None, "")), "")
+            if not ext:
+                ext = hashlib.sha1(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            new_seen.append(ext)
+            if not history_done or ext not in seen:
+                store_tsetmc(item, message, settings)
+        state_set(seen_key, list(dict.fromkeys(new_seen + list(seen)))[:5000])
+        if settings.get("send_history") == "1":
+            state_set(history_key, True)
+        time.sleep(0.35)
+
+
+def store_codal(symbol, report, settings):
+    report_symbol = clean(codal_field(report, "Symbol", "symbol"))
+    if normalize_symbol(report_symbol) != normalize_symbol(symbol):
+        return
+    published = codal_date(report)
+    if not published or published < parse_jalali(settings["start_date"]):
+        return
+    tracing = codal_field(report, "TracingNo", "tracing_no")
+    if not tracing:
+        material = "|".join([
+            report_symbol, str(codal_field(report, "Title", "title")),
+            str(codal_field(report, "PublishDateTime", "SentDateTime")),
+            str(codal_field(report, "Url", "url")),
+        ])
+        tracing = hashlib.sha1(material.encode()).hexdigest()
+    title = clean(codal_field(report, "Title", "title")) or "اطلاعیه جدید کدال"
+    company = clean(codal_field(report, "CompanyName", "company"))
+    body = company
+    link = clean(codal_field(report, "Url", "url"))
+    if link and not link.startswith("http"):
+        link = "https://www.codal.ir/" + link.lstrip("/")
+    if not link:
+        link = "https://www.codal.ir/"
+    enqueue_message("codal", str(tracing), report_symbol, title, body, codal_datetime_text(report), link, settings)
+
+
+def poll_codal(settings, watchlist):
+    if settings.get("codal_enabled") != "1":
+        return
+    symbols = list(dict.fromkeys(item["symbol"] for item in watchlist))
+    if not symbols:
+        return
+    cutoff = settings["start_date"]
+    today = jalali_today_ascii()
+    budget = 8
+    for symbol in symbols:
+        if budget <= 0:
+            break
+        first = codal_search(symbol, 1, cutoff, today)
+        letters = first.get("Letters", [])
+        for report in letters:
+            store_codal(symbol, report, settings)
+        total_pages = codal_pages(first) or 1
+        cursor_key = "codal_backfill_" + normalize_symbol(symbol)
+        page = int(state_get(cursor_key, 2) or 2)
+        # Page 1 is queried every pass for newly published filings. Older pages
+        # are traversed gradually from the chosen date; DB uniqueness prevents duplicates.
+        while page <= total_pages and budget > 1:
+            result = codal_search(symbol, page, cutoff, today)
+            page_letters = result.get("Letters", [])
+            dates = [codal_date(x) for x in page_letters if codal_date(x)]
+            for report in page_letters:
+                store_codal(symbol, report, settings)
+            budget -= 1
+            if dates and min(dates) < parse_jalali(cutoff):
+                page = total_pages + 1
+                break
+            page += 1
+        state_set(cursor_key, page)
+        budget -= 1
+
+
+def monitor_cycle():
+    settings = get_settings()
+    watchlist = get_watchlist()
+    if not watchlist:
+        return
+    try:
+        poll_tsetmc(settings, watchlist)
+        state_set("tsetmc_last_ok", datetime.now().isoformat(timespec="seconds"))
+    except Exception as exc:
+        state_set("tsetmc_last_error", str(exc)[:500])
+    try:
+        poll_codal(settings, watchlist)
+        state_set("codal_last_ok", datetime.now().isoformat(timespec="seconds"))
+    except Exception as exc:
+        state_set("codal_last_error", str(exc)[:500])
+    try:
+        dispatch_outbox()
+    except Exception as exc:
+        state_set("telegram_last_error", str(exc)[:500])
+
+
+class MonitorWorker:
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    @property
+    def running(self):
+        return bool(self.thread and self.thread.is_alive() and not self.stop_event.is_set())
+
+    def start(self):
+        with worker_lock:
+            if self.running:
+                return False
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self.run, name="iranstock-monitor", daemon=True)
+            self.thread.start()
+            return True
+
+    def stop(self):
+        self.stop_event.set()
+
+    def run(self):
+        state_set("monitor_started_at", datetime.now().isoformat(timespec="seconds"))
+        state_set("monitor_last_error", "")
+        while not self.stop_event.is_set():
+            started = time.monotonic()
+            monitor_cycle()
+            settings = get_settings()
+            interval = max(20, min(600, int(settings.get("poll_interval", "45") or 45)))
+            elapsed = time.monotonic() - started
+            self.stop_event.wait(max(2, interval - elapsed))
+        state_set("monitor_stopped_at", datetime.now().isoformat(timespec="seconds"))
+
+
+def get_worker():
+    global worker_instance
+    if worker_instance is None:
+        worker_instance = MonitorWorker()
+    return worker_instance
+
+
+def csrf_token():
+    if "csrf" not in session:
+        session["csrf"] = hashlib.sha256(os.urandom(32)).hexdigest()
+    return session["csrf"]
+
+
+@bp.before_request
+def protect_posts():
+    if request.method == "POST":
+        expected = session.get("csrf", "")
+        supplied = request.form.get("csrf", "") or request.headers.get("X-CSRF-Token", "")
+        if not expected or not supplied or not hashlib.compare_digest(expected, supplied):
+            abort(400, "درخواست نامعتبر است؛ صفحه را تازه‌سازی کن.")
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not session.get("authenticated"):
+            return redirect(url_for("panel.login"))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+@bp.route("/login", methods=["GET", "POST"])
+def login():
+    csrf_token()
+    if request.method == "POST":
+        username = request.form.get("username", "")
+        password = request.form.get("password", "")
+        if username == ADMIN_USER and ADMIN_PASSWORD_HASH and check_password_hash(ADMIN_PASSWORD_HASH, password):
+            session.clear()
+            session["authenticated"] = True
+            session["csrf"] = hashlib.sha256(os.urandom(32)).hexdigest()
+            session.permanent = True
+            return redirect(url_for("panel.dashboard"))
+        flash("نام کاربری یا رمز عبور صحیح نیست.", "error")
+    return render_template("login.html", csrf=session["csrf"], panel_path=PANEL_PATH)
+
+
+@bp.route("/logout", methods=["POST"])
+@login_required
+def logout():
+    session.clear()
+    return redirect(url_for("panel.login"))
+
+
+@bp.route("/")
+@login_required
+def dashboard():
+    cfg = get_settings()
+    return render_template(
+        "dashboard.html", csrf=csrf_token(), settings=cfg,
+        watchlist=get_watchlist(), messages=get_message_rows(),
+        running=get_worker().running, panel_path=PANEL_PATH,
+        pending_count=pending_count(),
+    )
+
+
+def pending_count():
+    with db_connect() as con:
+        return con.execute("SELECT COUNT(*) FROM deliveries WHERE status='pending'").fetchone()[0]
+
+
+@bp.route("/settings", methods=["POST"])
+@login_required
+def update_settings():
+    try:
+        parse_jalali(request.form.get("start_date", ""))
+        values = {
+            "start_date": request.form.get("start_date", "").strip(),
+            "poll_interval": str(max(20, min(600, int(request.form.get("poll_interval", "45"))))),
+            "codal_interval": str(max(60, min(1800, int(request.form.get("codal_interval", "120"))))),
+            "codal_enabled": "1" if request.form.get("codal_enabled") == "on" else "0",
+            "send_history": "1" if request.form.get("send_history") == "on" else "0",
+            "include_keywords": request.form.get("include_keywords", "").strip(),
+            "exclude_keywords": request.form.get("exclude_keywords", "").strip(),
+            "telegram_token": request.form.get("telegram_token", "").strip(),
+            "telegram_chat_id": request.form.get("telegram_chat_id", "").strip(),
+            "telegram_channel_id": request.form.get("telegram_channel_id", "").strip(),
+            "telegram_proxy": request.form.get("telegram_proxy", "").strip(),
+            "telegram_api_id": request.form.get("telegram_api_id", "").strip(),
+            "telegram_api_hash": request.form.get("telegram_api_hash", "").strip(),
+        }
+        save_settings(values)
+        flash("تنظیمات ذخیره شد.", "success")
+    except Exception as exc:
+        flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/api/symbol-search")
+@login_required
+def symbol_search():
+    q = request.args.get("q", "").strip()
+    if len(q) < 2:
+        return jsonify([])
+    try:
+        return jsonify(search_symbols(q))
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 502
+
+
+@bp.route("/watchlist/add", methods=["POST"])
+@login_required
+def watchlist_add():
+    code = request.form.get("ins_code", "").strip()
+    symbol = request.form.get("symbol", "").strip()
+    name = request.form.get("name", "").strip()
+    flow = request.form.get("flow", "").strip()
+    if not code or not symbol:
+        flash("ابتدا نماد را از نتایج جست‌وجو انتخاب کن.", "error")
+    else:
+        with db_connect() as con:
+            con.execute(
+                "INSERT OR IGNORE INTO watchlist(ins_code,symbol,name,flow,added_at) VALUES(?,?,?,?,?)",
+                (code, symbol, name, flow, datetime.now().isoformat(timespec="seconds")),
+            )
+        flash(f"نماد {symbol} به فهرست اضافه شد.", "success")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/watchlist/delete", methods=["POST"])
+@login_required
+def watchlist_delete():
+    code = request.form.get("ins_code", "")
+    with db_connect() as con:
+        con.execute("DELETE FROM watchlist WHERE ins_code=?", (code,))
+    flash("نماد حذف شد.", "success")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/start", methods=["POST"])
+@login_required
+def start_monitor():
+    if not get_watchlist():
+        flash("ابتدا حداقل یک نماد به فهرست پایش اضافه کن.", "error")
+    else:
+        get_worker().start()
+        flash("پایش TSETMC و کدال آغاز شد.", "success")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/stop", methods=["POST"])
+@login_required
+def stop_monitor():
+    get_worker().stop()
+    flash("درخواست توقف پایش ثبت شد.", "success")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/test/telegram", methods=["POST"])
+@login_required
+def test_telegram():
+    cfg = get_settings()
+    targets = destinations(cfg)
+    try:
+        if not targets:
+            raise RuntimeError("Chat ID یا آیدی کانال وارد نشده است.")
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            list(pool.map(lambda target: send_telegram_batch(cfg, target, ["✅ اتصال آزمایشی پنل وب دیده‌بان بورس برقرار شد."]), targets))
+        flash("پیام آزمایشی به همه مقصدهای تنظیم‌شده ارسال شد.", "success")
+    except Exception as exc:
+        flash("آزمایش تلگرام ناموفق بود: " + str(exc), "error")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/test/codal", methods=["POST"])
+@login_required
+def test_codal():
+    cfg = get_settings()
+    watchlist = get_watchlist()
+    summaries = []
+    try:
+        for item in watchlist:
+            result = codal_search(item["symbol"], 1, cfg["start_date"], jalali_today_ascii())
+            letters = [
+                x for x in result.get("Letters", [])
+                if normalize_symbol(codal_field(x, "Symbol", "symbol")) == normalize_symbol(item["symbol"])
+                and codal_date(x) and codal_date(x) >= parse_jalali(cfg["start_date"])
+            ]
+            summaries.append(f"{item['symbol']}: {len(letters)} گزارش واجد تاریخ")
+        flash("آزمایش کدال انجام شد؛ " + " | ".join(summaries), "success")
+    except Exception as exc:
+        flash("آزمایش کدال ناموفق بود: " + str(exc), "error")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/api/status")
+@login_required
+def api_status():
+    return jsonify({
+        "running": get_worker().running,
+        "pending": pending_count(),
+        "messages": len(get_message_rows(1000)),
+        "tsetmc_last_ok": state_get("tsetmc_last_ok", ""),
+        "codal_last_ok": state_get("codal_last_ok", ""),
+        "tsetmc_error": state_get("tsetmc_last_error", ""),
+        "codal_error": state_get("codal_last_error", ""),
+        "telegram_error": state_get("telegram_last_error", ""),
+    })
+
+
+@bp.route("/api/messages")
+@login_required
+def api_messages():
+    return jsonify(get_message_rows(250))
+
+
+app.register_blueprint(bp, url_prefix=PANEL_PATH)
+
+
+@app.route("/")
+def root_redirect():
+    return redirect(PANEL_PATH + "/")
+
+
+@app.errorhandler(400)
+def bad_request(exc):
+    return str(getattr(exc, "description", "درخواست نامعتبر است.")), 400
+
+
+def main():
+    init_db()
+    if not ADMIN_PASSWORD_HASH:
+        raise SystemExit("ADMIN_PASSWORD_HASH در فایل محیطی تنظیم نشده است. install.sh را دوباره اجرا کن.")
+    # Plain HTTP is intentional: no TLS or firewall configuration is installed here.
+    app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)
+
+
+if __name__ == "__main__":
+    main()
