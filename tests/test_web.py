@@ -1,0 +1,123 @@
+import os
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+
+TEST_DATA = tempfile.mkdtemp(prefix="iranstock-test-")
+os.environ["DATA_DIR"] = TEST_DATA
+os.environ["DB_PATH"] = os.path.join(TEST_DATA, "test.db")
+os.environ["APP_PORT"] = "19085"
+os.environ["PANEL_PATH"] = "test-panel-path"
+os.environ["ADMIN_USER"] = "testadmin"
+from werkzeug.security import generate_password_hash
+os.environ["ADMIN_PASSWORD_HASH"] = generate_password_hash("test-password-123")
+
+import app as watcher
+
+
+class WatcherWebTests(unittest.TestCase):
+    def setUp(self):
+        watcher.init_db()
+        with watcher.db_connect() as con:
+            con.execute("DELETE FROM deliveries")
+            con.execute("DELETE FROM messages")
+            con.execute("DELETE FROM watchlist")
+            con.execute("DELETE FROM state")
+            con.execute("DELETE FROM settings")
+        for key, value in watcher.DEFAULTS.items():
+            watcher.save_settings({key: value})
+        watcher.save_settings({
+            "start_date": "1405/09/25",
+            "codal_enabled": "1",
+            "telegram_token": "123456:TEST_TOKEN",
+            "telegram_chat_id": "111111",
+            "telegram_channel_id": "-100222222",
+            "send_history": "1",
+        })
+        self.client = watcher.app.test_client()
+
+    def login(self):
+        page = self.client.get(watcher.PANEL_PATH + "/login")
+        match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        response = self.client.post(watcher.PANEL_PATH + "/login", data={
+            "csrf": csrf, "username": "testadmin", "password": "test-password-123"
+        })
+        self.assertEqual(response.status_code, 302)
+
+    def test_jalali_date_round_trip(self):
+        value = watcher.parse_jalali("1405/09/25")
+        self.assertEqual(watcher.jalali_text(value), "۱۴۰۵/۰۹/۲۵")
+
+    def test_codal_date_and_symbol_normalization(self):
+        report = {"PublishDateTime": "1405/09/25 12:30:00", "Symbol": "وسكاب"}
+        self.assertIsNotNone(watcher.codal_date(report))
+        self.assertEqual(watcher.normalize_symbol("وسكاب"), watcher.normalize_symbol("وسکاب"))
+
+    def test_proxy_parsers(self):
+        direct = watcher.telegram_proxy({"telegram_proxy": "socks5h://127.0.0.1:1080"})
+        self.assertEqual(direct["kind"], "http")
+        vless = watcher.telegram_proxy({
+            "telegram_proxy": "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fedge"
+        })
+        self.assertEqual(vless["kind"], "singbox")
+        self.assertEqual(vless["outbound"]["type"], "vless")
+        hy2 = watcher.telegram_proxy({"telegram_proxy": "hysteria2://test-pass@example.com:443?sni=example.com"})
+        self.assertEqual(hy2["outbound"]["type"], "hysteria2")
+
+    def test_codal_archive_checks_page_one_for_each_selected_symbol(self):
+        symbols = ["افق", "وگردش", "شپلی", "نور", "غفارس", "وسکاب"]
+        with watcher.db_connect() as con:
+            for index, symbol in enumerate(symbols):
+                con.execute(
+                    "INSERT INTO watchlist(ins_code,symbol,name,flow,added_at) VALUES(?,?,?,?,?)",
+                    (str(index + 1), symbol, "شرکت آزمایشی", "", "2026-12-16"),
+                )
+
+        calls = []
+        def fake_search(symbol, page, from_date, to_date):
+            calls.append((symbol, page))
+            return {
+                "Total": 1,
+                "Letters": [{
+                    "TracingNo": f"tracing-{symbol}",
+                    "Symbol": symbol,
+                    "Title": f"گزارش {symbol}",
+                    "PublishDateTime": "1405/09/25 12:00:00",
+                    "CompanyName": "شرکت آزمایشی",
+                    "Url": "/Reports/Decision.aspx?LetterSerial=abc",
+                }],
+            }
+
+        with patch.object(watcher, "codal_search", side_effect=fake_search):
+            watcher.poll_codal(watcher.get_settings(), watcher.get_watchlist())
+
+        self.assertEqual({symbol for symbol, page in calls if page == 1}, set(symbols))
+        rows = watcher.get_message_rows()
+        self.assertEqual(len(rows), len(symbols))
+        self.assertTrue(all(row["source"] == "codal" for row in rows))
+        self.assertEqual(watcher.pending_count(), len(symbols) * 2)
+
+    def test_settings_forms_do_not_clear_other_settings(self):
+        self.login()
+        original_date = watcher.get_settings()["start_date"]
+        response = self.client.post(watcher.PANEL_PATH + "/settings", data={
+            "csrf": self.client.get(watcher.PANEL_PATH + "/").data.decode().split('name="csrf-token" content="')[1].split('"')[0],
+            "telegram_token": "123456:NEW_TOKEN",
+            "telegram_chat_id": "333333",
+            "telegram_channel_id": "-100444444",
+            "telegram_proxy": "",
+            "telegram_api_id": "",
+            "telegram_api_hash": "",
+        })
+        self.assertEqual(response.status_code, 302)
+        settings = watcher.get_settings()
+        self.assertEqual(settings["telegram_token"], "123456:NEW_TOKEN")
+        self.assertEqual(settings["start_date"], original_date)
+        self.assertEqual(settings["codal_enabled"], "1")
+
+
+if __name__ == "__main__":
+    unittest.main()
