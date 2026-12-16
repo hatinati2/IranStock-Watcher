@@ -59,7 +59,9 @@ DEFAULTS = {
     "exclude_keywords": "",
     "telegram_token": "",
     "telegram_chat_id": "",
-    "telegram_channel_id": "",
+    "telegram_channel_id": "",  # Legacy shared channel setting; kept for migration.
+    "telegram_tsetmc_channel_id": "",
+    "telegram_codal_channel_id": "",
     "telegram_proxy": "",
     "telegram_api_id": "",
     "telegram_api_hash": "",
@@ -408,19 +410,39 @@ def search_symbols(query):
     return results[:30]
 
 
-def destinations(settings):
+def destinations(settings, source=None):
+    """Return Telegram targets, optionally restricted to one message source.
+
+    Personal chat receives both sources. Dedicated channels receive only their
+    own source. The old shared channel remains a fallback until either dedicated
+    channel has been configured, preserving existing installations.
+    """
     output = []
-    if settings.get("telegram_chat_id", "").strip():
-        output.append(settings["telegram_chat_id"].strip())
-    channel = settings.get("telegram_channel_id", "").strip()
-    if channel and channel not in output:
-        output.append(channel)
+    personal = str(settings.get("telegram_chat_id", "") or "").strip()
+    if personal:
+        output.append(personal)
+
+    tsetmc_channel = str(settings.get("telegram_tsetmc_channel_id", "") or "").strip()
+    codal_channel = str(settings.get("telegram_codal_channel_id", "") or "").strip()
+    has_dedicated_channels = bool(tsetmc_channel or codal_channel)
+    legacy_channel = str(settings.get("telegram_channel_id", "") or "").strip()
+
+    if source == "tsetmc":
+        channels = [tsetmc_channel or (legacy_channel if not has_dedicated_channels else "")]
+    elif source == "codal":
+        channels = [codal_channel or (legacy_channel if not has_dedicated_channels else "")]
+    else:
+        channels = [tsetmc_channel, codal_channel] if has_dedicated_channels else [legacy_channel]
+
+    for channel in channels:
+        if channel and channel not in output:
+            output.append(channel)
     return output
 
 
 def record_message(source, external_id, symbol, title, body, published, link, settings):
     now = datetime.now().isoformat(timespec="seconds")
-    targets = destinations(settings) if settings.get("telegram_token", "").strip() else []
+    targets = destinations(settings, source) if settings.get("telegram_token", "").strip() else []
     with db_connect() as con:
         con.execute(
             """INSERT OR IGNORE INTO messages(source,external_id,symbol,title,body,published_at,url,created_at)
@@ -1342,6 +1364,14 @@ def logout():
 @login_required
 def dashboard():
     cfg = get_settings()
+    # Existing installations that used one shared channel see it prefilled in
+    # both dedicated fields until the administrator chooses separate channels.
+    cfg["telegram_tsetmc_channel_id"] = (
+        cfg.get("telegram_tsetmc_channel_id") or cfg.get("telegram_channel_id", "")
+    )
+    cfg["telegram_codal_channel_id"] = (
+        cfg.get("telegram_codal_channel_id") or cfg.get("telegram_channel_id", "")
+    )
     try:
         stored_start_date = parse_jalali(cfg["start_date"])
         jalali_start = jdatetime.date.fromgregorian(date=stored_start_date)
@@ -1374,7 +1404,8 @@ def update_settings():
             values = {
                 "telegram_token": request.form.get("telegram_token", "").strip(),
                 "telegram_chat_id": request.form.get("telegram_chat_id", "").strip(),
-                "telegram_channel_id": request.form.get("telegram_channel_id", "").strip(),
+                "telegram_tsetmc_channel_id": request.form.get("telegram_tsetmc_channel_id", "").strip(),
+                "telegram_codal_channel_id": request.form.get("telegram_codal_channel_id", "").strip(),
                 "telegram_proxy": request.form.get("telegram_proxy", "").strip(),
                 "telegram_api_id": request.form.get("telegram_api_id", "").strip(),
                 "telegram_api_hash": request.form.get("telegram_api_hash", "").strip(),
