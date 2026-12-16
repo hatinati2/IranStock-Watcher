@@ -705,7 +705,7 @@ def send_telegram_batch(settings, destination, messages):
     token = settings.get("telegram_token", "").strip()
     if not token:
         raise RuntimeError("توکن ربات وارد نشده است.")
-    proxy = telegram_proxy(settings.get("telegram_proxy", ""))
+    proxy = telegram_proxy(settings)
     if proxy["kind"] == "mtproto":
         api_id = settings.get("telegram_api_id", "").strip()
         api_hash = settings.get("telegram_api_hash", "").strip()
@@ -749,7 +749,12 @@ def send_telegram_batch(settings, destination, messages):
                 data={"chat_id": destination, "text": text},
                 proxies=proxies, timeout=(12, 35),
             )
-            payload = response.json()
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise RuntimeError(f"پاسخ تلگرام JSON معتبر نیست (HTTP {response.status_code}).") from exc
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"پاسخ تلگرام ساختار مورد انتظار را ندارد (HTTP {response.status_code}).")
             if response.status_code == 429 or payload.get("error_code") == 429:
                 retry = (payload.get("parameters") or {}).get("retry_after", 5)
                 raise RuntimeError(f"محدودیت تلگرام؛ {retry} ثانیه دیگر تلاش می‌شود.")
