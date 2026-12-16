@@ -43,6 +43,12 @@ CODAL_URL = "https://search.codal.ir/api/search/v2/q"
 PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 ARABIC_FIX = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "‌": "", "‍": ""})
 
+JALALI_MONTHS = (
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+)
+JALALI_WEEKDAYS = ("شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه")
+
 DEFAULTS = {
     "start_date": jdatetime.date.today().strftime("%Y/%m/%d"),
     "poll_interval": "45",
@@ -186,11 +192,38 @@ def normalize_symbol(value):
 
 def parse_jalali(value: str) -> date:
     digits = str(value or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2))
-    match = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", digits)
+    match = re.fullmatch(r"\s*(\d{4})/(\d{1,2})/(\d{1,2})\s*", digits)
     if not match:
-        raise ValueError("تاریخ باید به شکل ۱۴۰۵/۰۹/۲۵ وارد شود.")
+        raise ValueError("تاریخ باید شمسی و به شکل ۱۴۰۵/۰۹/۲۵ انتخاب شود.")
     jy, jm, jd = (int(match.group(i)) for i in (1, 2, 3))
     return jdatetime.date(jy, jm, jd).togregorian()
+
+
+def jalali_calendar_data(year: int, month: int) -> dict:
+    """Return a Saturday-first calendar grid for one Jalali month."""
+    if not 1200 <= year <= 1600 or not 1 <= month <= 12:
+        raise ValueError("سال یا ماه شمسی نامعتبر است.")
+    first_day = jdatetime.date(year, month, 1)
+    if month == 12:
+        next_month = jdatetime.date(year + 1, 1, 1)
+    else:
+        next_month = jdatetime.date(year, month + 1, 1)
+    days_in_month = (next_month.togregorian() - first_day.togregorian()).days
+    # Python weekday: Monday=0; Jalali week begins on Saturday=0.
+    leading_empty = (first_day.togregorian().weekday() + 2) % 7
+    cells = [None] * leading_empty + list(range(1, days_in_month + 1))
+    while len(cells) % 7:
+        cells.append(None)
+    today = jdatetime.date.today()
+    return {
+        "year": year,
+        "month": month,
+        "month_title": f"{JALALI_MONTHS[month - 1]} {str(year).translate(PERSIAN_DIGITS)}",
+        "month_name": JALALI_MONTHS[month - 1],
+        "days_in_month": days_in_month,
+        "cells": cells,
+        "today_day": today.day if today.year == year and today.month == month else 0,
+    }
 
 
 def jalali_text(gregorian: date) -> str:
@@ -1311,12 +1344,15 @@ def dashboard():
     cfg = get_settings()
     try:
         stored_start_date = parse_jalali(cfg["start_date"])
+        jalali_start = jdatetime.date.fromgregorian(date=stored_start_date)
     except (TypeError, ValueError):
-        stored_start_date = jdatetime.date.today().togregorian()
-    cfg["start_date_iso"] = stored_start_date.isoformat()
-    cfg["start_date"] = cfg["start_date"].translate(PERSIAN_DIGITS)
+        jalali_start = jdatetime.date.today()
+    cfg["start_date_ascii"] = jalali_start.strftime("%Y/%m/%d")
+    cfg["start_date_display"] = cfg["start_date_ascii"].translate(PERSIAN_DIGITS)
+    calendar = jalali_calendar_data(jalali_start.year, jalali_start.month)
     return render_template(
-        "dashboard.html", csrf=csrf_token(), settings=cfg,
+        "dashboard.html", csrf=csrf_token(), settings=cfg, calendar=calendar,
+        jalali_weekdays=JALALI_WEEKDAYS,
         watchlist=get_watchlist(), messages=get_message_rows(),
         running=get_worker().running, panel_path=PANEL_PATH,
         pending_count=pending_count(),
@@ -1345,12 +1381,7 @@ def update_settings():
             }
         else:
             start_date_input = request.form.get("start_date", "").strip()
-            # The calendar control submits an ISO Gregorian date (YYYY-MM-DD).
-            # Keep accepting Jalali dates from older clients for backward compatibility.
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", start_date_input):
-                parsed_start_date = date.fromisoformat(start_date_input)
-            else:
-                parsed_start_date = parse_jalali(start_date_input)
+            parsed_start_date = parse_jalali(start_date_input)
             start_date = jdatetime.date.fromgregorian(date=parsed_start_date).strftime("%Y/%m/%d")
             values = {
                 "start_date": start_date,
@@ -1367,6 +1398,17 @@ def update_settings():
         app.logger.exception("Failed to save panel settings")
         flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
+
+@bp.route("/api/jalali-calendar")
+@login_required
+def jalali_calendar():
+    try:
+        year = int(request.args.get("year", ""))
+        month = int(request.args.get("month", ""))
+        return jsonify(jalali_calendar_data(year, month))
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": str(exc) or "ماه شمسی نامعتبر است."}), 400
+
 
 @bp.route("/api/symbol-search")
 @login_required
