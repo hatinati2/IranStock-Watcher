@@ -680,6 +680,9 @@ def dispatch_outbox():
                 except Exception as exc:
                     attempts = int(row["attempts"]) + 1
                     delay = min(900, max(10, 2 ** min(attempts, 9)))
+                    retry_match = re.search(r"محدودیت تلگرام؛\\s*(\\d+)\\s*ثانیه", str(exc))
+                    if retry_match:
+                        delay = max(delay, min(3600, int(retry_match.group(1)) + 2))
                     with db_connect() as con:
                         con.execute(
                             "UPDATE deliveries SET status='pending', attempts=?, next_attempt=?, last_error=? WHERE id=?",
@@ -1033,14 +1036,16 @@ def start_monitor():
     if not get_watchlist():
         flash("ابتدا حداقل یک نماد به فهرست پایش اضافه کن.", "error")
     else:
+        state_set("monitor_enabled", True)
         get_worker().start()
-        flash("پایش TSETMC و کدال آغاز شد.", "success")
+        flash("پایش TSETMC و کدال آغاز شد؛ پس از راه‌اندازی مجدد سرور هم ادامه پیدا می‌کند.", "success")
     return redirect(url_for("panel.dashboard"))
 
 
 @bp.route("/stop", methods=["POST"])
 @login_required
 def stop_monitor():
+    state_set("monitor_enabled", False)
     get_worker().stop()
     flash("درخواست توقف پایش ثبت شد.", "success")
     return redirect(url_for("panel.dashboard"))
@@ -1118,6 +1123,8 @@ def bad_request(exc):
 
 
 init_db()
+if state_get("monitor_enabled", False):
+    get_worker().start()
 
 
 def main():
