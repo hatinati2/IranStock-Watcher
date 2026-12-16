@@ -167,9 +167,9 @@ class WatcherWebTests(unittest.TestCase):
     def test_vless_unsupported_transport_reports_actual_type(self):
         link = (
             "vless://11111111-1111-4111-8111-111111111111@example.com:443"
-            "?security=tls&type=xhttp"
+            "?security=tls&type=xhttp2"
         )
-        with self.assertRaisesRegex(ValueError, "xhttp"):
+        with self.assertRaisesRegex(ValueError, "xhttp2"):
             watcher.telegram_proxy({"telegram_proxy": link})
 
     def test_proxy_parsers(self):
@@ -228,6 +228,45 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(len(rows), len(symbols))
         self.assertTrue(all(row["source"] == "codal" for row in rows))
         self.assertEqual(watcher.pending_count(), len(symbols) * 2)
+
+    def test_dashboard_uses_calendar_date_picker_and_accepts_iso_date(self):
+        self.login()
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        self.assertIn(b'name="start_date" type="date"', page.data)
+        self.assertRegex(page.data, rb'value="[0-9]{4}-[0-9]{2}-[0-9]{2}"')
+
+        match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        selected = "2026-12-17"
+        response = self.client.post(watcher.PANEL_PATH + "/settings", data={
+            "csrf": csrf,
+            "start_date": selected,
+            "poll_interval": "45",
+            "codal_interval": "120",
+            "codal_enabled": "on",
+            "send_history": "on",
+        })
+        self.assertEqual(response.status_code, 302)
+        expected = watcher.jdatetime.date.fromgregorian(
+            date=watcher.date.fromisoformat(selected)
+        ).strftime("%Y/%m/%d")
+        self.assertEqual(watcher.get_settings()["start_date"], expected)
+
+    def test_invalid_calendar_date_does_not_raise_server_error(self):
+        self.login()
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        response = self.client.post(watcher.PANEL_PATH + "/settings", data={
+            "csrf": csrf,
+            "start_date": "2026-99-99",
+            "poll_interval": "45",
+            "codal_interval": "120",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(watcher.get_settings()["start_date"], "1405/09/25")
 
     def test_persian_date_input_is_normalized_for_codal_api(self):
         self.login()
