@@ -171,7 +171,7 @@ sudo ss -ltnp | grep ':4030'
 بررسی پاسخ محلی پنل از داخل سرور:
 
 ```bash
-curl -sS -o /dev/null -w 'HTTP %{http_code}\\n' http://127.0.0.1:4030/my-private-path/
+curl -sS -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:4030/my-private-path/
 ```
 
 پاسخ `200` یا `302` می‌تواند نشان دهد وب‌سرور پاسخ می‌دهد؛ برای بررسی کامل، آدرس پنل را در مرورگر نیز باز کن.
