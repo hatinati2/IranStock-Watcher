@@ -1,0 +1,22 @@
+[Unit]
+Description=IranStock Watcher Web Panel
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=iranstock
+Group=iranstock
+WorkingDirectory=/opt/iranstock-watcher/app
+EnvironmentFile=/etc/iranstock-watcher.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/iranstock-watcher/venv/bin/python /opt/iranstock-watcher/app/app.py
+Restart=always
+RestartSec=4
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/iranstock-watcher/data /opt/iranstock-watcher/app/runtime
+
+[Install]
+WantedBy=multi-user.target
