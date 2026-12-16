@@ -66,6 +66,19 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(vless["outbound"]["type"], "vless")
         hy2 = watcher.telegram_proxy({"telegram_proxy": "hysteria2://test-pass@example.com:443?sni=example.com"})
         self.assertEqual(hy2["outbound"]["type"], "hysteria2")
+        trojan = watcher.telegram_proxy({"telegram_proxy": "trojan://test-pass@example.com:443?sni=example.com&type=ws&path=%2Fedge"})
+        self.assertEqual(trojan["outbound"]["type"], "trojan")
+        tuic = watcher.telegram_proxy({"telegram_proxy": "tuic://11111111-1111-4111-8111-111111111111:test-pass@example.com:443?sni=example.com"})
+        self.assertEqual(tuic["outbound"]["type"], "tuic")
+        import base64, json
+        vmess_data = {"add":"example.com","port":"443","id":"11111111-1111-4111-8111-111111111111","aid":"0","net":"ws","host":"cdn.example.com","path":"/edge","tls":"tls","sni":"example.com"}
+        vmess_link = "vmess://" + base64.urlsafe_b64encode(json.dumps(vmess_data).encode()).decode().rstrip("=")
+        vmess = watcher.telegram_proxy({"telegram_proxy": vmess_link})
+        self.assertEqual(vmess["outbound"]["type"], "vmess")
+        ss_user = base64.urlsafe_b64encode(b"aes-128-gcm:test-password").decode().rstrip("=")
+        ss = watcher.telegram_proxy({"telegram_proxy": f"ss://{ss_user}@example.com:8388"})
+        self.assertEqual(ss["outbound"]["type"], "shadowsocks")
+        self.assertEqual(ss["outbound"]["method"], "aes-128-gcm")
 
     def test_codal_archive_checks_page_one_for_each_selected_symbol(self):
         symbols = ["افق", "وگردش", "شپلی", "نور", "غفارس", "وسکاب"]
