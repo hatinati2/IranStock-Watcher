@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, datetime
 from functools import wraps
 from pathlib import Path
@@ -83,12 +84,26 @@ xray_fingerprint = ""
 worker_instance = None
 
 
+@contextmanager
 def db_connect():
+    """Open one SQLite connection and always close it after the operation.
+
+    sqlite3.Connection's built-in context manager commits/rolls back but does
+    not close the file descriptor. This wrapper provides both transaction
+    handling and deterministic connection cleanup.
+    """
     con = sqlite3.connect(DB_PATH, timeout=30)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys=ON")
-    con.execute("PRAGMA journal_mode=WAL")
-    return con
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("PRAGMA journal_mode=WAL")
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 
 def init_db():
