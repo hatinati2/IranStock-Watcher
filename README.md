@@ -52,11 +52,143 @@ sudo bash /opt/iranstock-watcher/app/install_xray.sh
 داده‌ها و تنظیمات در `/opt/iranstock-watcher/data` ذخیره می‌شوند. توکن‌ها در فایل تنظیمات محلی سرور ذخیره شده و نباید در Git قرار گیرند.
 
 ## به‌روزرسانی
+برای دریافت آخرین نسخه از شاخه اصلی و راه‌اندازی مجدد پنل:
+
 ```bash
-cd /opt/iranstock-watcher/app
-sudo git pull
+sudo -u iranstock git -C /opt/iranstock-watcher/app pull --ff-only origin main
 sudo systemctl restart iranstock-watcher
 ```
+
+
+## مدیریت سرویس، ری‌استارت و مشاهده لاگ‌ها
+
+تمام فرمان‌های زیر را روی خود سرور Ubuntu اجرا کن. نام سرویس پنل `iranstock-watcher` است.
+
+### مشاهده وضعیت سرویس
+
+نمایش وضعیت کامل، زمان اجرا و پردازش‌های پنل:
+
+```bash
+sudo systemctl status iranstock-watcher --no-pager --full
+```
+
+فقط بررسی فعال یا غیرفعال بودن سرویس:
+
+```bash
+sudo systemctl is-active iranstock-watcher
+```
+
+### راه‌اندازی مجدد، شروع و توقف پنل
+
+ری‌استارت پنل پس از تغییر تنظیمات یا دریافت نسخه جدید:
+
+```bash
+sudo systemctl restart iranstock-watcher
+```
+
+شروع سرویس در صورت متوقف بودن:
+
+```bash
+sudo systemctl start iranstock-watcher
+```
+
+توقف سرویس:
+
+```bash
+sudo systemctl stop iranstock-watcher
+```
+
+فعال بودن خودکار سرویس هنگام روشن‌شدن سرور:
+
+```bash
+sudo systemctl enable iranstock-watcher
+```
+
+### مشاهده لاگ‌های پنل
+
+۱۰۰ خط آخر لاگ:
+
+```bash
+sudo journalctl -u iranstock-watcher -n 100 --no-pager
+```
+
+مشاهده زنده لاگ‌ها (برای خروج از حالت زنده، `Ctrl + C` بزن):
+
+```bash
+sudo journalctl -u iranstock-watcher -f
+```
+
+فقط خطاهای اخیر سرویس:
+
+```bash
+sudo journalctl -u iranstock-watcher -p err -n 100 --no-pager
+```
+
+لاگ‌های سرویس از زمان بوت فعلی:
+
+```bash
+sudo journalctl -u iranstock-watcher -b --no-pager
+```
+
+### مشاهده لاگ موتورهای پراکسی
+
+لاگ sing-box:
+
+```bash
+sudo tail -n 100 /opt/iranstock-watcher/data/singbox.log
+```
+
+مشاهده زنده لاگ sing-box:
+
+```bash
+sudo tail -f /opt/iranstock-watcher/data/singbox.log
+```
+
+لاگ Xray برای VLESS + XHTTP:
+
+```bash
+sudo tail -n 100 /opt/iranstock-watcher/data/xray-runtime.log
+```
+
+مشاهده زنده لاگ Xray:
+
+```bash
+sudo tail -f /opt/iranstock-watcher/data/xray-runtime.log
+```
+
+این فایل‌ها پس از اجرای موتور مربوطه ایجاد می‌شوند؛ ممکن است پیش از اولین استفاده وجود نداشته باشند.
+
+### بررسی پورت و پاسخ HTTP پنل
+
+در فرمان‌های زیر، `PORT` را با پورتی که هنگام نصب انتخاب کردی و `PANEL_PATH` را با مسیر اختصاصی پنل خودت جایگزین کن. برای نمونه اگر پورت `4030` و مسیر `my-private-path` باشد:
+
+بررسی اینکه برنامه روی پورت موردنظر گوش می‌دهد:
+
+```bash
+sudo ss -ltnp | grep ':4030'
+```
+
+بررسی پاسخ محلی پنل از داخل سرور:
+
+```bash
+curl -sS -o /dev/null -w 'HTTP %{http_code}\\n' http://127.0.0.1:4030/my-private-path/
+```
+
+پاسخ `200` یا `302` می‌تواند نشان دهد وب‌سرور پاسخ می‌دهد؛ برای بررسی کامل، آدرس پنل را در مرورگر نیز باز کن.
+
+### دریافت آخرین نسخه از GitHub
+
+فرمان به‌روزرسانی امن پروژه:
+
+```bash
+sudo -u iranstock git -C /opt/iranstock-watcher/app pull --ff-only origin main
+sudo systemctl restart iranstock-watcher
+sudo systemctl status iranstock-watcher --no-pager --full
+```
+
+### نکته مهم هنگام ارسال لاگ برای عیب‌یابی
+
+خروجی `journalctl` و فایل‌های لاگ پراکسی را می‌توان برای بررسی خطا فرستاد، اما قبل از ارسال، هرگونه توکن، UUID، آدرس خصوصی یا اطلاعات محرمانه را حذف یا مخفی کن. فایل `/etc/iranstock-watcher.env` را برای دیگران ارسال نکن؛ این فایل حاوی اطلاعات ورود و کلیدهای محرمانه است.
 
 ## وضعیت پروژه
 نسخه وب به‌صورت مستقل از رابط دسکتاپ پیاده‌سازی شده است. پیش از استفاده عملی، اتصال زنده به TSETMC، کدال، تلگرام و پراکسی روی سرور مقصد باید آزمایش شود.
