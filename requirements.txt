@@ -3,3 +3,4 @@ requests[socks]>=2.32.3,<3
 jdatetime>=5.2,<6
 Telethon>=1.45,<2
 TelethonFakeTLS>=0.1
+gunicorn>=23,<24
