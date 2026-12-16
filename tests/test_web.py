@@ -81,9 +81,9 @@ class WatcherWebTests(unittest.TestCase):
 
         fake_session = FakeSession()
         settings = {"telegram_token": "123456:TEST_TOKEN", "telegram_proxy": ""}
-        with patch.object(watcher.requests, "Session", return_value=fake_session), \\
-             patch.object(watcher.time, "sleep"):
-            watcher.send_telegram_batch(settings, "111111", ["test message"])
+        with patch.object(watcher.requests, "Session", return_value=fake_session):
+            with patch.object(watcher.time, "sleep"):
+                watcher.send_telegram_batch(settings, "111111", ["test message"])
 
         self.assertEqual(len(fake_session.calls), 1)
         self.assertIn("api.telegram.org/bot123456:TEST_TOKEN/sendMessage", fake_session.calls[0][0])
