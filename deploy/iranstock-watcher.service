@@ -14,9 +14,11 @@ ExecStart=/opt/iranstock-watcher/venv/bin/gunicorn --workers 1 --threads 8 --tim
 Restart=always
 RestartSec=4
 NoNewPrivileges=true
+UMask=0077
+ProtectHome=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=/opt/iranstock-watcher/data /opt/iranstock-watcher/app/runtime
+ReadWritePaths=/opt/iranstock-watcher/data
 
 [Install]
 WantedBy=multi-user.target
