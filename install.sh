@@ -82,7 +82,7 @@ python3 -m venv "$ROOT_DIR/venv"
 "$ROOT_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt"
 
 export APP_PORT PANEL_PATH ADMIN_USER ADMIN_PASSWORD DATA_DIR
-python3 - "$ENV_FILE" <<'PY'
+"$ROOT_DIR/venv/bin/python" - "$ENV_FILE" <<'PY'
 import os, secrets, sys
 from werkzeug.security import generate_password_hash
 
