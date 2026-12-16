@@ -841,8 +841,11 @@ def start_singbox(outbound):
         check = subprocess.run([exe, "check", "-c", str(cfg_path)], capture_output=True, text=True, timeout=20)
         if check.returncode:
             raise RuntimeError("sing-box کانفیگ را نپذیرفت: " + (check.stderr or check.stdout)[-1200:])
-        log = open(log_path, "a", encoding="utf-8")
-        singbox_process = subprocess.Popen([exe, "run", "-c", str(cfg_path)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        with open(log_path, "a", encoding="utf-8") as log:
+            singbox_process = subprocess.Popen(
+                [exe, "run", "-c", str(cfg_path)],
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
         singbox_port = local_port
         singbox_fingerprint = fingerprint
         deadline = time.time() + 10
@@ -903,11 +906,11 @@ def start_xray(outbound):
             detail = (check.stderr or check.stdout or "خطای نامشخص")[-1600:]
             raise RuntimeError("Xray کانفیگ VLESS XHTTP را نپذیرفت: " + detail)
 
-        log = open(log_path, "a", encoding="utf-8")
-        xray_process = subprocess.Popen(
-            [exe, "run", "-config", str(cfg_path)],
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-        )
+        with open(log_path, "a", encoding="utf-8") as log:
+            xray_process = subprocess.Popen(
+                [exe, "run", "-config", str(cfg_path)],
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
         xray_port = local_port
         xray_fingerprint = fingerprint
 
