@@ -72,6 +72,60 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIsNotNone(watcher.codal_date(report))
         self.assertEqual(watcher.normalize_symbol("وسكاب"), watcher.normalize_symbol("وسکاب"))
 
+
+    def test_tsetmc_and_codal_messages_route_to_separate_channels(self):
+        settings = {
+            "telegram_token": "123456:TEST_TOKEN",
+            "telegram_chat_id": "personal-chat",
+            "telegram_channel_id": "",
+            "telegram_tsetmc_channel_id": "@observer-channel",
+            "telegram_codal_channel_id": "@codal-channel",
+        }
+        self.assertEqual(
+            watcher.destinations(settings, "tsetmc"),
+            ["personal-chat", "@observer-channel"],
+        )
+        self.assertEqual(
+            watcher.destinations(settings, "codal"),
+            ["personal-chat", "@codal-channel"],
+        )
+
+        watcher.record_message(
+            "tsetmc", "observer-1", "فولاد", "پیام ناظر", "", "1405/10/01", "", settings
+        )
+        watcher.record_message(
+            "codal", "codal-1", "فولاد", "اطلاعیه کدال", "", "1405/10/01", "https://codal.ir", settings
+        )
+        with watcher.db_connect() as con:
+            tsetmc_targets = {
+                row["destination"] for row in con.execute(
+                    "SELECT d.destination FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.source='tsetmc'"
+                )
+            }
+            codal_targets = {
+                row["destination"] for row in con.execute(
+                    "SELECT d.destination FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.source='codal'"
+                )
+            }
+        self.assertEqual(tsetmc_targets, {"personal-chat", "@observer-channel"})
+        self.assertEqual(codal_targets, {"personal-chat", "@codal-channel"})
+
+    def test_legacy_shared_channel_is_used_until_dedicated_channels_are_configured(self):
+        settings = {
+            "telegram_chat_id": "personal-chat",
+            "telegram_channel_id": "@old-shared-channel",
+            "telegram_tsetmc_channel_id": "",
+            "telegram_codal_channel_id": "",
+        }
+        self.assertEqual(
+            watcher.destinations(settings, "tsetmc"),
+            ["personal-chat", "@old-shared-channel"],
+        )
+        self.assertEqual(
+            watcher.destinations(settings, "codal"),
+            ["personal-chat", "@old-shared-channel"],
+        )
+
     def test_send_telegram_batch_uses_settings_for_proxy_parser(self):
         class FakeResponse:
             status_code = 200
@@ -254,6 +308,8 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIn("پایش متوقف است", html)
         self.assertIn('id="stop-monitor-button" class="danger" type="submit" disabled', html)
         self.assertIn('id="jalali-calendar"', html)
+        self.assertIn('name="telegram_tsetmc_channel_id"', html)
+        self.assertIn('name="telegram_codal_channel_id"', html)
         self.assertIn('name="start_date" type="hidden"', html)
         self.assertIn("شنبه", html)
         self.assertNotIn('type="date"', html)
@@ -336,7 +392,8 @@ class WatcherWebTests(unittest.TestCase):
             "csrf": self.client.get(watcher.PANEL_PATH + "/").data.decode().split('name="csrf-token" content="')[1].split('"')[0],
             "telegram_token": "123456:NEW_TOKEN",
             "telegram_chat_id": "333333",
-            "telegram_channel_id": "-100444444",
+            "telegram_tsetmc_channel_id": "-100555555",
+            "telegram_codal_channel_id": "-100666666",
             "telegram_proxy": "",
             "telegram_api_id": "",
             "telegram_api_hash": "",
@@ -344,6 +401,8 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         settings = watcher.get_settings()
         self.assertEqual(settings["telegram_token"], "123456:NEW_TOKEN")
+        self.assertEqual(settings["telegram_tsetmc_channel_id"], "-100555555")
+        self.assertEqual(settings["telegram_codal_channel_id"], "-100666666")
         self.assertEqual(settings["start_date"], original_date)
         self.assertEqual(settings["codal_enabled"], "1")
 
