@@ -1291,6 +1291,11 @@ def logout():
 @login_required
 def dashboard():
     cfg = get_settings()
+    try:
+        stored_start_date = parse_jalali(cfg["start_date"])
+    except (TypeError, ValueError):
+        stored_start_date = jdatetime.date.today().togregorian()
+    cfg["start_date_iso"] = stored_start_date.isoformat()
     cfg["start_date"] = cfg["start_date"].translate(PERSIAN_DIGITS)
     return render_template(
         "dashboard.html", csrf=csrf_token(), settings=cfg,
@@ -1322,7 +1327,12 @@ def update_settings():
             }
         else:
             start_date_input = request.form.get("start_date", "").strip()
-            parsed_start_date = parse_jalali(start_date_input)
+            # The calendar control submits an ISO Gregorian date (YYYY-MM-DD).
+            # Keep accepting Jalali dates from older clients for backward compatibility.
+            if re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", start_date_input):
+                parsed_start_date = date.fromisoformat(start_date_input)
+            else:
+                parsed_start_date = parse_jalali(start_date_input)
             start_date = jdatetime.date.fromgregorian(date=parsed_start_date).strftime("%Y/%m/%d")
             values = {
                 "start_date": start_date,
@@ -1336,6 +1346,7 @@ def update_settings():
         save_settings(values)
         flash("تنظیمات ذخیره شد.", "success")
     except Exception as exc:
+        app.logger.exception("Failed to save panel settings")
         flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
 
