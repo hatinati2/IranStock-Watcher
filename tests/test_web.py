@@ -113,6 +113,23 @@ class WatcherWebTests(unittest.TestCase):
         self.assertTrue(all(row["source"] == "codal" for row in rows))
         self.assertEqual(watcher.pending_count(), len(symbols) * 2)
 
+    def test_persian_date_input_is_normalized_for_codal_api(self):
+        self.login()
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        response = self.client.post(watcher.PANEL_PATH + "/settings", data={
+            "csrf": csrf,
+            "start_date": "۱۴۰۵/۰۹/۲۵",
+            "poll_interval": "45",
+            "codal_interval": "120",
+            "codal_enabled": "on",
+            "send_history": "on",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(watcher.get_settings()["start_date"], "1405/09/25")
+
     def test_settings_forms_do_not_clear_other_settings(self):
         self.login()
         original_date = watcher.get_settings()["start_date"]
