@@ -47,6 +47,22 @@ class WatcherWebTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 302)
 
+    def test_db_connect_closes_connection_after_success(self):
+        with watcher.db_connect() as con:
+            con.execute("SELECT 1").fetchone()
+        with self.assertRaises(watcher.sqlite3.ProgrammingError):
+            con.execute("SELECT 1")
+
+    def test_db_connect_closes_connection_after_exception(self):
+        connection = None
+        with self.assertRaisesRegex(RuntimeError, "test rollback"):
+            with watcher.db_connect() as con:
+                connection = con
+                con.execute("SELECT 1")
+                raise RuntimeError("test rollback")
+        with self.assertRaises(watcher.sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
     def test_jalali_date_round_trip(self):
         value = watcher.parse_jalali("1405/09/25")
         self.assertEqual(watcher.jalali_text(value), "۱۴۰۵/۰۹/۲۵")
