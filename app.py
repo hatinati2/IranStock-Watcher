@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -720,6 +721,8 @@ def poll_tsetmc(settings, watchlist):
         history_key = "tsetmc_history_done_" + code + "_" + start.isoformat()
         history_done = bool(state_get(history_key, False))
         new_seen = []
+        history_enabled = settings.get("send_history") == "1"
+        first_baseline = state_get(seen_key, None) is None
         for message in sorted(messages, key=lambda x: (parse_tsetmc_date(x) or date.max, str(x.get("hEven", "")))):
             published = parse_tsetmc_date(message)
             if not published or published < start:
@@ -735,10 +738,10 @@ def poll_tsetmc(settings, watchlist):
             if not ext:
                 ext = hashlib.sha1(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             new_seen.append(ext)
-            if not history_done or ext not in seen:
+            if (history_enabled and not history_done) or (not first_baseline and ext not in seen):
                 store_tsetmc(item, message, settings)
         state_set(seen_key, list(dict.fromkeys(new_seen + list(seen)))[:5000])
-        if settings.get("send_history") == "1":
+        if history_enabled:
             state_set(history_key, True)
         time.sleep(0.35)
 
@@ -813,15 +816,25 @@ def monitor_cycle():
     try:
         poll_tsetmc(settings, watchlist)
         state_set("tsetmc_last_ok", datetime.now().isoformat(timespec="seconds"))
+        state_set("tsetmc_last_error", "")
     except Exception as exc:
         state_set("tsetmc_last_error", str(exc)[:500])
-    try:
-        poll_codal(settings, watchlist)
-        state_set("codal_last_ok", datetime.now().isoformat(timespec="seconds"))
-    except Exception as exc:
-        state_set("codal_last_error", str(exc)[:500])
+    if settings.get("codal_enabled") == "1":
+        last_codal = float(state_get("codal_last_poll_epoch", 0) or 0)
+        codal_interval = max(60, min(1800, int(settings.get("codal_interval", "120") or 120)))
+        if time.time() - last_codal >= codal_interval:
+            try:
+                poll_codal(settings, watchlist)
+                state_set("codal_last_ok", datetime.now().isoformat(timespec="seconds"))
+                state_set("codal_last_error", "")
+                state_set("codal_last_poll_epoch", time.time())
+            except Exception as exc:
+                state_set("codal_last_error", str(exc)[:500])
+                # Back off briefly after a failed pass instead of hammering Codal.
+                state_set("codal_last_poll_epoch", time.time() - max(0, codal_interval - 60))
     try:
         dispatch_outbox()
+        state_set("telegram_last_error", "")
     except Exception as exc:
         state_set("telegram_last_error", str(exc)[:500])
 
@@ -878,7 +891,7 @@ def protect_posts():
     if request.method == "POST":
         expected = session.get("csrf", "")
         supplied = request.form.get("csrf", "") or request.headers.get("X-CSRF-Token", "")
-        if not expected or not supplied or not hashlib.compare_digest(expected, supplied):
+        if not expected or not supplied or not hmac.compare_digest(expected, supplied):
             abort(400, "درخواست نامعتبر است؛ صفحه را تازه‌سازی کن.")
 
 
