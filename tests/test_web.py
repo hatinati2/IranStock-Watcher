@@ -56,6 +56,63 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIsNotNone(watcher.codal_date(report))
         self.assertEqual(watcher.normalize_symbol("وسكاب"), watcher.normalize_symbol("وسکاب"))
 
+    def test_send_telegram_batch_uses_settings_for_proxy_parser(self):
+        class FakeResponse:
+            status_code = 200
+            ok = True
+
+            @staticmethod
+            def json():
+                return {"ok": True}
+
+        class FakeSession:
+            def __init__(self):
+                self.calls = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return FakeResponse()
+
+        fake_session = FakeSession()
+        settings = {"telegram_token": "123456:TEST_TOKEN", "telegram_proxy": ""}
+        with patch.object(watcher.requests, "Session", return_value=fake_session), \\
+             patch.object(watcher.time, "sleep"):
+            watcher.send_telegram_batch(settings, "111111", ["test message"])
+
+        self.assertEqual(len(fake_session.calls), 1)
+        self.assertIn("api.telegram.org/bot123456:TEST_TOKEN/sendMessage", fake_session.calls[0][0])
+
+    def test_send_telegram_batch_handles_non_object_api_response(self):
+        class FakeResponse:
+            status_code = 200
+            ok = True
+
+            @staticmethod
+            def json():
+                return "unexpected string response"
+
+        class FakeSession:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            @staticmethod
+            def post(url, **kwargs):
+                return FakeResponse()
+
+        settings = {"telegram_token": "123456:TEST_TOKEN", "telegram_proxy": ""}
+        with patch.object(watcher.requests, "Session", return_value=FakeSession()):
+            with self.assertRaisesRegex(RuntimeError, "ساختار مورد انتظار"):
+                watcher.send_telegram_batch(settings, "111111", ["test message"])
+
     def test_proxy_parsers(self):
         direct = watcher.telegram_proxy({"telegram_proxy": "socks5h://127.0.0.1:1080"})
         self.assertEqual(direct["kind"], "http")
