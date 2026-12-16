@@ -59,6 +59,26 @@ label { display: block; color: #c7d4e5; font-size: 13px; margin: 11px 0 6px; }
 .stat-card strong { font-size: 18px; }
 .url-small { font-size: 12px !important; direction: ltr; text-align: right; }
 .ok { color: var(--accent) !important; }
+.monitor-status-banner {
+  display: flex; align-items: center; gap: 13px; padding: 15px 18px;
+  margin-bottom: 14px; border: 1px solid var(--border); border-radius: 14px;
+  background: linear-gradient(110deg, #16253b, var(--panel));
+  transition: background .2s ease, border-color .2s ease;
+}
+.monitor-status-banner.is-running { border-color: #28745e; background: linear-gradient(110deg, #123b34, #142b35); }
+.monitor-status-banner.is-stopped { border-color: #665044; background: linear-gradient(110deg, #302a2b, #1d2737); }
+.monitor-status-banner.is-unavailable { border-color: #8a6740; background: linear-gradient(110deg, #3a3023, #1d2737); }
+.monitor-status-indicator { flex: 0 0 13px; width: 13px; height: 13px; border-radius: 50%; background: #9eacc1; box-shadow: 0 0 0 5px #9eacc11c; }
+.is-running .monitor-status-indicator { background: #55c2a2; box-shadow: 0 0 0 5px #55c2a225; }
+.is-stopped .monitor-status-indicator { background: #e87979; box-shadow: 0 0 0 5px #e8797925; }
+.is-unavailable .monitor-status-indicator { background: #e9b56b; box-shadow: 0 0 0 5px #e9b56b25; }
+.monitor-status-copy { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.monitor-status-copy strong { font-size: 16px; }
+.is-running .monitor-status-copy strong { color: #8de0c2; }
+.is-stopped .monitor-status-copy strong { color: #ffc0c0; }
+.is-unavailable .monitor-status-copy strong { color: #f2c77f; }
+.monitor-status-copy span { color: #c1ccdc; font-size: 12px; line-height: 1.7; }
+.monitor-status-refresh { margin-right: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .action-bar { display: flex; align-items: center; gap: 9px; padding: 10px 12px; margin-bottom: 14px; }
 .action-bar form { margin: 0; }
 .action-bar .hint { margin-right: auto; font-size: 12px; }
@@ -138,4 +158,10 @@ footer { color: #74839b; text-align: center; font-size: 11px; padding: 24px 0 0;
   .action-bar .hint { width: 100%; margin: 0; }
   .watchlist { grid-template-columns: 1fr; }
   .two-col { grid-template-columns: 1fr; }
+}
+
+button:disabled { cursor: not-allowed; opacity: .42; filter: saturate(.35); box-shadow: none; }
+@media (max-width: 560px) {
+  .monitor-status-banner { align-items: flex-start; flex-wrap: wrap; padding: 13px; }
+  .monitor-status-refresh { width: 100%; margin-right: 26px; }
 }
