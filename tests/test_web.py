@@ -113,6 +113,39 @@ class WatcherWebTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ساختار مورد انتظار"):
                 watcher.send_telegram_batch(settings, "111111", ["test message"])
 
+    def test_vless_xhttp_builds_official_xray_outbound(self):
+        link = (
+            "vless://11111111-1111-4111-8111-111111111111@node.example.com:443"
+            "?encryption=none&security=reality&sni=front.example.com&fp=chrome"
+            "&pbk=PUBLIC_KEY&sid=abcd&spx=%2F&type=xhttp&host=front.example.com"
+            "&path=%2Fedge&mode=packet-up"
+            "&extra=%7B%22headers%22%3A%7B%22X-Test%22%3A%22ok%22%7D%7D"
+        )
+        proxy = watcher.telegram_proxy({"telegram_proxy": link})
+        self.assertEqual(proxy["kind"], "xray")
+        outbound = proxy["outbound"]
+        self.assertEqual(outbound["protocol"], "vless")
+        self.assertEqual(outbound["settings"]["vnext"][0]["address"], "node.example.com")
+        self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["encryption"], "none")
+        stream = outbound["streamSettings"]
+        self.assertEqual(stream["network"], "xhttp")
+        self.assertEqual(stream["security"], "reality")
+        self.assertEqual(stream["realitySettings"]["publicKey"], "PUBLIC_KEY")
+        self.assertEqual(stream["realitySettings"]["shortId"], "abcd")
+        self.assertEqual(stream["realitySettings"]["spiderX"], "/")
+        self.assertEqual(stream["xhttpSettings"]["host"], "front.example.com")
+        self.assertEqual(stream["xhttpSettings"]["path"], "/edge")
+        self.assertEqual(stream["xhttpSettings"]["mode"], "packet-up")
+        self.assertEqual(stream["xhttpSettings"]["extra"]["headers"]["X-Test"], "ok")
+
+    def test_vless_xhttp_rejects_malformed_extra_json(self):
+        link = (
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443"
+            "?security=tls&type=xhttp&extra=%7Bnot-json"
+        )
+        with self.assertRaisesRegex(ValueError, "extra"):
+            watcher.telegram_proxy({"telegram_proxy": link})
+
     def test_vless_native_http_and_quic_transports(self):
         http_link = (
             "vless://11111111-1111-4111-8111-111111111111@example.com:443"
