@@ -18,6 +18,8 @@ body { margin: 0; background: radial-gradient(circle at 85% 0%, #142944 0, var(-
 button, input, textarea { font: inherit; }
 button { cursor: pointer; border: 0; border-radius: 9px; padding: 10px 15px; color: #071712; font-weight: 700; }
 input, textarea { width: 100%; color: var(--text); background: #0c1728; border: 1px solid var(--border); border-radius: 9px; padding: 10px 11px; outline: none; }
+input[type="date"] { direction: ltr; text-align: left; min-height: 42px; color-scheme: dark; }
+.date-hint { display: block; margin-top: 6px; line-height: 1.8; }
 input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #55c2a21b; }
 label { display: block; color: #c7d4e5; font-size: 13px; margin: 11px 0 6px; }
 .shell { max-width: 1540px; margin: auto; padding: 24px clamp(12px, 2vw, 30px) 36px; }
