@@ -128,8 +128,9 @@
           <div class="panel-body">
             <form method="post" action="{{ url_for('panel.update_settings') }}" class="settings-form">
               <input type="hidden" name="csrf" value="{{ csrf }}">
-              <label>تاریخ شروع شمسی</label>
-              <input name="start_date" value="{{ settings.start_date }}" placeholder="۱۴۰۵/۰۹/۲۵" required>
+              <label for="start-date">تاریخ شروع (انتخاب از تقویم)</label>
+              <input id="start-date" name="start_date" type="date" value="{{ settings.start_date_iso }}" required>
+              <small class="date-hint">برای انتخاب تاریخ، روی فیلد بزن و روز موردنظر را از تقویم انتخاب کن. تاریخ در سامانه به شمسی ذخیره می‌شود.</small>
               <div class="two-col">
                 <div><label>فاصله TSETMC (ثانیه)</label><input name="poll_interval" type="number" min="20" max="600" value="{{ settings.poll_interval }}"></div>
                 <div><label>فاصله کدال (ثانیه)</label><input name="codal_interval" type="number" min="60" max="1800" value="{{ settings.codal_interval }}"></div>
