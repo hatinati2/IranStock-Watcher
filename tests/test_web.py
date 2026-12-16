@@ -113,6 +113,31 @@ class WatcherWebTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ساختار مورد انتظار"):
                 watcher.send_telegram_batch(settings, "111111", ["test message"])
 
+    def test_vless_native_http_and_quic_transports(self):
+        http_link = (
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443"
+            "?security=tls&type=http&host=cdn.example.com&path=%2Fedge"
+        )
+        http_proxy = watcher.telegram_proxy({"telegram_proxy": http_link})
+        self.assertEqual(http_proxy["outbound"]["transport"], {
+            "type": "http", "host": ["cdn.example.com"], "path": "/edge"
+        })
+
+        quic_link = (
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443"
+            "?security=none&type=quic"
+        )
+        quic_proxy = watcher.telegram_proxy({"telegram_proxy": quic_link})
+        self.assertEqual(quic_proxy["outbound"]["transport"], {"type": "quic"})
+
+    def test_vless_unsupported_transport_reports_actual_type(self):
+        link = (
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443"
+            "?security=tls&type=xhttp"
+        )
+        with self.assertRaisesRegex(ValueError, "xhttp"):
+            watcher.telegram_proxy({"telegram_proxy": link})
+
     def test_proxy_parsers(self):
         direct = watcher.telegram_proxy({"telegram_proxy": "socks5h://127.0.0.1:1080"})
         self.assertEqual(direct["kind"], "http")
