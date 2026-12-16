@@ -418,6 +418,123 @@ def add_delivery_log(message, delivery, status, error=""):
         )
 
 
+def parse_vmess(raw):
+    import base64
+    payload = raw[len("vmess://"):].split("#", 1)[0].split("?", 1)[0]
+    payload += "=" * (-len(payload) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload.encode()).decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("بدنه لینک VMess معتبر نیست.") from exc
+    server = data.get("add") or data.get("address")
+    port = int(data.get("port") or 0)
+    user_id = data.get("id") or data.get("uuid")
+    if not server or not port or not user_id:
+        raise ValueError("لینک VMess باید add، port و id داشته باشد.")
+    out = {
+        "type": "vmess", "tag": "proxy-out", "server": server,
+        "server_port": port, "uuid": user_id,
+        "security": data.get("scy") or data.get("cipher") or "auto",
+        "alter_id": int(data.get("aid") or data.get("alterId") or 0),
+    }
+    tls_mode = str(data.get("tls") or "").lower()
+    if tls_mode in {"tls", "true", "1"}:
+        tls = {"enabled": True, "server_name": data.get("sni") or data.get("host") or server}
+        if data.get("alpn"):
+            tls["alpn"] = [x.strip() for x in str(data["alpn"]).split(",") if x.strip()]
+        out["tls"] = tls
+    net = str(data.get("net") or "tcp").lower()
+    path = data.get("path") or ""
+    host = data.get("host") or ""
+    if net in {"ws", "websocket"}:
+        transport = {"type": "ws"}
+        if path:
+            transport["path"] = path
+        if host:
+            transport["headers"] = {"Host": host}
+        out["transport"] = transport
+    elif net == "grpc":
+        out["transport"] = {"type": "grpc", "service_name": path.lstrip("/")}
+    elif net in {"httpupgrade", "http-upgrade"}:
+        out["transport"] = {"type": "httpupgrade", "path": path}
+    elif net not in {"tcp", "raw", ""}:
+        raise ValueError("نوع انتقال VMess پشتیبانی نمی‌شود.")
+    return out
+
+
+def parse_trojan(raw):
+    parsed = urllib.parse.urlsplit(raw)
+    server, port = parsed.hostname, parsed.port
+    password = urllib.parse.unquote(parsed.username or "")
+    if not server or not port or not password:
+        raise ValueError("لینک Trojan باید رمز، سرور و پورت داشته باشد.")
+    q = urllib.parse.parse_qs(parsed.query)
+    tls = {"enabled": True, "server_name": (q.get("sni") or q.get("peer") or [server])[0]}
+    alpn = (q.get("alpn") or [""])[0]
+    if alpn:
+        tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+    out = {"type": "trojan", "tag": "proxy-out", "server": server, "server_port": port, "password": password, "tls": tls}
+    net = (q.get("type") or q.get("network") or ["tcp"])[0].lower()
+    path = (q.get("path") or [""])[0]
+    host = (q.get("host") or [""])[0]
+    if net in {"ws", "websocket"}:
+        transport = {"type": "ws"}
+        if path:
+            transport["path"] = path
+        if host:
+            transport["headers"] = {"Host": host}
+        out["transport"] = transport
+    elif net == "grpc":
+        out["transport"] = {"type": "grpc", "service_name": (q.get("serviceName") or [path.lstrip("/")])[0]}
+    elif net not in {"tcp", "raw", ""}:
+        raise ValueError("نوع انتقال Trojan پشتیبانی نمی‌شود.")
+    return out
+
+
+def parse_shadowsocks(raw):
+    import base64
+    payload = raw[len("ss://"):].split("#", 1)[0].split("?", 1)[0]
+    if "@" not in payload:
+        payload += "=" * (-len(payload) % 4)
+        try:
+            payload = base64.urlsafe_b64decode(payload.encode()).decode("utf-8")
+        except Exception as exc:
+            raise ValueError("بخش رمزگذاری‌شده لینک Shadowsocks معتبر نیست.") from exc
+    parsed = urllib.parse.urlsplit("ss://" + payload)
+    server, port = parsed.hostname, parsed.port
+    userinfo = urllib.parse.unquote(parsed.username or "")
+    if not server or not port or ":" not in userinfo:
+        raise ValueError("لینک Shadowsocks باید method:password@server:port داشته باشد.")
+    method, password = userinfo.split(":", 1)
+    if not method or not password:
+        raise ValueError("روش رمزنگاری یا رمز Shadowsocks خالی است.")
+    return {
+        "type": "shadowsocks", "tag": "proxy-out", "server": server,
+        "server_port": port, "method": method, "password": password,
+    }
+
+
+def parse_tuic(raw):
+    parsed = urllib.parse.urlsplit(raw)
+    server, port = parsed.hostname, parsed.port
+    uuid = urllib.parse.unquote(parsed.username or "")
+    password = urllib.parse.unquote(parsed.password or "")
+    if not server or not port or not uuid or not password:
+        raise ValueError("لینک TUIC باید UUID، رمز، سرور و پورت داشته باشد.")
+    q = urllib.parse.parse_qs(parsed.query)
+    tls = {"enabled": True, "server_name": (q.get("sni") or [server])[0], "alpn": (q.get("alpn") or ["h3"])[0].split(",")}
+    insecure = (q.get("allowInsecure") or q.get("insecure") or [""])[0]
+    if insecure in {"1", "true", "yes"}:
+        tls["insecure"] = True
+    return {
+        "type": "tuic", "tag": "proxy-out", "server": server, "server_port": port,
+        "uuid": uuid, "password": password,
+        "congestion_control": (q.get("congestion_control") or ["bbr"])[0],
+        "udp_relay_mode": (q.get("udp_relay_mode") or ["native"])[0],
+        "tls": tls,
+    }
+
+
 def telegram_proxy(settings):
     raw = (settings.get("telegram_proxy") or "").strip()
     if not raw:
@@ -446,11 +563,19 @@ def telegram_proxy(settings):
         if not p.hostname or not p.port:
             raise ValueError("آدرس پراکسی باید شامل سرور و پورت باشد.")
         return {"kind": "http", "url": raw}
-    if scheme == "vless":
-        return {"kind": "singbox", "protocol": "VLESS", "outbound": parse_vless(raw)}
-    if scheme in {"hysteria2", "hy2"}:
-        return {"kind": "singbox", "protocol": "Hysteria2", "outbound": parse_hy2(raw)}
-    raise ValueError("نوع پراکسی پشتیبانی نمی‌شود. HTTP/SOCKS5، VLESS، Hysteria2 یا لینک t.me/proxy را وارد کن.")
+    parsers = {
+        "vless": ("VLESS", parse_vless),
+        "vmess": ("VMess", parse_vmess),
+        "trojan": ("Trojan", parse_trojan),
+        "ss": ("Shadowsocks", parse_shadowsocks),
+        "tuic": ("TUIC", parse_tuic),
+        "hysteria2": ("Hysteria2", parse_hy2),
+        "hy2": ("Hysteria2", parse_hy2),
+    }
+    if scheme in parsers:
+        label, parser = parsers[scheme]
+        return {"kind": "singbox", "protocol": label, "outbound": parser(raw)}
+    raise ValueError("پروکسی پشتیبانی نمی‌شود. HTTP/SOCKS5، MTProxy یا لینک‌های VLESS، VMess، Trojan، Shadowsocks، TUIC و Hysteria2 را وارد کن.")
 
 
 def parse_vless(raw):
