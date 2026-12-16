@@ -502,17 +502,26 @@ def parse_shadowsocks(raw):
             raise ValueError("بخش رمزگذاری‌شده لینک Shadowsocks معتبر نیست.") from exc
     parsed = urllib.parse.urlsplit("ss://" + payload)
     server, port = parsed.hostname, parsed.port
-    userinfo = urllib.parse.unquote(parsed.username or "")
-    if not server or not port or ":" not in userinfo:
+    username = urllib.parse.unquote(parsed.username or "")
+    password_part = urllib.parse.unquote(parsed.password or "")
+    # SIP002 links encode method:password as base64 in the username.
+    if ":" not in username:
+        try:
+            decoded = base64.urlsafe_b64decode((username + "=" * (-len(username) % 4)).encode()).decode("utf-8")
+            if ":" in decoded:
+                username = decoded
+        except Exception:
+            pass
+    if ":" in username:
+        method, password = username.split(":", 1)
+    else:
+        method, password = username, password_part
+    if not server or not port or not method or not password:
         raise ValueError("لینک Shadowsocks باید method:password@server:port داشته باشد.")
-    method, password = userinfo.split(":", 1)
-    if not method or not password:
-        raise ValueError("روش رمزنگاری یا رمز Shadowsocks خالی است.")
     return {
         "type": "shadowsocks", "tag": "proxy-out", "server": server,
         "server_port": port, "method": method, "password": password,
     }
-
 
 def parse_tuic(raw):
     parsed = urllib.parse.urlsplit(raw)
