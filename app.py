@@ -547,6 +547,7 @@ def start_singbox(outbound):
         cfg_path = DATA_DIR / "singbox-runtime.json"
         log_path = DATA_DIR / "singbox.log"
         cfg_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
         check = subprocess.run([exe, "check", "-c", str(cfg_path)], capture_output=True, text=True, timeout=20)
         if check.returncode:
             raise RuntimeError("sing-box کانفیگ را نپذیرفت: " + (check.stderr or check.stdout)[-1200:])
@@ -780,10 +781,13 @@ def poll_codal(settings, watchlist):
         return
     cutoff = settings["start_date"]
     today = jalali_today_ascii()
-    budget = 8
+    cutoff_date = parse_jalali(cutoff)
+    archive_jobs = []
+
+    # Always check page 1 for every selected symbol before spending the
+    # separate archive-pagination budget. This prevents early symbols from
+    # consuming the budget and starving later symbols.
     for symbol in symbols:
-        if budget <= 0:
-            break
         first = codal_search(symbol, 1, cutoff, today)
         letters = first.get("Letters", [])
         for report in letters:
@@ -791,22 +795,27 @@ def poll_codal(settings, watchlist):
         total_pages = codal_pages(first) or 1
         cursor_key = "codal_backfill_" + normalize_symbol(symbol)
         page = int(state_get(cursor_key, 2) or 2)
-        # Page 1 is queried every pass for newly published filings. Older pages
-        # are traversed gradually from the chosen date; DB uniqueness prevents duplicates.
-        while page <= total_pages and budget > 1:
+        if page <= total_pages:
+            archive_jobs.append((symbol, total_pages, page, cursor_key))
+
+    # Process older pages gradually, after all selected symbols have had
+    # their newest page checked. A global budget limits Codal request volume.
+    budget = 8
+    for symbol, total_pages, page, cursor_key in archive_jobs:
+        while page <= total_pages and budget > 0:
             result = codal_search(symbol, page, cutoff, today)
             page_letters = result.get("Letters", [])
             dates = [codal_date(x) for x in page_letters if codal_date(x)]
             for report in page_letters:
                 store_codal(symbol, report, settings)
             budget -= 1
-            if dates and min(dates) < parse_jalali(cutoff):
+            page += 1
+            if dates and min(dates) < cutoff_date:
                 page = total_pages + 1
                 break
-            page += 1
         state_set(cursor_key, page)
-        budget -= 1
-
+        if budget <= 0:
+            break
 
 def monitor_cycle():
     settings = get_settings()
