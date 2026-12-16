@@ -1102,6 +1102,9 @@ def bad_request(exc):
     return str(getattr(exc, "description", "درخواست نامعتبر است.")), 400
 
 
+init_db()
+
+
 def main():
     init_db()
     if not ADMIN_PASSWORD_HASH:
