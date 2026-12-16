@@ -250,6 +250,9 @@ class WatcherWebTests(unittest.TestCase):
         page = self.client.get(watcher.PANEL_PATH + "/")
         html = page.get_data(as_text=True)
         self.assertIn("تقویم کاملاً شمسی است", html)
+        self.assertIn('id="monitor-status-banner"', html)
+        self.assertIn("پایش متوقف است", html)
+        self.assertIn('id="stop-monitor-button" class="danger" type="submit" disabled', html)
         self.assertIn('id="jalali-calendar"', html)
         self.assertIn('name="start_date" type="hidden"', html)
         self.assertIn("شنبه", html)
@@ -268,6 +271,19 @@ class WatcherWebTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 302)
         self.assertEqual(watcher.get_settings()["start_date"], "1405/10/01")
+
+
+    def test_dashboard_shows_active_monitor_and_disables_start_button(self):
+        class ActiveWorker:
+            running = True
+
+        self.login()
+        with patch.object(watcher, "get_worker", return_value=ActiveWorker()):
+            page = self.client.get(watcher.PANEL_PATH + "/")
+        html = page.get_data(as_text=True)
+        self.assertIn("پایش فعال است", html)
+        self.assertIn('id="start-monitor-button" class="primary" type="submit" disabled', html)
+        self.assertNotRegex(html, r'id="stop-monitor-button"[^>]*disabled')
 
     def test_invalid_jalali_date_does_not_raise_server_error(self):
         self.login()
