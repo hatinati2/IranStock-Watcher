@@ -130,7 +130,8 @@ class WatcherWebTests(unittest.TestCase):
         stream = outbound["streamSettings"]
         self.assertEqual(stream["network"], "xhttp")
         self.assertEqual(stream["security"], "reality")
-        self.assertEqual(stream["realitySettings"]["publicKey"], "PUBLIC_KEY")
+        self.assertEqual(stream["realitySettings"]["password"], "PUBLIC_KEY")
+        self.assertNotIn("publicKey", stream["realitySettings"])
         self.assertEqual(stream["realitySettings"]["shortId"], "abcd")
         self.assertEqual(stream["realitySettings"]["spiderX"], "/")
         self.assertEqual(stream["xhttpSettings"]["host"], "front.example.com")
