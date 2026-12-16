@@ -1,8 +1,16 @@
 # راهنمای نصب Ubuntu
 
-## نصب سریع
+## نصب تک‌خطی
 
 روی Ubuntu 22.04 یا 24.04 با کاربر دارای sudo:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/main/install.sh | sudo bash
+```
+
+این دستور فایل نصب را از شاخه اصلی GitHub دریافت و اجرا می‌کند. نصب‌کننده خودش مخزن را در مسیر برنامه دریافت می‌کند و پورت، مسیر اختصاصی، نام کاربری و رمز عبور را از تو می‌پرسد.
+
+## نصب مرحله‌ای (روش جایگزین)
 
 ```bash
 git clone https://github.com/hatinati2/IranStock-Watcher.git
