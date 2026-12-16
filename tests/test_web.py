@@ -248,11 +248,12 @@ class WatcherWebTests(unittest.TestCase):
     def test_dashboard_uses_only_jalali_calendar_and_saves_jalali_date(self):
         self.login()
         page = self.client.get(watcher.PANEL_PATH + "/")
-        self.assertIn(b'تقویم کاملاً شمسی است', page.data)
-        self.assertIn(b'id="jalali-calendar"', page.data)
-        self.assertIn(b'name="start_date" type="hidden"', page.data)
-        self.assertIn(b'شنبه', page.data)
-        self.assertNotIn(b'type="date"', page.data)
+        html = page.get_data(as_text=True)
+        self.assertIn("تقویم کاملاً شمسی است", html)
+        self.assertIn('id="jalali-calendar"', html)
+        self.assertIn('name="start_date" type="hidden"', html)
+        self.assertIn("شنبه", html)
+        self.assertNotIn('type="date"', html)
 
         match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
         self.assertIsNotNone(match)
