@@ -117,7 +117,7 @@ echo
 echo "آیا موتور sing-box برای لینک‌های VLESS و Hysteria2 نصب شود؟ [Y/n]"
 read -r INSTALL_SINGBOX
 if [[ "${INSTALL_SINGBOX:-Y}" =~ ^[Yy]$ ]]; then
-  "$APP_DIR/install_singbox.sh"
+  bash "$APP_DIR/install_singbox.sh"
 fi
 
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
