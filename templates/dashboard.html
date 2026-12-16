@@ -257,7 +257,7 @@
         button.setAttribute('aria-label', faDigits(day));
         button.addEventListener('click', () => {
           jalaliDateInput.value = calendar.year + '/' + asciiDatePart(calendar.month) + '/' + asciiDatePart(day);
-          jalaliDateLabel.textContent = faDigits(jalaliDateInput.value.replaceAll('/', '/'));
+          jalaliDateLabel.textContent = faDigits(jalaliDateInput.value);
           renderJalaliCalendar(calendar);
           jalaliCalendarPanel.hidden = true;
           jalaliDateToggle.setAttribute('aria-expanded', 'false');
