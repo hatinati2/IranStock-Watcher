@@ -11,7 +11,16 @@
 - رابط فارسی و راست‌چین، تاریخ‌های شمسی، گزارش وضعیت و صف ارسال پایدار
 - اجرای دائمی با systemd
 
-## نصب روی Ubuntu
+## نصب تک‌خطی روی Ubuntu
+
+برای نصب سریع، این دستور را در ترمینال سرور اجرا کن؛ نصب‌کننده پورت، مسیر اختصاصی، نام کاربری و رمز عبور را از تو می‌پرسد:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/main/install.sh | sudo bash
+```
+
+## نصب مرحله‌ای (روش جایگزین)
+
 ```bash
 git clone https://github.com/hatinati2/IranStock-Watcher.git
 cd IranStock-Watcher
