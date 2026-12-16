@@ -27,10 +27,19 @@
       {% endfor %}
     {% endwith %}
 
+    <section class="monitor-status-banner {{ 'is-running' if running else 'is-stopped' }}" id="monitor-status-banner" role="status" aria-live="polite">
+      <span class="monitor-status-indicator" aria-hidden="true"></span>
+      <div class="monitor-status-copy">
+        <strong id="monitor-status-title">{{ 'پایش فعال است' if running else 'پایش متوقف است' }}</strong>
+        <span id="monitor-status-detail">{{ 'سامانه در حال بررسی نمادهای انتخاب‌شده است.' if running else 'در حال حاضر بررسی دوره‌ای نمادها انجام نمی‌شود.' }}</span>
+      </div>
+      <small class="monitor-status-refresh">وضعیت به‌صورت خودکار هر ۵ ثانیه به‌روز می‌شود.</small>
+    </section>
+
     <section class="status-grid">
       <div class="stat-card">
         <span class="stat-label">وضعیت پایش</span>
-        <strong id="run-state" class="{{ 'ok' if running else 'muted' }}">{{ 'در حال اجرا' if running else 'متوقف' }}</strong>
+        <strong id="run-state" class="{{ 'ok' if running else 'muted' }}">{{ 'فعال' if running else 'متوقف' }}</strong>
       </div>
       <div class="stat-card">
         <span class="stat-label">نمادهای انتخاب‌شده</span>
@@ -49,11 +58,11 @@
     <section class="action-bar">
       <form method="post" action="{{ url_for('panel.start_monitor') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="primary" type="submit">▶ شروع پایش</button>
+        <button id="start-monitor-button" class="primary" type="submit" {% if running %}disabled aria-disabled="true"{% endif %}>▶ شروع پایش</button>
       </form>
       <form method="post" action="{{ url_for('panel.stop_monitor') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="danger" type="submit">■ توقف پایش</button>
+        <button id="stop-monitor-button" class="danger" type="submit" {% if not running %}disabled aria-disabled="true"{% endif %}>■ توقف پایش</button>
       </form>
       <span class="hint">پایش کدال با فاصله مستقل انجام می‌شود.</span>
     </section>
@@ -329,18 +338,39 @@
     searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runSearch(); } });
     async function refreshStatus() {
       try {
-        const response = await fetch(panelBase + '/api/status');
+        const response = await fetch(panelBase + '/api/status', {cache: 'no-store'});
+        if (!response.ok) throw new Error('status request failed');
         const s = await response.json();
+        const isRunning = Boolean(s.running);
         const run = document.getElementById('run-state');
-        run.textContent = s.running ? 'در حال اجرا' : 'متوقف';
-        run.className = s.running ? 'ok' : 'muted';
+        const banner = document.getElementById('monitor-status-banner');
+        run.textContent = isRunning ? 'فعال' : 'متوقف';
+        run.className = isRunning ? 'ok' : 'muted';
+        banner.classList.remove('is-running', 'is-stopped', 'is-unavailable');
+        banner.classList.add(isRunning ? 'is-running' : 'is-stopped');
+        document.getElementById('monitor-status-title').textContent = isRunning ? 'پایش فعال است' : 'پایش متوقف است';
+        document.getElementById('monitor-status-detail').textContent = isRunning
+          ? 'سامانه در حال بررسی نمادهای انتخاب‌شده است.'
+          : 'در حال حاضر بررسی دوره‌ای نمادها انجام نمی‌شود.';
+        document.getElementById('start-monitor-button').disabled = isRunning;
+        document.getElementById('start-monitor-button').setAttribute('aria-disabled', String(isRunning));
+        document.getElementById('stop-monitor-button').disabled = !isRunning;
+        document.getElementById('stop-monitor-button').setAttribute('aria-disabled', String(!isRunning));
         document.getElementById('pending-count').textContent = s.pending;
         document.getElementById('tsetmc-last').textContent = s.tsetmc_last_ok || '-';
         document.getElementById('codal-last').textContent = s.codal_last_ok || '-';
         document.getElementById('tsetmc-error').textContent = s.tsetmc_error || '-';
         document.getElementById('codal-error').textContent = s.codal_error || '-';
         document.getElementById('telegram-error').textContent = s.telegram_error || '-';
-      } catch (_) {}
+      } catch (_) {
+        const banner = document.getElementById('monitor-status-banner');
+        banner.classList.remove('is-running', 'is-stopped');
+        banner.classList.add('is-unavailable');
+        document.getElementById('monitor-status-title').textContent = 'وضعیت نامشخص';
+        document.getElementById('monitor-status-detail').textContent = 'ارتباط با سرور برای دریافت وضعیت پایش برقرار نشد.';
+        document.getElementById('run-state').textContent = 'نامشخص';
+        document.getElementById('run-state').className = 'muted';
+      }
     }
     async function refreshMessages() {
       try {
