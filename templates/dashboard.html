@@ -128,9 +128,27 @@
           <div class="panel-body">
             <form method="post" action="{{ url_for('panel.update_settings') }}" class="settings-form">
               <input type="hidden" name="csrf" value="{{ csrf }}">
-              <label for="start-date">تاریخ شروع (انتخاب از تقویم)</label>
-              <input id="start-date" name="start_date" type="date" value="{{ settings.start_date_iso }}" required>
-              <small class="date-hint">برای انتخاب تاریخ، روی فیلد بزن و روز موردنظر را از تقویم انتخاب کن. تاریخ در سامانه به شمسی ذخیره می‌شود.</small>
+              <label for="jalali-date-toggle">تاریخ شروع شمسی</label>
+              <div class="jalali-picker" id="jalali-picker">
+                <input id="start-date" name="start_date" type="hidden" value="{{ settings.start_date_ascii }}" required>
+                <button id="jalali-date-toggle" class="jalali-date-toggle" type="button" aria-expanded="false" aria-controls="jalali-calendar">
+                  <span class="jalali-date-caption">تاریخ انتخاب‌شده</span>
+                  <strong id="jalali-date-label">{{ settings.start_date_display }}</strong>
+                  <span class="jalali-calendar-icon" aria-hidden="true">▦</span>
+                </button>
+                <div id="jalali-calendar" class="jalali-calendar" hidden>
+                  <div class="jalali-calendar-header">
+                    <button id="jalali-prev-month" class="jalali-month-nav" type="button" aria-label="ماه قبل">‹</button>
+                    <strong id="jalali-month-title">{{ calendar.month_title }}</strong>
+                    <button id="jalali-next-month" class="jalali-month-nav" type="button" aria-label="ماه بعد">›</button>
+                  </div>
+                  <div class="jalali-weekdays">
+                    {% for weekday in jalali_weekdays %}<span>{{ weekday }}</span>{% endfor %}
+                  </div>
+                  <div id="jalali-calendar-days" class="jalali-calendar-days" aria-label="روزهای ماه شمسی"></div>
+                </div>
+              </div>
+              <small class="date-hint">تقویم کاملاً شمسی است؛ ماه‌ها و روزهای هفته از شنبه تا جمعه نمایش داده می‌شوند.</small>
               <div class="two-col">
                 <div><label>فاصله TSETMC (ثانیه)</label><input name="poll_interval" type="number" min="20" max="600" value="{{ settings.poll_interval }}"></div>
                 <div><label>فاصله کدال (ثانیه)</label><input name="codal_interval" type="number" min="60" max="1800" value="{{ settings.codal_interval }}"></div>
@@ -201,6 +219,86 @@
   <script>
     const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
     const panelBase = {{ panel_path|tojson }};
+    const initialJalaliCalendar = {{ calendar|tojson }};
+    const jalaliPicker = document.getElementById('jalali-picker');
+    const jalaliDateInput = document.getElementById('start-date');
+    const jalaliDateLabel = document.getElementById('jalali-date-label');
+    const jalaliDateToggle = document.getElementById('jalali-date-toggle');
+    const jalaliCalendarPanel = document.getElementById('jalali-calendar');
+    const jalaliMonthTitle = document.getElementById('jalali-month-title');
+    const jalaliCalendarDays = document.getElementById('jalali-calendar-days');
+    let jalaliCalendarYear = initialJalaliCalendar.year;
+    let jalaliCalendarMonth = initialJalaliCalendar.month;
+    const faDigits = value => String(value).replace(/[0-9]/g, digit => '۰۱۲۳۴۵۶۷۸۹'[Number(digit)]);
+    const asciiDatePart = value => String(value).padStart(2, '0');
+    function renderJalaliCalendar(calendar) {
+      jalaliCalendarYear = calendar.year;
+      jalaliCalendarMonth = calendar.month;
+      jalaliMonthTitle.textContent = calendar.month_title;
+      jalaliCalendarDays.replaceChildren();
+      const selectedParts = jalaliDateInput.value.split('/').map(Number);
+      calendar.cells.forEach((day, index) => {
+        if (day === null) {
+          const empty = document.createElement('span');
+          empty.className = 'jalali-calendar-empty';
+          jalaliCalendarDays.appendChild(empty);
+          return;
+        }
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'jalali-calendar-day';
+        if (index % 7 === 6) button.classList.add('friday');
+        if (day === calendar.today_day) button.classList.add('today');
+        if (selectedParts.length === 3 && selectedParts[0] === calendar.year &&
+            selectedParts[1] === calendar.month && selectedParts[2] === day) {
+          button.classList.add('selected');
+        }
+        button.textContent = faDigits(day);
+        button.setAttribute('aria-label', faDigits(day));
+        button.addEventListener('click', () => {
+          jalaliDateInput.value = calendar.year + '/' + asciiDatePart(calendar.month) + '/' + asciiDatePart(day);
+          jalaliDateLabel.textContent = faDigits(jalaliDateInput.value.replaceAll('/', '/'));
+          renderJalaliCalendar(calendar);
+          jalaliCalendarPanel.hidden = true;
+          jalaliDateToggle.setAttribute('aria-expanded', 'false');
+        });
+        jalaliCalendarDays.appendChild(button);
+      });
+    }
+    async function moveJalaliMonth(delta) {
+      let year = jalaliCalendarYear;
+      let month = jalaliCalendarMonth + delta;
+      if (month < 1) { month = 12; year -= 1; }
+      if (month > 12) { month = 1; year += 1; }
+      try {
+        const response = await fetch(panelBase + '/api/jalali-calendar?year=' + year + '&month=' + month);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'بارگذاری تقویم انجام نشد.');
+        renderJalaliCalendar(data);
+      } catch (error) {
+        jalaliCalendarDays.textContent = error.message || 'خطا در دریافت تقویم شمسی';
+      }
+    }
+    jalaliDateToggle.addEventListener('click', () => {
+      jalaliCalendarPanel.hidden = !jalaliCalendarPanel.hidden;
+      jalaliDateToggle.setAttribute('aria-expanded', String(!jalaliCalendarPanel.hidden));
+    });
+    document.getElementById('jalali-prev-month').addEventListener('click', () => moveJalaliMonth(-1));
+    document.getElementById('jalali-next-month').addEventListener('click', () => moveJalaliMonth(1));
+    document.addEventListener('click', event => {
+      if (!jalaliPicker.contains(event.target) && !jalaliCalendarPanel.hidden) {
+        jalaliCalendarPanel.hidden = true;
+        jalaliDateToggle.setAttribute('aria-expanded', 'false');
+      }
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !jalaliCalendarPanel.hidden) {
+        jalaliCalendarPanel.hidden = true;
+        jalaliDateToggle.setAttribute('aria-expanded', 'false');
+        jalaliDateToggle.focus();
+      }
+    });
+    renderJalaliCalendar(initialJalaliCalendar);
     const searchInput = document.getElementById('symbol-query');
     const resultBox = document.getElementById('search-results');
     async function runSearch() {
