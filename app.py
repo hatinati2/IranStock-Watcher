@@ -76,6 +76,10 @@ singbox_lock = threading.RLock()
 singbox_process = None
 singbox_port = None
 singbox_fingerprint = ""
+xray_lock = threading.RLock()
+xray_process = None
+xray_port = None
+xray_fingerprint = ""
 worker_instance = None
 
 
@@ -572,6 +576,15 @@ def telegram_proxy(settings):
         if not p.hostname or not p.port:
             raise ValueError("آدرس پراکسی باید شامل سرور و پورت باشد.")
         return {"kind": "http", "url": raw}
+    if scheme == "vless":
+        vless_query = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+        vless_transport = (vless_query.get("type") or vless_query.get("network") or ["tcp"])[0].lower()
+        if vless_transport in {"xhttp", "splithttp"}:
+            return {
+                "kind": "xray",
+                "protocol": "VLESS XHTTP",
+                "outbound": parse_vless_xhttp(raw),
+            }
     parsers = {
         "vless": ("VLESS", parse_vless),
         "vmess": ("VMess", parse_vmess),
@@ -585,6 +598,116 @@ def telegram_proxy(settings):
         label, parser = parsers[scheme]
         return {"kind": "singbox", "protocol": label, "outbound": parser(raw)}
     raise ValueError("پروکسی پشتیبانی نمی‌شود. HTTP/SOCKS5، MTProxy یا لینک‌های VLESS، VMess، Trojan، Shadowsocks، TUIC و Hysteria2 را وارد کن.")
+
+
+def parse_vless_xhttp(raw):
+    """Build an official Xray-core VLESS outbound for XHTTP/SplitHTTP links."""
+    p = urllib.parse.urlsplit(raw)
+    server, port, user_id = p.hostname, p.port, urllib.parse.unquote(p.username or "")
+    if not server or not port or not user_id:
+        raise ValueError("لینک VLESS XHTTP ناقص است؛ UUID، سرور یا پورت وجود ندارد.")
+
+    q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+    security = (q.get("security") or ["none"])[0].lower()
+    if security not in {"none", "tls", "reality"}:
+        raise ValueError(f"نوع امنیت VLESS با نام «{security}» پشتیبانی نمی‌شود.")
+
+    def first(*names, default=""):
+        for name in names:
+            values = q.get(name)
+            if values:
+                return values[0]
+        return default
+
+    user = {
+        "id": user_id,
+        "encryption": first("encryption", default="none") or "none",
+    }
+    flow = first("flow")
+    if flow:
+        user["flow"] = flow
+
+    stream = {"network": "xhttp", "security": security}
+    xhttp = {}
+    host = first("host")
+    path = first("path")
+    mode = first("mode")
+    if host:
+        xhttp["host"] = host
+    if path:
+        xhttp["path"] = path
+    if mode:
+        mode = mode.lower()
+        if mode not in {"auto", "packet-up", "stream-up", "stream-one"}:
+            raise ValueError("حالت XHTTP نامعتبر است؛ مقادیر مجاز: auto، packet-up، stream-up، stream-one.")
+        xhttp["mode"] = mode
+
+    extra_raw = first("extra")
+    if extra_raw:
+        try:
+            extra = json.loads(extra_raw)
+        except json.JSONDecodeError:
+            # Some subscription generators apply one additional URL-encoding layer.
+            try:
+                extra = json.loads(urllib.parse.unquote(extra_raw))
+            except json.JSONDecodeError as exc:
+                raise ValueError("پارامتر extra در لینک XHTTP باید یک شیء JSON معتبر باشد.") from exc
+        if not isinstance(extra, dict):
+            raise ValueError("پارامتر extra در لینک XHTTP باید یک شیء JSON باشد.")
+        xhttp["extra"] = extra
+
+    stream["xhttpSettings"] = xhttp
+
+    sni = first("sni", "serverName", default=server) or server
+    fingerprint = first("fp", "fingerprint")
+    alpn = [item.strip() for item in first("alpn").split(",") if item.strip()]
+
+    if security == "tls":
+        tls_settings = {"serverName": sni}
+        if fingerprint:
+            tls_settings["fingerprint"] = fingerprint
+        if alpn:
+            tls_settings["alpn"] = alpn
+        ech = first("ech")
+        if ech:
+            tls_settings["echConfigList"] = ech
+        verify_name = first("vcn")
+        if verify_name:
+            tls_settings["verifyPeerCertByName"] = verify_name
+        stream["tlsSettings"] = tls_settings
+    elif security == "reality":
+        public_key = first("pbk", "publicKey")
+        if not public_key:
+            raise ValueError("VLESS Reality به پارامتر pbk نیاز دارد.")
+        reality = {
+            "serverName": sni,
+            "publicKey": public_key,
+        }
+        if fingerprint:
+            reality["fingerprint"] = fingerprint
+        short_id = first("sid", "shortId")
+        if short_id:
+            reality["shortId"] = short_id
+        spider_x = first("spx")
+        if spider_x:
+            reality["spiderX"] = spider_x
+        pq_verify = first("pqv")
+        if pq_verify:
+            reality["mldsa65Verify"] = pq_verify
+        stream["realitySettings"] = reality
+
+    return {
+        "tag": "proxy-out",
+        "protocol": "vless",
+        "settings": {
+            "vnext": [{
+                "address": server,
+                "port": port,
+                "users": [user],
+            }]
+        },
+        "streamSettings": stream,
+    }
 
 
 def parse_vless(raw):
@@ -719,6 +842,72 @@ def start_singbox(outbound):
         raise RuntimeError("پراکسی محلی sing-box در زمان مجاز آماده نشد.")
 
 
+def start_xray(outbound):
+    """Run Xray-core locally as a SOCKS5 bridge for transports sing-box cannot handle."""
+    global xray_process, xray_port, xray_fingerprint
+    exe = os.environ.get("XRAY_PATH") or shutil.which("xray")
+    if not exe:
+        raise RuntimeError("برای VLESS XHTTP باید Xray-core نصب باشد؛ دستور نصب: bash /opt/iranstock-watcher/app/install_xray.sh")
+
+    fingerprint = hashlib.sha256(json.dumps(outbound, sort_keys=True).encode()).hexdigest()
+    with xray_lock:
+        if xray_process and xray_process.poll() is None and xray_fingerprint == fingerprint and xray_port:
+            return f"socks5h://127.0.0.1:{xray_port}"
+        if xray_process and xray_process.poll() is None:
+            xray_process.terminate()
+            try:
+                xray_process.wait(timeout=3)
+            except Exception:
+                xray_process.kill()
+                xray_process.wait(timeout=2)
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            local_port = sock.getsockname()[1]
+
+        config = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "listen": "127.0.0.1",
+                "port": local_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": False, "ip": "127.0.0.1"},
+            }],
+            "outbounds": [outbound, {"tag": "direct", "protocol": "freedom"}],
+        }
+        cfg_path = DATA_DIR / "xray-runtime.json"
+        log_path = DATA_DIR / "xray-runtime.log"
+        cfg_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+
+        check = subprocess.run(
+            [exe, "run", "-test", "-config", str(cfg_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if check.returncode:
+            detail = (check.stderr or check.stdout or "خطای نامشخص")[-1600:]
+            raise RuntimeError("Xray کانفیگ VLESS XHTTP را نپذیرفت: " + detail)
+
+        log = open(log_path, "a", encoding="utf-8")
+        xray_process = subprocess.Popen(
+            [exe, "run", "-config", str(cfg_path)],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        xray_port = local_port
+        xray_fingerprint = fingerprint
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if xray_process.poll() is not None:
+                raise RuntimeError("Xray اجرا نشد؛ فایل xray-runtime.log را بررسی کن.")
+            try:
+                with socket.create_connection(("127.0.0.1", local_port), timeout=.2):
+                    return f"socks5h://127.0.0.1:{local_port}"
+            except OSError:
+                time.sleep(.2)
+        raise RuntimeError("پراکسی محلی Xray در زمان مجاز آماده نشد؛ xray-runtime.log را بررسی کن.")
+
+
 def send_telegram_batch(settings, destination, messages):
     token = settings.get("telegram_token", "").strip()
     if not token:
@@ -759,6 +948,8 @@ def send_telegram_batch(settings, destination, messages):
     proxy_url = proxy.get("url", "")
     if proxy["kind"] == "singbox":
         proxy_url = start_singbox(proxy["outbound"])
+    elif proxy["kind"] == "xray":
+        proxy_url = start_xray(proxy["outbound"])
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     with requests.Session() as client:
         for text in messages:
