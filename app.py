@@ -626,9 +626,27 @@ def parse_vless(raw):
     elif net in {"grpc", "gun"}:
         out["transport"] = {"type": "grpc", "service_name": (q.get("serviceName") or [path.lstrip("/")])[0]}
     elif net in {"httpupgrade", "http-upgrade"}:
-        out["transport"] = {"type": "httpupgrade", "path": path}
-    elif net not in {"tcp", "raw", ""}:
-        raise ValueError("نوع انتقال VLESS پشتیبانی نشده است.")
+        transport = {"type": "httpupgrade", "path": path}
+        if host:
+            transport["host"] = host
+        out["transport"] = transport
+    elif net in {"http", "h2"}:
+        transport = {"type": "http"}
+        if path:
+            transport["path"] = path
+        if host:
+            transport["host"] = [part.strip() for part in host.split(",") if part.strip()]
+        out["transport"] = transport
+    elif net == "quic":
+        out["transport"] = {"type": "quic"}
+    elif net in {"tcp", "raw", ""}:
+        pass
+    else:
+        raise ValueError(
+            f"نوع انتقال VLESS با نام «{net}» در پارسر فعلی پشتیبانی نمی‌شود. "
+            "نوع‌های TCP، WS، gRPC، HTTP، HTTPUpgrade و QUIC پشتیبانی می‌شوند؛ "
+            "XHTTP/SplitHTTP با نسخه رسمی sing-box نصب‌شده قابل اجرا نیست."
+        )
     return out
 
 
