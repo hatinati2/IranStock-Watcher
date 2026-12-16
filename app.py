@@ -1329,7 +1329,7 @@ def update_settings():
             start_date_input = request.form.get("start_date", "").strip()
             # The calendar control submits an ISO Gregorian date (YYYY-MM-DD).
             # Keep accepting Jalali dates from older clients for backward compatibility.
-            if re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", start_date_input):
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", start_date_input):
                 parsed_start_date = date.fromisoformat(start_date_input)
             else:
                 parsed_start_date = parse_jalali(start_date_input)
