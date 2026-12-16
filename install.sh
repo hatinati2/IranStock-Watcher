@@ -15,20 +15,28 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+# When invoked as curl | sudo bash, stdin contains the script itself.
+# Read interactive answers directly from the controlling terminal instead.
+if [[ ! -r /dev/tty ]]; then
+  echo "ترمینال تعاملی پیدا نشد؛ نصب باید از یک نشست ترمینال اجرا شود."
+  exit 1
+fi
+exec 3<>/dev/tty
+
 echo
 echo "=========================================="
 echo "  نصب دیده‌بان بورس ایران روی Ubuntu"
 echo "=========================================="
 echo
 
-read -rp "پورت پنل HTTP (پیش‌فرض 8085): " APP_PORT
+read -r -u 3 -p "پورت پنل HTTP (پیش‌فرض 8085): " APP_PORT
 APP_PORT="${APP_PORT:-8085}"
 if ! [[ "$APP_PORT" =~ ^[0-9]+$ ]] || (( APP_PORT < 1 || APP_PORT > 65535 )); then
   echo "پورت نامعتبر است."
   exit 1
 fi
 
-read -rp "مسیر اختصاصی ورود، بدون / (مثلاً iran-stock-x7p9): " PANEL_PATH
+read -r -u 3 -p "مسیر اختصاصی ورود، بدون / (مثلاً iran-stock-x7p9): " PANEL_PATH
 PANEL_PATH="${PANEL_PATH#/}"
 PANEL_PATH="${PANEL_PATH%/}"
 if [[ ${#PANEL_PATH} -lt 8 || ! "$PANEL_PATH" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -36,7 +44,7 @@ if [[ ${#PANEL_PATH} -lt 8 || ! "$PANEL_PATH" =~ ^[A-Za-z0-9_-]+$ ]]; then
   exit 1
 fi
 
-read -rp "نام کاربری مدیر (پیش‌فرض admin): " ADMIN_USER
+read -r -u 3 -p "نام کاربری مدیر (پیش‌فرض admin): " ADMIN_USER
 ADMIN_USER="${ADMIN_USER:-admin}"
 if ! [[ "$ADMIN_USER" =~ ^[A-Za-z0-9_.-]{3,48}$ ]]; then
   echo "نام کاربری نامعتبر است."
@@ -44,12 +52,12 @@ if ! [[ "$ADMIN_USER" =~ ^[A-Za-z0-9_.-]{3,48}$ ]]; then
 fi
 
 while true; do
-  read -rsp "رمز عبور پنل (حداقل ۱۰ کاراکتر): " ADMIN_PASSWORD
+  read -r -s -u 3 -p "رمز عبور پنل (حداقل ۱۰ کاراکتر): " ADMIN_PASSWORD
   echo
   if (( ${#ADMIN_PASSWORD} >= 10 )); then break; fi
   echo "رمز عبور باید حداقل ۱۰ کاراکتر باشد."
 done
-read -rsp "تکرار رمز عبور: " ADMIN_PASSWORD_CONFIRM
+read -r -s -u 3 -p "تکرار رمز عبور: " ADMIN_PASSWORD_CONFIRM
 echo
 if [[ "$ADMIN_PASSWORD" != "$ADMIN_PASSWORD_CONFIRM" ]]; then
   echo "رمزهای عبور یکسان نیستند."
@@ -115,7 +123,7 @@ systemctl restart "$SERVICE_NAME"
 
 echo
 echo "آیا موتور sing-box برای لینک‌های VLESS و Hysteria2 نصب شود؟ [Y/n]"
-read -r INSTALL_SINGBOX
+read -r -u 3 INSTALL_SINGBOX
 if [[ "${INSTALL_SINGBOX:-Y}" =~ ^[Yy]$ ]]; then
   bash "$APP_DIR/install_singbox.sh"
 fi
