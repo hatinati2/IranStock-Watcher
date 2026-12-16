@@ -681,7 +681,7 @@ def parse_vless_xhttp(raw):
             raise ValueError("VLESS Reality به پارامتر pbk نیاز دارد.")
         reality = {
             "serverName": sni,
-            "publicKey": public_key,
+            "password": public_key,
         }
         if fingerprint:
             reality["fingerprint"] = fingerprint
