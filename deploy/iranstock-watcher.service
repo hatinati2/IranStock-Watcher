@@ -10,7 +10,7 @@ Group=iranstock
 WorkingDirectory=/opt/iranstock-watcher/app
 EnvironmentFile=/etc/iranstock-watcher.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/iranstock-watcher/venv/bin/python /opt/iranstock-watcher/app/app.py
+ExecStart=/opt/iranstock-watcher/venv/bin/gunicorn --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:${APP_PORT} app:app
 Restart=always
 RestartSec=4
 NoNewPrivileges=true
