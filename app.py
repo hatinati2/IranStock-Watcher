@@ -1077,6 +1077,7 @@ def logout():
 @login_required
 def dashboard():
     cfg = get_settings()
+    cfg["start_date"] = cfg["start_date"].translate(PERSIAN_DIGITS)
     return render_template(
         "dashboard.html", csrf=csrf_token(), settings=cfg,
         watchlist=get_watchlist(), messages=get_message_rows(),
@@ -1106,8 +1107,9 @@ def update_settings():
                 "telegram_api_hash": request.form.get("telegram_api_hash", "").strip(),
             }
         else:
-            start_date = request.form.get("start_date", "").strip()
-            parse_jalali(start_date)
+            start_date_input = request.form.get("start_date", "").strip()
+            parsed_start_date = parse_jalali(start_date_input)
+            start_date = jdatetime.date.fromgregorian(date=parsed_start_date).strftime("%Y/%m/%d")
             values = {
                 "start_date": start_date,
                 "poll_interval": str(max(20, min(600, int(request.form.get("poll_interval", "45"))))),
