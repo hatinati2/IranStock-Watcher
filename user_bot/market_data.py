@@ -438,6 +438,15 @@ class UserMarketCollector:
         state_key = f"codal_seen_{ins_code}"
         backfill_key = f"codal_backfill_page_{ins_code}"
         baseline_backfill_key = f"codal_baseline_backfill_{ins_code}"
+        partial_baseline_key = f"codal_partial_baseline_since_{ins_code}"
+        partial_baseline_since = self.db.get_state(partial_baseline_key, None)
+        try:
+            partial_baseline_since = (
+                float(partial_baseline_since)
+                if partial_baseline_since is not None else None
+            )
+        except (TypeError, ValueError):
+            partial_baseline_since = None
 
         previous = self.db.get_state(state_key, None)
         seen = set(previous or [])
@@ -621,6 +630,16 @@ class UserMarketCollector:
             if not suppress_backfill_delivery:
                 candidates.extend(backfill_new_reports)
 
+        if partial_baseline_since is not None:
+            candidates = [
+                (external_id, report)
+                for external_id, report in candidates
+                if (
+                    codal_published_epoch(report) is not None
+                    and codal_published_epoch(report) >= partial_baseline_since
+                )
+            ]
+
         # De-duplicate and enqueue oldest first, regardless of which cursor
         # phase found the report.
         unique_candidates = {}
@@ -664,6 +683,12 @@ class UserMarketCollector:
         )
         self.db.set_state(backfill_key, pending_page)
         self.db.set_state(baseline_backfill_key, baseline_backfill)
+        if (
+            partial_baseline_since is not None
+            and pending_page is None
+            and not pagination_truncated
+        ):
+            self.db.set_state(partial_baseline_key, None)
         return {
             "symbol": symbol,
             "reports_seen": len(scanned_ids),
@@ -808,6 +833,15 @@ class UserMarketCollector:
         previous = self.db.get_state(state_key, None)
         seen = set(str(value) for value in (previous or []))
         baseline = previous is None
+        partial_baseline_key = f"codal_partial_baseline_since_{ins_code}"
+        partial_baseline_since = self.db.get_state(partial_baseline_key, None)
+        try:
+            partial_baseline_since = (
+                float(partial_baseline_since)
+                if partial_baseline_since is not None else None
+            )
+        except (TypeError, ValueError):
+            partial_baseline_since = None
 
         unique_reports = {}
         for report in reports:
@@ -825,6 +859,18 @@ class UserMarketCollector:
             for external_id, report in unique_reports.items()
             if not baseline and external_id not in seen
         ]
+        # The global feed is only a partial snapshot. On recovery to a complete
+        # per-symbol feed, suppress records published before that snapshot while
+        # still allowing genuinely new publications to be delivered.
+        if partial_baseline_since is not None:
+            new_reports = [
+                (external_id, report)
+                for external_id, report in new_reports
+                if (
+                    codal_published_epoch(report) is not None
+                    and codal_published_epoch(report) >= partial_baseline_since
+                )
+            ]
         new_reports.sort(key=lambda pair: codal_published_epoch(pair[1]) or 0)
 
         queued = 0
@@ -877,12 +923,24 @@ class UserMarketCollector:
         reports = payload.get("preparedData")
         if not isinstance(reports, list):
             raise RuntimeError("TSETMC Codal prepared-data list is invalid.")
-        return self._consume_prepared_codal_reports(instrument, reports)
+        result = self._consume_prepared_codal_reports(instrument, reports)
+        partial_baseline_key = f"codal_partial_baseline_since_{instrument['ins_code']}"
+        # A response shorter than the endpoint's 20-row cap is a complete
+        # per-symbol snapshot, so the partial-baseline guard can be retired.
+        if (
+            self.db.get_state(partial_baseline_key, None) is not None
+            and len(reports) < 20
+        ):
+            self.db.set_state(partial_baseline_key, None)
+        return result
 
     def _poll_codal_prepared_global(
         self, instruments: list[dict]
     ) -> dict:
         """Last-choice source: one global TSETMC feed, filtered to failed symbols."""
+        # Capture the start of this partial snapshot. The feed contains only
+        # the latest 100 rows globally, not a complete view for each symbol.
+        snapshot_started_epoch = time.time()
         payload = self._get_json(f"{TSETMC_API_ROOT}/Codal/GetPreparedData/100")
         reports = payload.get("preparedData")
         if not isinstance(reports, list):
@@ -912,6 +970,14 @@ class UserMarketCollector:
                 result = self._consume_prepared_codal_reports(
                     instrument, grouped[str(instrument["ins_code"])]
                 )
+                partial_baseline_key = (
+                    f"codal_partial_baseline_since_{instrument['ins_code']}"
+                )
+                if (
+                    result["baseline"]
+                    and self.db.get_state(partial_baseline_key, None) is None
+                ):
+                    self.db.set_state(partial_baseline_key, snapshot_started_epoch)
                 summary["reports_seen"] += result["reports_seen"]
                 summary["new_reports"] += result["new_reports"]
                 summary["deliveries_queued"] += result["deliveries_queued"]
