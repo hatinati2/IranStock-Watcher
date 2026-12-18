@@ -167,14 +167,18 @@ class WatcherWebTests(unittest.TestCase):
         csrf_match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
         self.assertIsNotNone(csrf_match)
         csrf = csrf_match.group(1).decode()
-        restored = self.client.post(
-            watcher.PANEL_PATH + "/user-bot/restore",
-            data={
-                "csrf": csrf,
-                "backup_file": (io.BytesIO(payload), "members.json"),
-            },
-            content_type="multipart/form-data",
-        )
+        with patch.object(
+            watcher, "user_bot_service_status",
+            return_value={"active_state": "inactive", "active": False},
+        ):
+            restored = self.client.post(
+                watcher.PANEL_PATH + "/user-bot/restore",
+                data={
+                    "csrf": csrf,
+                    "backup_file": (io.BytesIO(payload), "members.json"),
+                },
+                content_type="multipart/form-data",
+            )
         self.assertEqual(restored.status_code, 302)
 
         target_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
