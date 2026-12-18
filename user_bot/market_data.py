@@ -22,6 +22,9 @@ from user_bot.database import UserBotDatabase
 
 TSETMC_API_ROOT = "https://cdn.tsetmc.com/api"
 CODAL_API_URL = "https://search.codal.ir/api/search/v2/q"
+CODAL_PAGE_SIZE = 20
+CODAL_MAX_PAGES_PER_SYMBOL = 10
+USER_BOT_MAX_NOTICE_AGE_SECONDS = 72 * 60 * 60
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "Chrome/126 Safari/537.36"
@@ -303,12 +306,12 @@ class UserMarketCollector:
             "baseline": previous is None,
         }
 
-    def _codal_search(self, symbol: str) -> dict:
+    def _codal_search(self, symbol: str, page: int = 1) -> dict:
         params = {
             "Audited": "true", "AuditorRef": -1, "Category": -1, "Childs": "false",
             "CompanyState": -1, "CompanyType": -1, "Consolidatable": "true",
             "IsNotAudited": "false", "Length": -1, "LetterType": -1, "Mains": "true",
-            "NotAudited": "true", "NotConsolidatable": "true", "PageNumber": 1,
+            "NotAudited": "true", "NotConsolidatable": "true", "PageNumber": max(1, int(page)),
             "Publisher": "false", "ReportingType": -1, "TracingNo": -1, "search": "true",
             "Symbol": symbol, "FromDate": "1300/01/01",
             "ToDate": jdatetime.date.today().strftime("%Y/%m/%d"),
@@ -366,57 +369,112 @@ class UserMarketCollector:
     def poll_codal_symbol(self, instrument: dict) -> dict:
         ins_code = str(instrument["ins_code"])
         symbol = str(instrument["symbol"])
-        result = self._codal_search(symbol)
-        reports = result.get("Letters", [])
         state_key = f"codal_seen_{ins_code}"
         previous = self.db.get_state(state_key, None)
         seen = set(previous or [])
+        baseline = previous is None
+
+        # Codal returns 20 results per page, newest first. In the common case
+        # page one contains a previously seen report, so only one request is
+        # made. We continue through older pages only when the entire page is
+        # new, stopping at a known report, the 72-hour freshness boundary, an
+        # empty/short page, or a hard safety cap.
         new_reports = []
-        for report in reports:
-            if not isinstance(report, dict):
-                continue
-            report_symbol = str(codal_field(report, "Symbol", "symbol") or "").strip()
-            if normalize_symbol(report_symbol) != normalize_symbol(symbol):
-                continue
-            external_id = self._codal_external_id(report)
-            if previous is not None and external_id not in seen:
-                new_reports.append((external_id, report))
+        scanned_ids = []
+        scanned_set = set()
+        pages_read = 0
+        reached_seen_boundary = False
+        reached_age_boundary = False
+        last_page_was_full = False
+        cutoff = time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
+
+        for page in range(1, CODAL_MAX_PAGES_PER_SYMBOL + 1):
+            result = self._codal_search(symbol, page=page)
+            reports = result.get("Letters", [])
+            if not isinstance(reports, list):
+                raise RuntimeError("Codal report list is invalid.")
+            pages_read += 1
+            matching_reports = []
+            page_has_seen_id = False
+            page_epochs = []
+
+            for report in reports:
+                if not isinstance(report, dict):
+                    continue
+                report_symbol = str(codal_field(report, "Symbol", "symbol") or "").strip()
+                if normalize_symbol(report_symbol) != normalize_symbol(symbol):
+                    continue
+                external_id = self._codal_external_id(report)
+                if external_id not in scanned_set:
+                    scanned_set.add(external_id)
+                    scanned_ids.append(external_id)
+                matching_reports.append(report)
+                epoch = codal_published_epoch(report)
+                page_epochs.append(epoch)
+                if external_id in seen:
+                    page_has_seen_id = True
+                elif not baseline and external_id not in {item[0] for item in new_reports}:
+                    new_reports.append((external_id, report))
+
+            last_page_was_full = len(reports) >= CODAL_PAGE_SIZE
+            if not reports or not matching_reports:
+                break
+            if page_has_seen_id:
+                reached_seen_boundary = True
+                break
+            if page_epochs and all(
+                epoch is not None and epoch < cutoff for epoch in page_epochs
+            ):
+                reached_age_boundary = True
+                break
+            if not last_page_was_full:
+                break
+
+        pagination_truncated = (
+            pages_read >= CODAL_MAX_PAGES_PER_SYMBOL
+            and last_page_was_full
+            and not reached_seen_boundary
+            and not reached_age_boundary
+        )
 
         queued = 0
-        for external_id, report in reversed(new_reports):
-            title = str(codal_field(report, "Title", "title") or "اطلاعیه جدید کدال").strip()[:1000]
-            company = str(codal_field(report, "CompanyName", "company") or "").strip()[:500]
-            link = str(codal_field(report, "Url", "url") or "").strip()
-            if link and not link.startswith("http"):
-                link = "https://www.codal.ir/" + link.lstrip("/")
-            if not link:
-                link = "https://www.codal.ir/"
-            inserted, deliveries = self.db.enqueue_market_message(
-                source="codal",
-                external_id=external_id,
-                ins_code=ins_code,
-                symbol=symbol,
-                title=title,
-                body=company,
-                published_at=codal_datetime_text(report),
-                url=link,
-                published_epoch=codal_published_epoch(report),
-            )
-            if inserted:
-                queued += deliveries
+        if not baseline:
+            # Pages arrive newest first; enqueue older new reports before newer
+            # ones to keep personal notification order chronological.
+            for external_id, report in reversed(new_reports):
+                title = str(codal_field(report, "Title", "title") or "اطلاعیه جدید کدال").strip()[:1000]
+                company = str(codal_field(report, "CompanyName", "company") or "").strip()[:500]
+                link = str(codal_field(report, "Url", "url") or "").strip()
+                if link and not link.startswith("http"):
+                    link = "https://www.codal.ir/" + link.lstrip("/")
+                if not link:
+                    link = "https://www.codal.ir/"
+                inserted, deliveries = self.db.enqueue_market_message(
+                    source="codal",
+                    external_id=external_id,
+                    ins_code=ins_code,
+                    symbol=symbol,
+                    title=title,
+                    body=company,
+                    published_at=codal_datetime_text(report),
+                    url=link,
+                    published_epoch=codal_published_epoch(report),
+                )
+                if inserted:
+                    queued += deliveries
 
-        current_ids = [
-            self._codal_external_id(report)
-            for report in reports
-            if isinstance(report, dict)
-        ]
-        self.db.set_state(state_key, list(dict.fromkeys(current_ids + list(seen)))[:5000])
+        self.db.set_state(
+            state_key,
+            list(dict.fromkeys(scanned_ids + list(seen)))[:5000],
+        )
         return {
             "symbol": symbol,
-            "reports_seen": len(reports),
+            "reports_seen": len(scanned_ids),
             "new_reports": len(new_reports),
             "deliveries_queued": queued,
-            "baseline": previous is None,
+            "baseline": baseline,
+            "pages_read": pages_read,
+            "pagination_truncated": pagination_truncated,
         }
 
     def poll_tsetmc(self) -> dict:
