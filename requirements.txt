@@ -4,4 +4,3 @@ jdatetime>=5.2,<6
 Telethon>=1.45,<2
 TelethonFakeTLS
 gunicorn>=23,<24
-cryptography>=41,<55
