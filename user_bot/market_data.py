@@ -1021,6 +1021,7 @@ class UserMarketCollector:
                 fallback_summary["deliveries_queued"] + global_summary["deliveries_queued"]
             ),
             "fallback_errors": global_summary["errors"] if global_used else fallback_summary["errors"],
+            "fallback_by_inscode_errors": fallback_summary["errors"],
             "fallback_symbols": fallback_summary["symbols"],
             "global_fallback_errors": global_summary["errors"],
         })
