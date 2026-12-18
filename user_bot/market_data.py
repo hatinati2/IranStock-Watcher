@@ -223,6 +223,28 @@ class UserMarketCollector:
         self._codal_lock = threading.Lock()
         self._last_codal_request = 0.0
         self._codal_cooldown_until = 0.0
+        self._codal_retry_after_header = None
+        self._codal_retry_after_seconds = None
+
+        # Keep a Codal 429 cooldown across collector/service restarts. Codal
+        # can temporarily block a client IP for much longer than the ordinary
+        # polling interval, so restarting the process must not trigger another
+        # immediate request.
+        cooldown_state = self.db.get_state("codal_rate_limit_state", {})
+        if isinstance(cooldown_state, dict):
+            try:
+                until_epoch = float(cooldown_state.get("cooldown_until_epoch", 0))
+            except (TypeError, ValueError):
+                until_epoch = 0.0
+            remaining = until_epoch - time.time()
+            if remaining > 0:
+                self._codal_cooldown_until = time.monotonic() + remaining
+                self._codal_retry_after_header = cooldown_state.get(
+                    "retry_after_header"
+                )
+                self._codal_retry_after_seconds = cooldown_state.get(
+                    "retry_after_seconds"
+                )
 
     def _log(self, level: str, component: str, event: str, result: str, **details):
         self.db.log(
@@ -338,7 +360,12 @@ class UserMarketCollector:
             now = time.monotonic()
             if self._codal_cooldown_until > now:
                 remaining = max(1, int(self._codal_cooldown_until - now))
-                raise CodalRateLimitError(remaining, already_active=True)
+                raise CodalRateLimitError(
+                    remaining,
+                    already_active=True,
+                    retry_after_header=self._codal_retry_after_header,
+                    retry_after_seconds=self._codal_retry_after_seconds,
+                )
             delay = self.codal_pause_seconds - (now - self._last_codal_request)
             if delay > 0:
                 time.sleep(delay)
@@ -358,11 +385,23 @@ class UserMarketCollector:
             if response.status_code == 429:
                 retry_after_header = response.headers.get("Retry-After")
                 try:
-                    retry_after = int(retry_after_header) if retry_after_header else 180
+                    retry_after = int(retry_after_header) if retry_after_header else 3600
                 except (TypeError, ValueError):
-                    retry_after = 180
+                    retry_after = 3600
                 cooldown_seconds = max(60, retry_after)
+                cooldown_until_epoch = time.time() + cooldown_seconds
                 self._codal_cooldown_until = time.monotonic() + cooldown_seconds
+                self._codal_retry_after_header = retry_after_header
+                self._codal_retry_after_seconds = retry_after
+                self.db.set_state(
+                    "codal_rate_limit_state",
+                    {
+                        "cooldown_until_epoch": cooldown_until_epoch,
+                        "retry_after_header": retry_after_header,
+                        "retry_after_seconds": retry_after,
+                        "cooldown_seconds": cooldown_seconds,
+                    },
+                )
                 raise CodalRateLimitError(
                     cooldown_seconds,
                     already_active=False,
