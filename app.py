@@ -1346,6 +1346,8 @@ def full_backup_page():
 @login_required
 def full_backup_download():
     try:
+        if USER_BOT_DB_PATH.is_symlink():
+            raise FullBackupError("مسیر دیتابیس ربات کاربران نباید پیوند نمادین باشد.")
         if not USER_BOT_DB_PATH.is_file():
             UserBotDatabase(USER_BOT_DB_PATH).initialize()
         payload = create_full_backup(
