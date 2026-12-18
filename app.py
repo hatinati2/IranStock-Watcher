@@ -1310,7 +1310,7 @@ def user_bot_user_overview(query: str = "") -> dict:
 
 
 def full_backup_environment() -> dict[str, str]:
-    """Collect only the panel's required runtime settings for encrypted backup."""
+    """Collect only the panel's required runtime settings for full backup."""
     values = {str(key): str(value) for key, value in os.environ.items()}
     values.update({
         "APP_PORT": str(PORT),
@@ -1451,8 +1451,8 @@ def full_backup_restore():
             current_environment=full_backup_environment(),
         )
         flash(
-            "فایل‌های بازیابی با موفقیت رمزگشایی، اعتبارسنجی و در مسیر staging آماده شدند؛ "
-            "دیتابیس زنده هنوز تغییر نکرده است. پیش از اعمال، یک نسخهٔ رمزگذاری‌شده از وضعیت فعلی مقصد نیز ذخیره شده است. "
+            "فایل‌های ZIP بازیابی با موفقیت بررسی و در مسیر staging آماده شدند؛ "
+            "دیتابیس زنده هنوز تغییر نکرده است. پیش از اعمال، یک نسخهٔ ZIP از وضعیت فعلی مقصد نیز ذخیره شده است. "
             "برای اعمال نهایی، فرمان root که در همین صفحه نمایش داده می‌شود را از SSH اجرا کن. فرمان ابتدا پنل مدیر را متوقف می‌کند، "
             "فایل‌های دیتابیس و تنظیمات را نصب می‌کند و سپس فقط سرویس مدیر را دوباره راه می‌اندازد. "
             "سرویس ربات کاربران start یا enable نمی‌شود. پس از اعمال، کاربران ربات باید /start را برای تأیید عضویت بفرستند.",
