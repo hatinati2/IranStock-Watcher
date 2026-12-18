@@ -6,6 +6,7 @@ from unittest.mock import patch
 from user_bot.bot import BotConfig, UserBot
 from user_bot.database import UserBotDatabase
 from user_bot.telegram_api import TelegramAPIError
+from user_bot.market_data import UserMarketCollector
 
 
 class FakeTelegramAPI:
@@ -15,6 +16,7 @@ class FakeTelegramAPI:
         self.messages = []
         self.callbacks = []
         self.member_calls = []
+        self.send_error = None
 
     def get_me(self):
         return {"id": 123, "is_bot": True}
@@ -26,6 +28,8 @@ class FakeTelegramAPI:
         return self.member
 
     def send_message(self, chat_id, text, reply_markup=None):
+        if self.send_error:
+            raise self.send_error
         self.messages.append((chat_id, text, reply_markup))
         return {"message_id": len(self.messages)}
 
@@ -35,6 +39,37 @@ class FakeTelegramAPI:
 
     def get_updates(self, *, offset, timeout=25):
         return []
+
+
+class FakeResponse:
+    def __init__(self, payload, status_code=200):
+        self._payload = payload
+        self.status_code = status_code
+        self.headers = {}
+        import json
+        self.content = json.dumps(payload).encode("utf-8")
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class FakeMarketSession:
+    def __init__(self):
+        self.tsetmc_messages = []
+        self.codal_reports = []
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if "/Msg/GetMsgByInsCode/" in url:
+            return FakeResponse({"msg": list(self.tsetmc_messages)})
+        if "search.codal.ir" in url:
+            return FakeResponse({"Letters": list(self.codal_reports), "Total": str(len(self.codal_reports))})
+        raise AssertionError(f"Unexpected market-data URL: {url}")
 
 
 class UserBotIsolationTests(unittest.TestCase):
@@ -339,6 +374,176 @@ class UserBotIsolationTests(unittest.TestCase):
         )
         self.assertFalse(self.db.get_user_symbols(30303))
         self.assertTrue(any("ابتدا در کانال" in item[1] for item in self.api.messages))
+
+    def test_market_event_is_queued_only_for_users_subscribed_to_that_symbol(self):
+        for user_id in (11111, 22222, 33333):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=11111, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=22222, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=33333, ins_code="ins-b", symbol="خودرو")
+
+        inserted, queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="observer-1",
+            ins_code="ins-a",
+            symbol="فولاد",
+            title="پیام ناظر آزمایشی",
+            body="متن پیام",
+            published_at="۱۴۰۵/۱۰/۰۱",
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 2)
+        inserted_again, queued_again = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="observer-1",
+            ins_code="ins-a",
+            symbol="فولاد",
+            title="پیام ناظر آزمایشی",
+        )
+        self.assertFalse(inserted_again)
+        self.assertEqual(queued_again, 0)
+        pending = self.db.get_pending_deliveries(limit=20)
+        self.assertEqual({row["telegram_user_id"] for row in pending}, {11111, 22222})
+        self.assertNotIn(33333, {row["telegram_user_id"] for row in pending})
+
+    def test_dispatch_sends_only_to_members_with_matching_symbol_subscription(self):
+        for user_id in (11111, 22222, 33333):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=11111, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=22222, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=33333, ins_code="ins-b", symbol="خودرو")
+        for user_id in (11111, 22222, 33333):
+            self.db.record_membership(
+                user_id=user_id,
+                channel_id="@required_channel",
+                member_status="member",
+                is_member=True,
+                valid_until=__import__("time").time() + 300,
+            )
+        self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-1",
+            ins_code="ins-a",
+            symbol="فولاد",
+            title="اطلاعیه آزمایشی",
+            published_at="۱۴۰۵/۱۰/۰۱",
+            url="https://www.codal.ir/example",
+        )
+
+        summary = self.bot.dispatch_pending()
+        self.assertEqual(summary["sent"], 2)
+        self.assertEqual({row[0] for row in self.api.messages}, {11111, 22222})
+        with self.db.connect() as con:
+            status = con.execute(
+                "SELECT status,COUNT(*) AS count FROM user_bot_deliveries GROUP BY status"
+            ).fetchall()
+        self.assertEqual({row["status"]: row["count"] for row in status}, {"sent": 2})
+
+    def test_dispatch_skips_delivery_when_channel_membership_is_not_valid(self):
+        self.api.member = {"status": "left"}
+        self.db.upsert_user(user_id=44444, chat_id=44444)
+        self.db.add_symbol(user_id=44444, ins_code="ins-c", symbol="شستا")
+        self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="observer-left",
+            ins_code="ins-c",
+            symbol="شستا",
+            title="پیام برای عضو خارج‌شده",
+        )
+        summary = self.bot.dispatch_pending()
+        self.assertEqual(summary["skipped"], 1)
+        self.assertEqual(self.api.messages, [])
+        with self.db.connect() as con:
+            status = con.execute("SELECT status FROM user_bot_deliveries").fetchone()["status"]
+        self.assertEqual(status, "skipped")
+
+    def test_dispatch_retries_rate_limited_telegram_delivery(self):
+        self.db.upsert_user(user_id=55555, chat_id=55555)
+        self.db.add_symbol(user_id=55555, ins_code="ins-d", symbol="نماد")
+        self.db.record_membership(
+            user_id=55555,
+            channel_id="@required_channel",
+            member_status="member",
+            is_member=True,
+            valid_until=__import__("time").time() + 300,
+        )
+        self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-429",
+            ins_code="ins-d",
+            symbol="نماد",
+            title="تست محدودیت نرخ",
+        )
+        self.api.send_error = TelegramAPIError(429, "Too Many Requests", retry_after=15)
+        summary = self.bot.dispatch_pending()
+        self.assertEqual(summary["retrying"], 1)
+        with self.db.connect() as con:
+            row = con.execute("SELECT status,attempts,next_attempt FROM user_bot_deliveries").fetchone()
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["attempts"], 1)
+        self.assertGreaterEqual(row["next_attempt"], __import__("time").time() + 14)
+
+    def test_tsetmc_collector_baselines_then_enqueues_only_new_messages(self):
+        self.db.upsert_user(user_id=66666, chat_id=66666)
+        self.db.add_symbol(user_id=66666, ins_code="ins-tse", symbol="فولاد")
+        session = FakeMarketSession()
+        session.tsetmc_messages = [{
+            "tseMsgIdn": "tse-1",
+            "dEven": "20261218",
+            "hEven": "101500",
+            "tseTitle": "پیام قبلی",
+            "tseDesc": "متن",
+        }]
+        collector = UserMarketCollector(self.db, session=session, tsetmc_pause_seconds=0)
+        baseline = collector.poll_tsetmc_symbol({"ins_code": "ins-tse", "symbol": "فولاد"})
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["deliveries_queued"], 0)
+
+        session.tsetmc_messages.append({
+            "tseMsgIdn": "tse-2",
+            "dEven": "20261218",
+            "hEven": "111500",
+            "tseTitle": "پیام جدید",
+            "tseDesc": "متن جدید",
+        })
+        result = collector.poll_tsetmc_symbol({"ins_code": "ins-tse", "symbol": "فولاد"})
+        self.assertEqual(result["new_messages"], 1)
+        self.assertEqual(result["deliveries_queued"], 1)
+        self.assertEqual(self.db.get_pending_deliveries()[0]["title"], "پیام جدید")
+
+    def test_codal_collector_baselines_then_enqueues_new_report(self):
+        self.db.upsert_user(user_id=77777, chat_id=77777)
+        self.db.add_symbol(user_id=77777, ins_code="ins-codal", symbol="فولاد")
+        session = FakeMarketSession()
+        session.codal_reports = [{
+            "TracingNo": "codal-old",
+            "Symbol": "فولاد",
+            "Title": "گزارش قبلی",
+            "PublishDateTime": "1405/10/01 10:00:00",
+            "CompanyName": "شرکت آزمایشی",
+            "Url": "/Reports/old",
+        }]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        baseline = collector.poll_codal_symbol({"ins_code": "ins-codal", "symbol": "فولاد"})
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["deliveries_queued"], 0)
+
+        session.codal_reports.append({
+            "TracingNo": "codal-new",
+            "Symbol": "فولاد",
+            "Title": "گزارش جدید",
+            "PublishDateTime": "1405/10/02 10:00:00",
+            "CompanyName": "شرکت آزمایشی",
+            "Url": "/Reports/new",
+        })
+        result = collector.poll_codal_symbol({"ins_code": "ins-codal", "symbol": "فولاد"})
+        self.assertEqual(result["new_reports"], 1)
+        self.assertEqual(result["deliveries_queued"], 1)
+        pending = self.db.get_pending_deliveries()
+        self.assertEqual(pending[0]["title"], "گزارش جدید")
+        self.assertTrue(pending[0]["url"].startswith("https://www.codal.ir/"))
 
     def test_environment_configuration_requires_https_tme_join_url(self):
         with patch.dict("os.environ", {
