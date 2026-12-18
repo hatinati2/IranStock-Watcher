@@ -55,7 +55,7 @@ sudo bash /opt/iranstock-watcher/app/install_xray.sh
 برای دریافت آخرین نسخه از شاخه اصلی و راه‌اندازی مجدد پنل:
 
 ```bash
-sudo bash /opt/iranstock-watcher/app/update.sh
+sudo -u iranstock bash /opt/iranstock-watcher/app/update.sh
 ```
 
 
@@ -180,7 +180,7 @@ curl -sS -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:4030/my-private-
 فرمان به‌روزرسانی امن پروژه:
 
 ```bash
-sudo bash /opt/iranstock-watcher/app/update.sh
+sudo -u iranstock bash /opt/iranstock-watcher/app/update.sh
 sudo systemctl status iranstock-watcher --no-pager --full
 ```
 

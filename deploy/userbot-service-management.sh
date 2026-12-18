@@ -23,8 +23,8 @@ install_user_bot_service_support() {
   install -m 0644 "$unit_source" "$unit_target"
   install -d -o root -g root -m 0750 /etc/sudoers.d
   temporary_sudoers="$(mktemp /etc/sudoers.d/.iranstock-userbot.XXXXXX)"
-  printf 'iranstock ALL=(root) NOPASSWD: %s start iranstock-userbot.service, %s stop iranstock-userbot.service, %s restart iranstock-userbot.service, %s enable iranstock-userbot.service, %s disable iranstock-userbot.service\n' \
-    "$systemctl_path" "$systemctl_path" "$systemctl_path" "$systemctl_path" "$systemctl_path" \
+  printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service, %s start iranstock-userbot.service, %s stop iranstock-userbot.service, %s restart iranstock-userbot.service, %s enable iranstock-userbot.service, %s disable iranstock-userbot.service\n' \
+    "$systemctl_path" "$systemctl_path" "$systemctl_path" "$systemctl_path" "$systemctl_path" "$systemctl_path" \
     > "$temporary_sudoers"
   chmod 0440 "$temporary_sudoers"
   if ! visudo -cf "$temporary_sudoers"; then
