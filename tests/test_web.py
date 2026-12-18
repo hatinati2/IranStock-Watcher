@@ -604,21 +604,48 @@ class WatcherWebTests(unittest.TestCase):
         csrf = self._user_bot_csrf()
         completed = watcher.subprocess.CompletedProcess([], 0, stdout="", stderr="")
         with patch.object(watcher, "SYSTEMCTL_BIN", "/usr/bin/systemctl"):
-            with patch.object(watcher, "SUDO_BIN", "/usr/bin/sudo"):
-                with patch.object(watcher.subprocess, "run", return_value=completed) as run_mock:
-                    response = self.client.post(
-                        watcher.PANEL_PATH + "/user-bot/service/start",
-                        data={"csrf": csrf},
-                    )
+            with patch.object(watcher.subprocess, "run", return_value=completed) as run_mock:
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/user-bot/service/start",
+                    data={"csrf": csrf},
+                )
         self.assertEqual(response.status_code, 302)
         run_mock.assert_called_once_with(
-            ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "iranstock-userbot.service"],
+            ["/usr/bin/systemctl", "--no-ask-password", "start", "iranstock-userbot.service"],
             capture_output=True,
             text=True,
             timeout=20,
             check=False,
         )
 
+
+    def test_user_bot_service_actions_use_only_scoped_systemd_units(self):
+        self._save_user_bot_config()
+        completed = watcher.subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        expected = [
+            ("start", "start", "iranstock-userbot.service"),
+            ("stop", "stop", "iranstock-userbot.service"),
+            ("restart", "restart", "iranstock-userbot.service"),
+            ("enable", "start", "iranstock-userbot-enable.service"),
+            ("disable", "start", "iranstock-userbot-disable.service"),
+        ]
+        with patch.object(watcher, "SYSTEMCTL_BIN", "/usr/bin/systemctl"):
+            with patch.object(watcher, "sync_user_bot_proxy_snapshot"):
+                with patch.object(watcher.subprocess, "run", return_value=completed) as run_mock:
+                    for action, _verb, _unit in expected:
+                        watcher.run_user_bot_service_action(action)
+
+        self.assertEqual(len(run_mock.call_args_list), len(expected))
+        for call, (_action, verb, unit) in zip(run_mock.call_args_list, expected):
+            self.assertEqual(
+                call.args[0],
+                ["/usr/bin/systemctl", "--no-ask-password", verb, unit],
+            )
+            self.assertEqual(call.kwargs["timeout"], 20)
+
+    def test_user_bot_service_action_rejects_unlisted_action(self):
+        with self.assertRaisesRegex(ValueError, "نامعتبر"):
+            watcher.run_user_bot_service_action("daemon-reload")
 
     def test_user_bot_api_check_reports_incompatible_mtproxy(self):
         self.login()
