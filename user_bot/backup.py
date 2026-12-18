@@ -203,10 +203,11 @@ def _validate_backup(payload: Any) -> list[dict[str, Any]]:
 def restore_user_bot_backup(database_path: str | Path, raw_backup: bytes) -> dict[str, int]:
     """Merge a backup into the target DB without importing any outbound queue.
 
-    Existing users not present in the backup are preserved. Imported users are
-    marked pending so Telegram membership must be checked again. Every imported
-    symbol receives a fresh added_at timestamp so the new server starts a clean
-    notification baseline without making users reselect their symbols.
+    Existing users not present in the backup are preserved. For users present
+    in the backup, their symbol list is replaced by the backed-up selection.
+    Imported users are marked pending so Telegram membership must be checked
+    again. Every imported symbol receives a fresh added_at timestamp so the new
+    server starts a clean notification baseline without making users reselect.
     """
     if not isinstance(raw_backup, bytes) or len(raw_backup) > 10 * 1024 * 1024:
         raise UserBotBackupError("حجم فایل پشتیبان از حد مجاز ۱۰ مگابایت بیشتر است.")
@@ -261,6 +262,11 @@ def restore_user_bot_backup(database_path: str | Path, raw_backup: bytes) -> dic
             )
             con.execute(
                 "DELETE FROM user_bot_symbol_candidates WHERE telegram_user_id=?",
+                (user_id,),
+            )
+            # Restore the exact watchlist for this imported user.
+            con.execute(
+                "DELETE FROM user_bot_symbols WHERE telegram_user_id=?",
                 (user_id,),
             )
             for symbol in user["symbols"]:
