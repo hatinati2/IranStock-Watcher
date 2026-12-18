@@ -391,6 +391,146 @@ class UserBotDatabase:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_state(self, key: str, default=None):
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT value FROM user_bot_state WHERE key=?",
+                (str(key),),
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value"])
+        except (TypeError, ValueError):
+            return default
+
+    def set_state(self, key: str, value) -> None:
+        with self.connect() as con:
+            con.execute(
+                """INSERT INTO user_bot_state(key,value) VALUES(?,?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (str(key), json.dumps(value, ensure_ascii=False)),
+            )
+
+    def get_subscribed_symbols(self) -> list[dict]:
+        with self.connect() as con:
+            rows = con.execute(
+                """SELECT ins_code, MIN(symbol) AS symbol, MIN(name) AS name
+                   FROM user_bot_symbols
+                   GROUP BY ins_code ORDER BY symbol COLLATE NOCASE"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def enqueue_market_message(
+        self,
+        *,
+        source: str,
+        external_id: str,
+        ins_code: str,
+        symbol: str,
+        title: str,
+        body: str = "",
+        published_at: str = "",
+        url: str = "",
+    ) -> tuple[bool, int]:
+        if source not in {"tsetmc", "codal"}:
+            raise ValueError("Unsupported user-bot message source.")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            inserted = con.execute(
+                """INSERT OR IGNORE INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,body,published_at,url,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    source, str(external_id), str(ins_code), str(symbol)[:64],
+                    str(title)[:1000], str(body)[:3000], str(published_at)[:64],
+                    str(url)[:1000], now,
+                ),
+            )
+            if inserted.rowcount != 1:
+                return False, 0
+            message_id = inserted.lastrowid
+            users = con.execute(
+                "SELECT DISTINCT telegram_user_id FROM user_bot_symbols WHERE ins_code=?",
+                (str(ins_code),),
+            ).fetchall()
+            queued = 0
+            for row in users:
+                result = con.execute(
+                    """INSERT OR IGNORE INTO user_bot_deliveries
+                       (message_id,telegram_user_id,status) VALUES(?,?,'pending')""",
+                    (message_id, row["telegram_user_id"]),
+                )
+                queued += max(0, result.rowcount)
+        return True, queued
+
+    def get_pending_deliveries(self, *, limit: int = 50, now: float | None = None) -> list[dict]:
+        import time as _time
+        timestamp = _time.time() if now is None else float(now)
+        with self.connect() as con:
+            rows = con.execute(
+                """SELECT d.id AS delivery_id,d.attempts,d.telegram_user_id,
+                          u.chat_id,u.username,u.first_name,
+                          m.source,m.ins_code,m.symbol,m.title,m.body,m.published_at,m.url
+                   FROM user_bot_deliveries d
+                   JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
+                   JOIN user_bot_messages m ON m.id=d.message_id
+                   WHERE d.status='pending' AND d.next_attempt<=?
+                   ORDER BY d.id LIMIT ?""",
+                (timestamp, max(1, min(int(limit), 200))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_delivery_sent(self, delivery_id: int) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            con.execute(
+                """UPDATE user_bot_deliveries
+                   SET status='sent',attempts=attempts+1,last_error='',sent_at=?
+                   WHERE id=? AND status='pending'""",
+                (now, int(delivery_id)),
+            )
+
+    def retry_delivery(
+        self,
+        *,
+        delivery_id: int,
+        error: str,
+        delay_seconds: float,
+        max_attempts: int = 8,
+    ) -> str:
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT attempts FROM user_bot_deliveries WHERE id=? AND status='pending'",
+                (int(delivery_id),),
+            ).fetchone()
+            if not row:
+                return "missing"
+            attempts = int(row["attempts"]) + 1
+            status = "failed" if attempts >= max(1, int(max_attempts)) else "pending"
+            con.execute(
+                """UPDATE user_bot_deliveries
+                   SET status=?,attempts=?,next_attempt=?,last_error=?
+                   WHERE id=?""",
+                (
+                    status,
+                    attempts,
+                    time.time() + max(1.0, float(delay_seconds)),
+                    str(error)[:500],
+                    int(delivery_id),
+                ),
+            )
+        return status
+
+    def mark_delivery_skipped(self, delivery_id: int, reason: str) -> None:
+        with self.connect() as con:
+            con.execute(
+                """UPDATE user_bot_deliveries
+                   SET status='skipped',attempts=attempts+1,last_error=?
+                   WHERE id=? AND status='pending'""",
+                (str(reason)[:500], int(delivery_id)),
+            )
+
     def get_subscribed_ins_codes(self) -> list[str]:
         with self.connect() as con:
             rows = con.execute(
