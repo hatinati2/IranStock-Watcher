@@ -10,7 +10,12 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+
 MAX_NOTIFICATION_AGE_SECONDS = 72 * 60 * 60
+
 
 def _iso_epoch(value) -> float | None:
     try:
@@ -20,8 +25,6 @@ def _iso_epoch(value) -> float | None:
         return parsed.timestamp()
     except (TypeError, ValueError, OverflowError):
         return None
-from pathlib import Path
-from typing import Iterator
 
 
 _SENSITIVE_LOG_KEYS = re.compile(r"(token|secret|password|api[_-]?hash|authorization|cookie|credential)", re.IGNORECASE)
