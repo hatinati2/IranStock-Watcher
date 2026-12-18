@@ -90,6 +90,12 @@ class UserBotBackupTests(unittest.TestCase):
         self.target.add_symbol(
             user_id=30303, ins_code="keep", symbol="شستا", name="شستا"
         )
+        self.target.upsert_user(
+            user_id=20202, chat_id=20202, username="old-target", first_name="Old Target"
+        )
+        self.target.add_symbol(
+            user_id=20202, ins_code="old-extra", symbol="نماد اضافی", name="قدیمی"
+        )
 
         payload = export_user_bot_backup(self.source_path)
         result = restore_user_bot_backup(self.target_path, payload)
