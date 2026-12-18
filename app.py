@@ -1417,6 +1417,8 @@ def full_backup_restore():
         )
         install_commands = [
             ["sudo", "systemctl", "stop", "iranstock-watcher.service"],
+            ["sudo", "rm", "-f", "--", str(DB_PATH) + "-wal", str(DB_PATH) + "-shm",
+             str(USER_BOT_DB_PATH) + "-wal", str(USER_BOT_DB_PATH) + "-shm"],
             ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
              result["manager_database_stage_path"], result["manager_database_target_path"]],
             ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
