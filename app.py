@@ -1305,6 +1305,8 @@ def user_bot_user_overview(query: str = "") -> dict:
 @login_required
 def user_bot_backup_download():
     try:
+        if not USER_BOT_DB_PATH.is_file():
+            UserBotDatabase(USER_BOT_DB_PATH).initialize()
         payload = export_user_bot_backup(USER_BOT_DB_PATH)
     except UserBotBackupError as exc:
         abort(404, str(exc))
