@@ -782,6 +782,63 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["title"], "گزارش تازه از فهرست عمومی")
 
+    def test_global_partial_baseline_suppresses_archive_on_per_symbol_recovery(self):
+        self.db.upsert_user(user_id=19292, chat_id=19292)
+        self.db.add_symbol(user_id=19292, ins_code="ins-global-gap", symbol="نماد")
+        self.db.set_state(
+            "codal_rate_limit_state",
+            {"cooldown_until_epoch": time.time() + 3600,
+             "retry_after_header": None, "retry_after_seconds": 3600},
+        )
+        session = FakeMarketSession()
+        session.prepared_fail_ins_codes.add("ins-global-gap")
+        # This symbol is absent from the global top-100 snapshot.
+        session.prepared_global_reports = []
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+
+        first = collector.poll_codal_with_fallback()
+        self.assertEqual(first["fallback_source"], "tsetmc_by_inscode+global")
+        self.assertEqual(first["fallback_errors"], 0)
+        partial_since = self.db.get_state(
+            "codal_partial_baseline_since_ins-global-gap", None
+        )
+        self.assertIsNotNone(partial_since)
+        self.assertEqual(self.db.get_state("codal_seen_ins-global-gap"), [])
+
+        # The per-symbol endpoint recovers with an older report plus a report
+        # genuinely published after the incomplete global snapshot.
+        session.prepared_fail_ins_codes.clear()
+        local_snapshot = datetime.fromtimestamp(partial_since, TEHRAN_TZ)
+        session.prepared_by_ins_code["ins-global-gap"] = [
+            {
+                "tracingNo": "archive-before-global-snapshot",
+                "symbol": "نماد",
+                "title": "گزارش آرشیوی",
+                "publishDateTime_Gregorian": (
+                    local_snapshot - timedelta(seconds=30)
+                ).replace(tzinfo=None).isoformat(timespec="seconds"),
+            },
+            {
+                "tracingNo": "fresh-after-global-snapshot",
+                "symbol": "نماد",
+                "title": "گزارش تازه",
+                "publishDateTime_Gregorian": (
+                    local_snapshot + timedelta(seconds=30)
+                ).replace(tzinfo=None).isoformat(timespec="seconds"),
+            },
+        ]
+
+        recovered = collector.poll_codal_with_fallback()
+        self.assertEqual(recovered["fallback_new_reports"], 1)
+        self.assertEqual(recovered["fallback_deliveries_queued"], 1)
+        self.assertIsNone(
+            self.db.get_state("codal_partial_baseline_since_ins-global-gap", None)
+        )
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual([item["title"] for item in pending], ["گزارش تازه"])
+
     def test_codal_collector_baselines_then_enqueues_new_report(self):
         self.db.upsert_user(user_id=77777, chat_id=77777)
         self.db.add_symbol(user_id=77777, ins_code="ins-codal", symbol="فولاد")
