@@ -32,10 +32,22 @@ if [[ "$CURRENT_BRANCH" != "$UPDATE_BRANCH" ]]; then
   exit 1
 fi
 
+# Fail before pulling code if the required narrowly-scoped restart privilege
+# is missing. This avoids leaving updated files with services not restarted.
+if ! "$SUDO_BIN" -n -l "$SYSTEMCTL_BIN" restart "$PANEL_SERVICE" >/dev/null 2>&1; then
+  echo "مجوز محدود restart برای iranstock-watcher.service نصب نیست."
+  echo "ابتدا آماده‌سازی یک‌باره سرویس و sudoers را طبق docs/fa/USER-BOT-ADMIN.md انجام بده."
+  exit 1
+fi
+
 PANEL_WAS_ACTIVE=0
 USER_BOT_WAS_ACTIVE=0
 if systemctl is-active --quiet "$PANEL_SERVICE"; then PANEL_WAS_ACTIVE=1; fi
 if systemctl is-active --quiet "$USER_BOT_SERVICE"; then USER_BOT_WAS_ACTIVE=1; fi
+if [[ "$USER_BOT_WAS_ACTIVE" -eq 1 ]] && ! "$SUDO_BIN" -n -l "$SYSTEMCTL_BIN" restart "$USER_BOT_SERVICE" >/dev/null 2>&1; then
+  echo "ربات کاربران فعال است اما مجوز محدود restart آن نصب نیست؛ برای جلوگیری از به‌روزرسانی ناقص متوقف شد."
+  exit 1
+fi
 
 echo "دریافت تغییرات شاخه $UPDATE_BRANCH ..."
 git -C "$APP_DIR" pull --ff-only origin "$UPDATE_BRANCH"
