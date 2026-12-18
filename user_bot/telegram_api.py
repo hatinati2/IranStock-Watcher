@@ -5,10 +5,17 @@ import requests
 
 
 class TelegramAPIError(RuntimeError):
-    def __init__(self, error_code: int | None, description: str):
+    def __init__(
+        self,
+        error_code: int | None,
+        description: str,
+        *,
+        retry_after: int | None = None,
+    ):
         super().__init__(description)
         self.error_code = error_code
         self.description = description
+        self.retry_after = retry_after
 
 
 class TelegramBotAPI:
@@ -33,7 +40,13 @@ class TelegramBotAPI:
         if not isinstance(body, dict) or not body.get("ok"):
             error_code = body.get("error_code") if isinstance(body, dict) else response.status_code
             description = body.get("description", "Telegram API request failed.") if isinstance(body, dict) else "Telegram API request failed."
-            raise TelegramAPIError(error_code, str(description)[:300])
+            parameters = body.get("parameters") if isinstance(body, dict) else {}
+            retry_after = (parameters or {}).get("retry_after")
+            try:
+                retry_after = int(retry_after) if retry_after is not None else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise TelegramAPIError(error_code, str(description)[:300], retry_after=retry_after)
         return body.get("result")
 
     def get_me(self):
