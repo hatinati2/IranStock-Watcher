@@ -619,14 +619,69 @@ class WatcherWebTests(unittest.TestCase):
             check=False,
         )
 
+
+    def test_user_bot_api_check_uses_shared_panel_proxy(self):
+        self.login()
+        self._save_user_bot_config()
+        shared_proxy = "socks5h://127.0.0.1:1080"
+        watcher.save_settings({"telegram_proxy": shared_proxy})
+        csrf = self._user_bot_csrf()
+        seen = {}
+
+        class FakeProxyManager:
+            def __init__(self, raw):
+                seen["raw_proxy"] = raw
+            def start(self):
+                return "socks5h://127.0.0.1:18080"
+            def close(self):
+                seen["closed"] = True
+
+        class FakeAPI:
+            def __init__(self, token, proxy_url=None):
+                seen["api_proxy"] = proxy_url
+            def get_me(self):
+                return {"id": 4242, "is_bot": True, "username": "sample_user_bot"}
+            def get_chat_member(self, chat_id, user_id):
+                return {"status": "administrator"}
+            def close(self):
+                seen["api_closed"] = True
+
+        with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+            with patch.object(watcher, "TelegramBotAPI", FakeAPI):
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/user-bot/test",
+                    data={"csrf": csrf},
+                )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(seen["raw_proxy"], shared_proxy)
+        self.assertEqual(seen["api_proxy"], "socks5h://127.0.0.1:18080")
+        self.assertTrue(seen["closed"])
+        self.assertTrue(seen["api_closed"])
+
+    def test_user_bot_saved_config_snapshots_shared_proxy_without_plaintext(self):
+        self.login()
+        shared_proxy = "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws"
+        watcher.save_settings({"telegram_proxy": shared_proxy})
+        self._save_user_bot_config()
+        from user_bot.configuration import read_user_bot_configuration
+        stored = watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8")
+        self.assertNotIn(shared_proxy, stored)
+        self.assertIn("USER_BOT_TELEGRAM_PROXY_B64=", stored)
+        values = read_user_bot_configuration(watcher.USER_BOT_CONFIG_PATH)
+        self.assertEqual(values["telegram_proxy"], shared_proxy)
+
     def test_user_bot_api_check_requires_bot_admin_channel_access(self):
         self.login()
         self._save_user_bot_config()
         csrf = self._user_bot_csrf()
 
         class FakeAPI:
-            def __init__(self, token):
+            def __init__(self, token, proxy_url=None):
                 self.token = token
+                self.proxy_url = proxy_url
+
+            def close(self):
+                return None
 
             def get_me(self):
                 return {"id": 4242, "is_bot": True, "username": "sample_user_bot"}

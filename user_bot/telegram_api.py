@@ -19,19 +19,27 @@ class TelegramAPIError(RuntimeError):
 
 
 class TelegramBotAPI:
-    def __init__(self, token: str, *, session=None, timeout: tuple[float, float] = (10, 35)):
+    def __init__(self, token: str, *, session=None, timeout: tuple[float, float] = (10, 35), proxy_url: str | None = None):
         token = (token or "").strip()
         if not token or ":" not in token:
             raise ValueError("A valid Telegram bot token is required.")
         self._token = token
         self._session = session or requests.Session()
+        # Do not silently inherit ambient proxy variables from another service.
+        self._session.trust_env = False
+        self._proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
         self._timeout = timeout
 
     def call(self, method: str, payload: dict | None = None):
+        request_options = {
+            "json": payload or {},
+            "timeout": self._timeout,
+        }
+        if self._proxies:
+            request_options["proxies"] = self._proxies
         response = self._session.post(
             f"https://api.telegram.org/bot{self._token}/{method}",
-            json=payload or {},
-            timeout=self._timeout,
+            **request_options,
         )
         try:
             body = response.json()
@@ -48,6 +56,11 @@ class TelegramBotAPI:
                 retry_after = None
             raise TelegramAPIError(error_code, str(description)[:300], retry_after=retry_after)
         return body.get("result")
+
+    def close(self):
+        close = getattr(self._session, "close", None)
+        if callable(close):
+            close()
 
     def get_me(self):
         return self.call("getMe")

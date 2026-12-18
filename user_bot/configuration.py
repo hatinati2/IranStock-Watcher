@@ -6,6 +6,7 @@ to keep the EnvironmentFile format unambiguous and injection-safe.
 """
 from __future__ import annotations
 
+import base64
 import os
 import re
 import tempfile
@@ -17,6 +18,31 @@ class UserBotConfigurationError(ValueError):
     """Raised when an admin-supplied bot setting is invalid."""
 
 
+_PROXY_ENV_KEY = "USER_BOT_TELEGRAM_PROXY_B64"
+
+
+def _validate_proxy_snapshot(value: str) -> str:
+    proxy = str(value or "").strip()
+    if len(proxy) > 8192 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in proxy):
+        raise UserBotConfigurationError("رشته پراکسی تلگرام معتبر یا در اندازه مجاز نیست.")
+    return proxy
+
+
+def decode_telegram_proxy_b64(value: str) -> str:
+    encoded = str(value or "").strip()
+    if not encoded:
+        return ""
+    if len(encoded) > 16384:
+        raise UserBotConfigurationError("تنظیم پراکسی رمزگذاری‌شده بیش از اندازه مجاز است.")
+    try:
+        decoded = base64.b64decode(
+            encoded.encode("ascii"), altchars=b"-_", validate=True
+        ).decode("utf-8")
+    except (ValueError, UnicodeError) as exc:
+        raise UserBotConfigurationError("تنظیم پراکسی ربات قابل خواندن نیست.") from exc
+    return _validate_proxy_snapshot(decoded)
+
+
 DEFAULTS = {
     "token": "",
     "required_channel": "",
@@ -25,6 +51,7 @@ DEFAULTS = {
     "codal_interval": "180",
     "database_path": "",
     "log_level": "INFO",
+    "telegram_proxy": "",
 }
 
 _ENV_TO_FIELD = {
@@ -112,7 +139,7 @@ def read_user_bot_configuration(path: str | Path) -> dict[str, str]:
         if not stripped or stripped.startswith("#"):
             continue
         key, separator, raw_value = stripped.partition("=")
-        if not separator or key not in _ENV_TO_FIELD or key in seen:
+        if not separator or (key not in _ENV_TO_FIELD and key != _PROXY_ENV_KEY) or key in seen:
             raise UserBotConfigurationError("ساختار فایل تنظیمات ربات معتبر نیست.")
         # Accept systemd-compatible quoted values from a legacy env file.
         if raw_value != raw_value.strip():
@@ -122,7 +149,10 @@ def read_user_bot_configuration(path: str | Path) -> dict[str, str]:
         if any(ch in raw_value for ch in "\r\n\x00\"'\\"):
             raise UserBotConfigurationError("مقدار نامعتبر در فایل تنظیمات ربات وجود دارد.")
         seen.add(key)
-        values[_ENV_TO_FIELD[key]] = raw_value
+        if key == _PROXY_ENV_KEY:
+            values["telegram_proxy"] = decode_telegram_proxy_b64(raw_value)
+        else:
+            values[_ENV_TO_FIELD[key]] = raw_value
 
     values["token"] = _validate_token(values["token"])
     if values["required_channel"]:
@@ -159,6 +189,7 @@ def save_user_bot_configuration(
     tsetmc_interval: str,
     codal_interval: str,
     clear_token: bool = False,
+    telegram_proxy: str | None = None,
 ) -> dict[str, str]:
     """Atomically save the bot env file with owner-only permissions.
 
@@ -183,6 +214,9 @@ def save_user_bot_configuration(
         "codal_interval": _validate_interval(codal_interval, "کدال", 120, 3600),
         "database_path": previous["database_path"],
         "log_level": previous["log_level"],
+        "telegram_proxy": _validate_proxy_snapshot(
+            previous["telegram_proxy"] if telegram_proxy is None else telegram_proxy
+        ),
     }
 
     file_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -195,6 +229,11 @@ def save_user_bot_configuration(
         if field in {"token", "database_path"} and not value:
             continue
         lines.append(f"{_FIELD_TO_ENV[field]}={value}")
+    if values["telegram_proxy"]:
+        proxy_b64 = base64.urlsafe_b64encode(
+            values["telegram_proxy"].encode("utf-8")
+        ).decode("ascii")
+        lines.append(f"{_PROXY_ENV_KEY}={proxy_b64}")
     payload = "\n".join(lines) + "\n"
 
     fd, temporary_name = tempfile.mkstemp(

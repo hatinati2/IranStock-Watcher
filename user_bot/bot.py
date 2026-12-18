@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from user_bot.database import UserBotDatabase
+from user_bot.configuration import decode_telegram_proxy_b64
+from user_bot.proxy import TelegramProxyManager
 from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.tsetmc import search_symbols as search_tsetmc_symbols
 from user_bot.market_data import UserMarketCollector
@@ -29,6 +31,7 @@ class BotConfig:
     required_channel: str
     join_url: str
     database_path: str
+    telegram_proxy: str = ""
     membership_cache_seconds: int = MEMBERSHIP_CACHE_SECONDS
     tsetmc_interval_seconds: int = 45
     codal_interval_seconds: int = 180
@@ -51,13 +54,16 @@ class BotConfig:
             raise RuntimeError("USER_BOT_JOIN_URL must be an HTTPS t.me link.")
         if not database_path:
             raise RuntimeError("USER_BOT_DB_PATH must not be empty.")
+        telegram_proxy = decode_telegram_proxy_b64(
+            os.environ.get("USER_BOT_TELEGRAM_PROXY_B64", "")
+        )
         try:
             tsetmc_interval = max(20, min(600, int(os.environ.get("USER_BOT_TSETMC_INTERVAL", "45"))))
             codal_interval = max(120, min(3600, int(os.environ.get("USER_BOT_CODAL_INTERVAL", "180"))))
         except (TypeError, ValueError) as exc:
             raise RuntimeError("User-bot collector intervals must be integers.") from exc
         return cls(
-            token, channel, join_url, database_path,
+            token, channel, join_url, database_path, telegram_proxy=telegram_proxy,
             tsetmc_interval_seconds=tsetmc_interval,
             codal_interval_seconds=codal_interval,
         )
@@ -655,10 +661,17 @@ def main():
     )
     config = BotConfig.from_env()
     db = UserBotDatabase(config.database_path)
-    api = TelegramBotAPI(config.token)
+    proxy = TelegramProxyManager(config.telegram_proxy)
+    api = None
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
-    UserBot(config, db, api).run(_STOP_EVENT)
+    try:
+        api = TelegramBotAPI(config.token, proxy_url=proxy.start())
+        UserBot(config, db, api).run(_STOP_EVENT)
+    finally:
+        if api is not None:
+            api.close()
+        proxy.close()
 
 
 if __name__ == "__main__":

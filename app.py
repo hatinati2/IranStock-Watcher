@@ -34,6 +34,7 @@ from user_bot.configuration import (
     save_user_bot_configuration,
 )
 from user_bot.telegram_api import TelegramBotAPI
+from user_bot.proxy import TelegramProxyManager, parse_telegram_proxy
 from werkzeug.security import check_password_hash
 
 ROOT = Path(__file__).resolve().parent
@@ -504,376 +505,9 @@ def add_delivery_log(message, delivery, status, error=""):
         )
 
 
-def parse_vmess(raw):
-    import base64
-    payload = raw[len("vmess://"):].split("#", 1)[0].split("?", 1)[0]
-    payload += "=" * (-len(payload) % 4)
-    try:
-        data = json.loads(base64.urlsafe_b64decode(payload.encode()).decode("utf-8"))
-    except Exception as exc:
-        raise ValueError("بدنه لینک VMess معتبر نیست.") from exc
-    server = data.get("add") or data.get("address")
-    port = int(data.get("port") or 0)
-    user_id = data.get("id") or data.get("uuid")
-    if not server or not port or not user_id:
-        raise ValueError("لینک VMess باید add، port و id داشته باشد.")
-    out = {
-        "type": "vmess", "tag": "proxy-out", "server": server,
-        "server_port": port, "uuid": user_id,
-        "security": data.get("scy") or data.get("cipher") or "auto",
-        "alter_id": int(data.get("aid") or data.get("alterId") or 0),
-    }
-    tls_mode = str(data.get("tls") or "").lower()
-    if tls_mode in {"tls", "true", "1"}:
-        tls = {"enabled": True, "server_name": data.get("sni") or data.get("host") or server}
-        if data.get("alpn"):
-            tls["alpn"] = [x.strip() for x in str(data["alpn"]).split(",") if x.strip()]
-        out["tls"] = tls
-    net = str(data.get("net") or "tcp").lower()
-    path = data.get("path") or ""
-    host = data.get("host") or ""
-    if net in {"ws", "websocket"}:
-        transport = {"type": "ws"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["headers"] = {"Host": host}
-        out["transport"] = transport
-    elif net == "grpc":
-        out["transport"] = {"type": "grpc", "service_name": path.lstrip("/")}
-    elif net in {"httpupgrade", "http-upgrade"}:
-        out["transport"] = {"type": "httpupgrade", "path": path}
-    elif net not in {"tcp", "raw", ""}:
-        raise ValueError("نوع انتقال VMess پشتیبانی نمی‌شود.")
-    return out
-
-
-def parse_trojan(raw):
-    parsed = urllib.parse.urlsplit(raw)
-    server, port = parsed.hostname, parsed.port
-    password = urllib.parse.unquote(parsed.username or "")
-    if not server or not port or not password:
-        raise ValueError("لینک Trojan باید رمز، سرور و پورت داشته باشد.")
-    q = urllib.parse.parse_qs(parsed.query)
-    tls = {"enabled": True, "server_name": (q.get("sni") or q.get("peer") or [server])[0]}
-    alpn = (q.get("alpn") or [""])[0]
-    if alpn:
-        tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
-    out = {"type": "trojan", "tag": "proxy-out", "server": server, "server_port": port, "password": password, "tls": tls}
-    net = (q.get("type") or q.get("network") or ["tcp"])[0].lower()
-    path = (q.get("path") or [""])[0]
-    host = (q.get("host") or [""])[0]
-    if net in {"ws", "websocket"}:
-        transport = {"type": "ws"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["headers"] = {"Host": host}
-        out["transport"] = transport
-    elif net == "grpc":
-        out["transport"] = {"type": "grpc", "service_name": (q.get("serviceName") or [path.lstrip("/")])[0]}
-    elif net not in {"tcp", "raw", ""}:
-        raise ValueError("نوع انتقال Trojan پشتیبانی نمی‌شود.")
-    return out
-
-
-def parse_shadowsocks(raw):
-    import base64
-    payload = raw[len("ss://"):].split("#", 1)[0].split("?", 1)[0]
-    if "@" not in payload:
-        payload += "=" * (-len(payload) % 4)
-        try:
-            payload = base64.urlsafe_b64decode(payload.encode()).decode("utf-8")
-        except Exception as exc:
-            raise ValueError("بخش رمزگذاری‌شده لینک Shadowsocks معتبر نیست.") from exc
-    parsed = urllib.parse.urlsplit("ss://" + payload)
-    server, port = parsed.hostname, parsed.port
-    username = urllib.parse.unquote(parsed.username or "")
-    password_part = urllib.parse.unquote(parsed.password or "")
-    # SIP002 links encode method:password as base64 in the username.
-    if ":" not in username:
-        try:
-            decoded = base64.urlsafe_b64decode((username + "=" * (-len(username) % 4)).encode()).decode("utf-8")
-            if ":" in decoded:
-                username = decoded
-        except Exception:
-            pass
-    if ":" in username:
-        method, password = username.split(":", 1)
-    else:
-        method, password = username, password_part
-    if not server or not port or not method or not password:
-        raise ValueError("لینک Shadowsocks باید method:password@server:port داشته باشد.")
-    return {
-        "type": "shadowsocks", "tag": "proxy-out", "server": server,
-        "server_port": port, "method": method, "password": password,
-    }
-
-def parse_tuic(raw):
-    parsed = urllib.parse.urlsplit(raw)
-    server, port = parsed.hostname, parsed.port
-    uuid = urllib.parse.unquote(parsed.username or "")
-    password = urllib.parse.unquote(parsed.password or "")
-    if not server or not port or not uuid or not password:
-        raise ValueError("لینک TUIC باید UUID، رمز، سرور و پورت داشته باشد.")
-    q = urllib.parse.parse_qs(parsed.query)
-    tls = {"enabled": True, "server_name": (q.get("sni") or [server])[0], "alpn": (q.get("alpn") or ["h3"])[0].split(",")}
-    insecure = (q.get("allowInsecure") or q.get("insecure") or [""])[0]
-    if insecure in {"1", "true", "yes"}:
-        tls["insecure"] = True
-    return {
-        "type": "tuic", "tag": "proxy-out", "server": server, "server_port": port,
-        "uuid": uuid, "password": password,
-        "congestion_control": (q.get("congestion_control") or ["bbr"])[0],
-        "udp_relay_mode": (q.get("udp_relay_mode") or ["native"])[0],
-        "tls": tls,
-    }
-
-
 def telegram_proxy(settings):
-    raw = (settings.get("telegram_proxy") or "").strip()
-    if not raw:
-        return {"kind": "direct"}
-    if raw.startswith(("t.me/proxy", "https://t.me/proxy", "http://t.me/proxy", "tg://proxy")):
-        parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
-        q = urllib.parse.parse_qs(parsed.query)
-        secret = (q.get("secret") or [""])[0].lower()
-        server = (q.get("server") or [""])[0]
-        port = int((q.get("port") or ["0"])[0])
-        if not server or not port or not secret:
-            raise ValueError("لینک MTProxy باید شامل server، port و secret باشد.")
-        return {"kind": "mtproto", "server": server, "port": port, "secret": secret}
-    if raw.startswith(("t.me/socks", "https://t.me/socks", "tg://socks")):
-        parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
-        q = urllib.parse.parse_qs(parsed.query)
-        server = (q.get("server") or [""])[0]
-        port = int((q.get("port") or ["0"])[0])
-        user = (q.get("user") or [""])[0]
-        password = (q.get("pass") or [""])[0]
-        auth = (urllib.parse.quote(user, safe="") + ":" + urllib.parse.quote(password, safe="") + "@") if user or password else ""
-        return {"kind": "http", "url": f"socks5h://{auth}{server}:{port}"}
-    p = urllib.parse.urlsplit(raw)
-    scheme = p.scheme.lower()
-    if scheme in {"http", "https", "socks5", "socks5h", "socks4", "socks4a"}:
-        if not p.hostname or not p.port:
-            raise ValueError("آدرس پراکسی باید شامل سرور و پورت باشد.")
-        return {"kind": "http", "url": raw}
-    if scheme == "vless":
-        vless_query = urllib.parse.parse_qs(p.query, keep_blank_values=True)
-        vless_transport = (vless_query.get("type") or vless_query.get("network") or ["tcp"])[0].lower()
-        if vless_transport in {"xhttp", "splithttp"}:
-            return {
-                "kind": "xray",
-                "protocol": "VLESS XHTTP",
-                "outbound": parse_vless_xhttp(raw),
-            }
-    parsers = {
-        "vless": ("VLESS", parse_vless),
-        "vmess": ("VMess", parse_vmess),
-        "trojan": ("Trojan", parse_trojan),
-        "ss": ("Shadowsocks", parse_shadowsocks),
-        "tuic": ("TUIC", parse_tuic),
-        "hysteria2": ("Hysteria2", parse_hy2),
-        "hy2": ("Hysteria2", parse_hy2),
-    }
-    if scheme in parsers:
-        label, parser = parsers[scheme]
-        return {"kind": "singbox", "protocol": label, "outbound": parser(raw)}
-    raise ValueError("پروکسی پشتیبانی نمی‌شود. HTTP/SOCKS5، MTProxy یا لینک‌های VLESS، VMess، Trojan، Shadowsocks، TUIC و Hysteria2 را وارد کن.")
-
-
-def parse_vless_xhttp(raw):
-    """Build an official Xray-core VLESS outbound for XHTTP/SplitHTTP links."""
-    p = urllib.parse.urlsplit(raw)
-    server, port, user_id = p.hostname, p.port, urllib.parse.unquote(p.username or "")
-    if not server or not port or not user_id:
-        raise ValueError("لینک VLESS XHTTP ناقص است؛ UUID، سرور یا پورت وجود ندارد.")
-
-    q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
-    security = (q.get("security") or ["none"])[0].lower()
-    if security not in {"none", "tls", "reality"}:
-        raise ValueError(f"نوع امنیت VLESS با نام «{security}» پشتیبانی نمی‌شود.")
-
-    def first(*names, default=""):
-        for name in names:
-            values = q.get(name)
-            if values:
-                return values[0]
-        return default
-
-    user = {
-        "id": user_id,
-        "encryption": first("encryption", default="none") or "none",
-    }
-    flow = first("flow")
-    if flow:
-        user["flow"] = flow
-
-    stream = {"network": "xhttp", "security": security}
-    xhttp = {}
-    host = first("host")
-    path = first("path")
-    mode = first("mode")
-    if host:
-        xhttp["host"] = host
-    if path:
-        xhttp["path"] = path
-    if mode:
-        mode = mode.lower()
-        if mode not in {"auto", "packet-up", "stream-up", "stream-one"}:
-            raise ValueError("حالت XHTTP نامعتبر است؛ مقادیر مجاز: auto، packet-up، stream-up، stream-one.")
-        xhttp["mode"] = mode
-
-    extra_raw = first("extra")
-    if extra_raw:
-        try:
-            extra = json.loads(extra_raw)
-        except json.JSONDecodeError:
-            # Some subscription generators apply one additional URL-encoding layer.
-            try:
-                extra = json.loads(urllib.parse.unquote(extra_raw))
-            except json.JSONDecodeError as exc:
-                raise ValueError("پارامتر extra در لینک XHTTP باید یک شیء JSON معتبر باشد.") from exc
-        if not isinstance(extra, dict):
-            raise ValueError("پارامتر extra در لینک XHTTP باید یک شیء JSON باشد.")
-        xhttp["extra"] = extra
-
-    stream["xhttpSettings"] = xhttp
-
-    sni = first("sni", "serverName", default=server) or server
-    fingerprint = first("fp", "fingerprint")
-    alpn = [item.strip() for item in first("alpn").split(",") if item.strip()]
-
-    if security == "tls":
-        tls_settings = {"serverName": sni}
-        if fingerprint:
-            tls_settings["fingerprint"] = fingerprint
-        if alpn:
-            tls_settings["alpn"] = alpn
-        ech = first("ech")
-        if ech:
-            tls_settings["echConfigList"] = ech
-        verify_name = first("vcn")
-        if verify_name:
-            tls_settings["verifyPeerCertByName"] = verify_name
-        stream["tlsSettings"] = tls_settings
-    elif security == "reality":
-        public_key = first("pbk", "publicKey")
-        if not public_key:
-            raise ValueError("VLESS Reality به پارامتر pbk نیاز دارد.")
-        reality = {
-            "serverName": sni,
-            "password": public_key,
-        }
-        if fingerprint:
-            reality["fingerprint"] = fingerprint
-        short_id = first("sid", "shortId")
-        if short_id:
-            reality["shortId"] = short_id
-        spider_x = first("spx")
-        if spider_x:
-            reality["spiderX"] = spider_x
-        pq_verify = first("pqv")
-        if pq_verify:
-            reality["mldsa65Verify"] = pq_verify
-        stream["realitySettings"] = reality
-
-    return {
-        "tag": "proxy-out",
-        "protocol": "vless",
-        "settings": {
-            "vnext": [{
-                "address": server,
-                "port": port,
-                "users": [user],
-            }]
-        },
-        "streamSettings": stream,
-    }
-
-
-def parse_vless(raw):
-    p = urllib.parse.urlsplit(raw)
-    server, port, uid = p.hostname, p.port, urllib.parse.unquote(p.username or "")
-    if not server or not port or not uid:
-        raise ValueError("لینک VLESS ناقص است.")
-    q = urllib.parse.parse_qs(p.query)
-    security = (q.get("security") or ["none"])[0].lower()
-    out = {"type": "vless", "tag": "proxy-out", "server": server, "server_port": port, "uuid": uid}
-    flow = (q.get("flow") or [""])[0]
-    if flow:
-        out["flow"] = flow
-    if security in {"tls", "reality"}:
-        tls = {"enabled": True, "server_name": (q.get("sni") or q.get("serverName") or [server])[0]}
-        fp = (q.get("fp") or q.get("fingerprint") or [""])[0]
-        if fp:
-            tls["utls"] = {"enabled": True, "fingerprint": fp}
-        if security == "reality":
-            pbk = (q.get("pbk") or q.get("publicKey") or [""])[0]
-            if not pbk:
-                raise ValueError("VLESS Reality به پارامتر pbk نیاز دارد.")
-            reality = {"enabled": True, "public_key": pbk}
-            sid = (q.get("sid") or q.get("shortId") or [""])[0]
-            if sid:
-                reality["short_id"] = sid
-            tls["reality"] = reality
-        out["tls"] = tls
-    net = (q.get("type") or q.get("network") or ["tcp"])[0].lower()
-    path = (q.get("path") or [""])[0]
-    host = (q.get("host") or q.get("authority") or [""])[0]
-    if net in {"ws", "websocket"}:
-        transport = {"type": "ws"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["headers"] = {"Host": host}
-        out["transport"] = transport
-    elif net in {"grpc", "gun"}:
-        out["transport"] = {"type": "grpc", "service_name": (q.get("serviceName") or [path.lstrip("/")])[0]}
-    elif net in {"httpupgrade", "http-upgrade"}:
-        transport = {"type": "httpupgrade", "path": path}
-        if host:
-            transport["host"] = host
-        out["transport"] = transport
-    elif net in {"http", "h2"}:
-        transport = {"type": "http"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["host"] = [part.strip() for part in host.split(",") if part.strip()]
-        out["transport"] = transport
-    elif net == "quic":
-        out["transport"] = {"type": "quic"}
-    elif net in {"tcp", "raw", ""}:
-        pass
-    else:
-        raise ValueError(
-            f"نوع انتقال VLESS با نام «{net}» در پارسر فعلی پشتیبانی نمی‌شود. "
-            "نوع‌های TCP، WS، gRPC، HTTP، HTTPUpgrade و QUIC پشتیبانی می‌شوند؛ "
-            "XHTTP/SplitHTTP با نسخه رسمی sing-box نصب‌شده قابل اجرا نیست."
-        )
-    return out
-
-
-def parse_hy2(raw):
-    p = urllib.parse.urlsplit(raw)
-    server, port = p.hostname, p.port
-    password = urllib.parse.unquote(p.username or p.password or "")
-    if not server or not port or not password:
-        raise ValueError("لینک Hysteria2 باید سرور، پورت و رمز داشته باشد.")
-    q = urllib.parse.parse_qs(p.query)
-    tls = {"enabled": True, "server_name": (q.get("sni") or [server])[0], "alpn": (q.get("alpn") or ["h3"])[0].split(",")}
-    insecure = (q.get("insecure") or q.get("allowInsecure") or [""])[0]
-    if insecure in {"1", "true", "yes"}:
-        tls["insecure"] = True
-    out = {"type": "hysteria2", "tag": "proxy-out", "server": server, "server_port": port, "password": password, "tls": tls}
-    obfs = (q.get("obfs") or [""])[0]
-    obfs_password = (q.get("obfs-password") or q.get("obfs_password") or [""])[0]
-    if obfs:
-        if not obfs_password:
-            raise ValueError("Hysteria2 obfs-password ندارد.")
-        out["obfs"] = {"type": obfs, "password": obfs_password}
-    return out
+    """Use the common parser for the shared Telegram proxy setting."""
+    return parse_telegram_proxy(settings.get("telegram_proxy", ""))
 
 
 def start_singbox(outbound):
@@ -1457,15 +1091,50 @@ def user_bot_token_conflicts_with_manager(token: str) -> bool:
     return bool(candidate and manager_token and hmac.compare_digest(candidate, manager_token))
 
 
+def sync_user_bot_proxy_snapshot() -> None:
+    """Copy the current shared Telegram proxy into the bot's private env file."""
+    values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+    shared_proxy = str(get_settings().get("telegram_proxy", "") or "")
+    try:
+        parsed = parse_telegram_proxy(shared_proxy)
+    except Exception as exc:
+        raise UserBotConfigurationError(
+            "پراکسی مشترک تلگرام در تنظیمات اصلی معتبر نیست."
+        ) from exc
+    if parsed.get("kind") == "mtproto":
+        raise UserBotConfigurationError(
+            "MTProxy مستقیم برای HTTP Bot API ربات جدید قابل استفاده نیست؛ "
+            "در تنظیمات تلگرام پنل از HTTP/SOCKS5 یا VLESS استفاده کن."
+        )
+    save_user_bot_configuration(
+        USER_BOT_CONFIG_PATH,
+        token=values["token"],
+        required_channel=values["required_channel"],
+        join_url=values["join_url"],
+        tsetmc_interval=values["tsetmc_interval"],
+        codal_interval=values["codal_interval"],
+        telegram_proxy=shared_proxy,
+    )
+
+
 def user_bot_configuration_summary() -> dict:
     """Return display-safe bot settings; never pass the token to a template."""
     try:
         values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
         public = public_user_bot_configuration(values)
         conflict = user_bot_token_conflicts_with_manager(values["token"])
+        shared_proxy = str(get_settings().get("telegram_proxy", "") or "")
+        proxy_synced = hmac.compare_digest(values["telegram_proxy"], shared_proxy)
+        try:
+            proxy_kind = parse_telegram_proxy(shared_proxy).get("kind", "direct")
+        except Exception:
+            proxy_kind = "invalid"
         return {
             "available": True,
             **public,
+            "proxy_configured": bool(shared_proxy),
+            "proxy_synced": proxy_synced,
+            "proxy_kind": proxy_kind,
             "ready": public["ready"] and not conflict,
             "conflict": conflict,
             "error": (
@@ -1484,6 +1153,9 @@ def user_bot_configuration_summary() -> dict:
             "codal_interval": "180",
             "ready": False,
             "conflict": False,
+            "proxy_configured": False,
+            "proxy_synced": False,
+            "proxy_kind": "unknown",
             "error": str(exc),
         }
 
@@ -1532,6 +1204,7 @@ def run_user_bot_service_action(action: str) -> None:
             raise UserBotConfigurationError(
                 "ابتدا توکن، کانال اجباری و لینک عضویت را کامل و ذخیره کن."
             )
+        sync_user_bot_proxy_snapshot()
 
     result = subprocess.run(
         [SUDO_BIN, "-n", SYSTEMCTL_BIN, action, USER_BOT_SERVICE_NAME],
@@ -1712,6 +1385,7 @@ def user_bot_settings():
                 tsetmc_interval=request.form.get("tsetmc_interval", "45"),
                 codal_interval=request.form.get("codal_interval", "180"),
                 clear_token=clear_token,
+                telegram_proxy=str(get_settings().get("telegram_proxy", "") or ""),
             )
             flash(
                 "تنظیمات ربات در فایل مستقل و با دسترسی محدود ذخیره شد. برای اعمال تغییرات، سرویس را جداگانه راه‌اندازی مجدد کن.",
@@ -1746,26 +1420,36 @@ def user_bot_test():
             raise UserBotConfigurationError(
                 "ابتدا تنظیمات ربات را کامل و ذخیره کن."
             )
-        api = TelegramBotAPI(values["token"])
-        me = api.get_me()
-        if not isinstance(me, dict) or not me.get("id") or not me.get("is_bot"):
-            raise RuntimeError("Invalid bot identity.")
-        membership = api.get_chat_member(
-            values["required_channel"], int(me["id"])
+        proxy_manager = TelegramProxyManager(
+            str(get_settings().get("telegram_proxy", "") or "")
         )
-        status = str((membership or {}).get("status", "")).lower()
-        if status not in {"creator", "administrator"}:
-            flash(
-                "توکن معتبر است، اما ربات مدیر کانال اجباری نیست. دسترسی Administrator به ربات بده.",
-                "error",
+        api = None
+        try:
+            proxy_url = proxy_manager.start()
+            api = TelegramBotAPI(values["token"], proxy_url=proxy_url)
+            me = api.get_me()
+            if not isinstance(me, dict) or not me.get("id") or not me.get("is_bot"):
+                raise RuntimeError("Invalid bot identity.")
+            membership = api.get_chat_member(
+                values["required_channel"], int(me["id"])
             )
-        else:
-            username = str(me.get("username") or "").strip()
-            suffix = f" (@{username})" if username else ""
-            flash(
-                "اتصال Bot API برقرار است و دسترسی Administrator کانال تأیید شد." + suffix,
-                "success",
-            )
+            status = str((membership or {}).get("status", "")).lower()
+            if status not in {"creator", "administrator"}:
+                flash(
+                    "توکن معتبر است، اما ربات مدیر کانال اجباری نیست. دسترسی Administrator به ربات بده.",
+                    "error",
+                )
+            else:
+                username = str(me.get("username") or "").strip()
+                suffix = f" (@{username})" if username else ""
+                flash(
+                    "اتصال Bot API برقرار است و پراکسی مشترک و دسترسی Administrator کانال تأیید شد." + suffix,
+                    "success",
+                )
+        finally:
+            if api is not None:
+                api.close()
+            proxy_manager.close()
     except UserBotConfigurationError as exc:
         flash(str(exc), "error")
     except Exception as exc:
