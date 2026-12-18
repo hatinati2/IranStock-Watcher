@@ -449,6 +449,26 @@ def _systemd_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _repoint_user_bot_database_config(data: bytes, database_path: Path) -> bytes:
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise FullBackupError("فایل تنظیمات ربات کاربران با UTF-8 معتبر نیست.") from exc
+    output = []
+    replaced = False
+    for line in lines:
+        if line.startswith("USER_BOT_DB_PATH="):
+            if replaced:
+                raise FullBackupError("مسیر دیتابیس در فایل تنظیمات ربات تکراری است.")
+            output.append("USER_BOT_DB_PATH=" + str(database_path))
+            replaced = True
+        else:
+            output.append(line)
+    if not replaced:
+        output.append("USER_BOT_DB_PATH=" + str(database_path))
+    return ("\n".join(output) + "\n").encode("utf-8")
+
+
 def _render_recovery_environment(
     raw: bytes,
     *,
@@ -535,6 +555,8 @@ def restore_full_backup(
         current_environment=current_environment,
     )
     config_data = members.get(ARCHIVE_USER_BOT_CONFIG)
+    if config_data is not None:
+        config_data = _repoint_user_bot_database_config(config_data, user_bot_path)
 
     # Stage every destination before replacing any live file.
     manager_path.parent.mkdir(parents=True, exist_ok=True)
