@@ -9,6 +9,7 @@ from user_bot.bot import BotConfig, UserBot
 from user_bot.database import UserBotDatabase
 from user_bot.telegram_api import TelegramAPIError
 from user_bot.market_data import (
+    CodalRateLimitError,
     UserMarketCollector,
     parse_tsetmc_date,
     tsetmc_published_epoch,
@@ -620,9 +621,32 @@ class UserBotIsolationTests(unittest.TestCase):
         first_details = json.loads(events[0]["details_json"])
         second_details = json.loads(events[1]["details_json"])
         self.assertEqual(first_details["http_status"], 429)
+        self.assertEqual(first_details["retry_after_header"], "300")
+        self.assertEqual(first_details["retry_after_seconds"], 300)
         self.assertFalse(first_details["cooldown_already_active"])
         self.assertIsNone(second_details["http_status"])
         self.assertTrue(second_details["cooldown_already_active"])
+
+    def test_codal_rate_limit_uses_180_second_fallback_without_retry_after(self):
+        class RateLimitedSession:
+            def get(self, url, **kwargs):
+                return FakeResponse({"message": "rate limited"}, status_code=429)
+
+        collector = UserMarketCollector(
+            self.db,
+            session=RateLimitedSession(),
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        with self.assertRaises(CodalRateLimitError) as raised:
+            collector._codal_search("فولاد")
+
+        error = raised.exception
+        self.assertEqual(error.cooldown_seconds, 180)
+        self.assertIsNone(error.retry_after_header)
+        self.assertEqual(error.retry_after_seconds, 180)
+        self.assertFalse(error.already_active)
 
     def test_codal_collector_baselines_then_enqueues_new_report(self):
         self.db.upsert_user(user_id=77777, chat_id=77777)
