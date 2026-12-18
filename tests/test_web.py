@@ -987,21 +987,31 @@ class WatcherWebTests(unittest.TestCase):
                     )
 
         self.assertEqual(restored.status_code, 302)
-        self.assertEqual(watcher.get_settings()["telegram_token"], "123456:TEST_TOKEN")
+        self.assertEqual(watcher.get_settings()["telegram_token"], "654321:CHANGED_TOKEN")
         self.assertTrue(watcher.USER_BOT_CONFIG_PATH.exists())
-        self.assertIn("PRIVATE_USER_BOT_TOKEN", watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8"))
-        self.assertTrue((watcher.FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env").is_file())
-        with user_db.connect() as con:
-            row = con.execute(
+        self.assertNotIn("PRIVATE_USER_BOT_TOKEN", watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8"))
+        stage = watcher.FULL_BACKUP_RESTORE_DIR
+        self.assertTrue((stage / "iranstock-watcher.env").is_file())
+        self.assertTrue((stage / "restore-manager.sqlite3").is_file())
+        self.assertTrue((stage / "restore-user-bot.sqlite3").is_file())
+        self.assertTrue((stage / "restore-user-bot.env").is_file())
+        with sqlite3.connect(stage / "restore-manager.sqlite3") as restored_db:
+            self.assertEqual(
+                dict(restored_db.execute("SELECT key,value FROM settings"))["telegram_token"],
+                "123456:TEST_TOKEN",
+            )
+        with sqlite3.connect(stage / "restore-user-bot.sqlite3") as staged_user_db:
+            row = staged_user_db.execute(
                 "SELECT access_state FROM user_bot_users WHERE telegram_user_id=567890123"
             ).fetchone()
-            self.assertEqual(row["access_state"], "pending")
+            self.assertEqual(row[0], "pending")
             self.assertEqual(
-                con.execute(
+                staged_user_db.execute(
                     "SELECT COUNT(*) FROM user_bot_symbols WHERE telegram_user_id=567890123"
                 ).fetchone()[0],
                 1,
             )
+        self.assertTrue((stage / "pre-restore.iransbackup").is_file())
 
     def test_full_backup_restore_refuses_enabled_user_bot(self):
         from types import SimpleNamespace
