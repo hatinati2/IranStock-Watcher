@@ -222,12 +222,14 @@ class UserBotIsolationTests(unittest.TestCase):
             event="membership_checked",
             result="member",
             user_id=123456789,
-            details={"status": "member"},
+            details={"status": "member", "bot_token": "123456:VERY_SECRET", "nested": {"api_hash": "hidden"}},
         )
         with self.db.connect() as con:
             row = con.execute("SELECT * FROM user_bot_logs").fetchone()
         self.assertEqual(row["user_ref_masked"], "***6789")
         self.assertNotIn(self.config.token, row["details_json"])
+        self.assertNotIn("123456:VERY_SECRET", row["details_json"])
+        self.assertIn("[REDACTED]", row["details_json"])
         self.assertNotIn(str(123456789), row["user_ref_masked"])
 
     def test_update_ids_are_idempotent(self):
