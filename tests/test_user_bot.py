@@ -762,7 +762,8 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(
             baseline["fallback_source"], "tsetmc_by_inscode+global"
         )
-        self.assertEqual(baseline["fallback_errors"], 1)
+        self.assertEqual(baseline["fallback_by_inscode_errors"], 1)
+        self.assertEqual(baseline["fallback_errors"], 0)
         self.assertEqual(self.db.get_pending_deliveries(), [])
 
         session.prepared_global_reports.insert(0, {
