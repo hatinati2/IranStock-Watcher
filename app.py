@@ -7,11 +7,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import shutil
 import socket
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -26,13 +28,40 @@ from pathlib import Path
 
 import jdatetime
 import requests
-from flask import Flask, Blueprint, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Blueprint, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
+from user_bot.backup import (
+    UserBotBackupError,
+    export_user_bot_backup,
+    restore_user_bot_backup,
+)
+from user_bot.database import UserBotDatabase
+from user_bot.configuration import (
+    UserBotConfigurationError,
+    public_user_bot_configuration,
+    read_user_bot_configuration,
+    save_user_bot_configuration,
+)
+from user_bot.telegram_api import TelegramBotAPI
+from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
+from full_backup import (
+    MAX_BACKUP_BYTES,
+    FullBackupError,
+    create_full_backup,
+    restore_full_backup,
+)
 from werkzeug.security import check_password_hash
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/opt/iranstock-watcher/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
+USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-bot.sqlite3")))
+USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
+FULL_BACKUP_RESTORE_DIR = DATA_DIR / "full-backup-restore"
+USER_BOT_SERVICE_NAME = "iranstock-userbot.service"
+USER_BOT_ENABLE_HELPER_SERVICE_NAME = "iranstock-userbot-enable.service"
+USER_BOT_DISABLE_HELPER_SERVICE_NAME = "iranstock-userbot-disable.service"
+SYSTEMCTL_BIN = shutil.which("systemctl") or "/usr/bin/systemctl"
 PANEL_PATH = "/" + re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("PANEL_PATH", "iran-stock"))
 PORT = int(os.environ.get("APP_PORT", "8085"))
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "change-this-secret-before-use")
@@ -70,6 +99,7 @@ DEFAULTS = {
 app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"), static_url_path=PANEL_PATH + "/static")
 app.secret_key = SESSION_SECRET
 app.config.update(
+    MAX_CONTENT_LENGTH=MAX_BACKUP_BYTES + 64 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Strict",
     SESSION_COOKIE_SECURE=False,
@@ -492,376 +522,9 @@ def add_delivery_log(message, delivery, status, error=""):
         )
 
 
-def parse_vmess(raw):
-    import base64
-    payload = raw[len("vmess://"):].split("#", 1)[0].split("?", 1)[0]
-    payload += "=" * (-len(payload) % 4)
-    try:
-        data = json.loads(base64.urlsafe_b64decode(payload.encode()).decode("utf-8"))
-    except Exception as exc:
-        raise ValueError("بدنه لینک VMess معتبر نیست.") from exc
-    server = data.get("add") or data.get("address")
-    port = int(data.get("port") or 0)
-    user_id = data.get("id") or data.get("uuid")
-    if not server or not port or not user_id:
-        raise ValueError("لینک VMess باید add، port و id داشته باشد.")
-    out = {
-        "type": "vmess", "tag": "proxy-out", "server": server,
-        "server_port": port, "uuid": user_id,
-        "security": data.get("scy") or data.get("cipher") or "auto",
-        "alter_id": int(data.get("aid") or data.get("alterId") or 0),
-    }
-    tls_mode = str(data.get("tls") or "").lower()
-    if tls_mode in {"tls", "true", "1"}:
-        tls = {"enabled": True, "server_name": data.get("sni") or data.get("host") or server}
-        if data.get("alpn"):
-            tls["alpn"] = [x.strip() for x in str(data["alpn"]).split(",") if x.strip()]
-        out["tls"] = tls
-    net = str(data.get("net") or "tcp").lower()
-    path = data.get("path") or ""
-    host = data.get("host") or ""
-    if net in {"ws", "websocket"}:
-        transport = {"type": "ws"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["headers"] = {"Host": host}
-        out["transport"] = transport
-    elif net == "grpc":
-        out["transport"] = {"type": "grpc", "service_name": path.lstrip("/")}
-    elif net in {"httpupgrade", "http-upgrade"}:
-        out["transport"] = {"type": "httpupgrade", "path": path}
-    elif net not in {"tcp", "raw", ""}:
-        raise ValueError("نوع انتقال VMess پشتیبانی نمی‌شود.")
-    return out
-
-
-def parse_trojan(raw):
-    parsed = urllib.parse.urlsplit(raw)
-    server, port = parsed.hostname, parsed.port
-    password = urllib.parse.unquote(parsed.username or "")
-    if not server or not port or not password:
-        raise ValueError("لینک Trojan باید رمز، سرور و پورت داشته باشد.")
-    q = urllib.parse.parse_qs(parsed.query)
-    tls = {"enabled": True, "server_name": (q.get("sni") or q.get("peer") or [server])[0]}
-    alpn = (q.get("alpn") or [""])[0]
-    if alpn:
-        tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
-    out = {"type": "trojan", "tag": "proxy-out", "server": server, "server_port": port, "password": password, "tls": tls}
-    net = (q.get("type") or q.get("network") or ["tcp"])[0].lower()
-    path = (q.get("path") or [""])[0]
-    host = (q.get("host") or [""])[0]
-    if net in {"ws", "websocket"}:
-        transport = {"type": "ws"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["headers"] = {"Host": host}
-        out["transport"] = transport
-    elif net == "grpc":
-        out["transport"] = {"type": "grpc", "service_name": (q.get("serviceName") or [path.lstrip("/")])[0]}
-    elif net not in {"tcp", "raw", ""}:
-        raise ValueError("نوع انتقال Trojan پشتیبانی نمی‌شود.")
-    return out
-
-
-def parse_shadowsocks(raw):
-    import base64
-    payload = raw[len("ss://"):].split("#", 1)[0].split("?", 1)[0]
-    if "@" not in payload:
-        payload += "=" * (-len(payload) % 4)
-        try:
-            payload = base64.urlsafe_b64decode(payload.encode()).decode("utf-8")
-        except Exception as exc:
-            raise ValueError("بخش رمزگذاری‌شده لینک Shadowsocks معتبر نیست.") from exc
-    parsed = urllib.parse.urlsplit("ss://" + payload)
-    server, port = parsed.hostname, parsed.port
-    username = urllib.parse.unquote(parsed.username or "")
-    password_part = urllib.parse.unquote(parsed.password or "")
-    # SIP002 links encode method:password as base64 in the username.
-    if ":" not in username:
-        try:
-            decoded = base64.urlsafe_b64decode((username + "=" * (-len(username) % 4)).encode()).decode("utf-8")
-            if ":" in decoded:
-                username = decoded
-        except Exception:
-            pass
-    if ":" in username:
-        method, password = username.split(":", 1)
-    else:
-        method, password = username, password_part
-    if not server or not port or not method or not password:
-        raise ValueError("لینک Shadowsocks باید method:password@server:port داشته باشد.")
-    return {
-        "type": "shadowsocks", "tag": "proxy-out", "server": server,
-        "server_port": port, "method": method, "password": password,
-    }
-
-def parse_tuic(raw):
-    parsed = urllib.parse.urlsplit(raw)
-    server, port = parsed.hostname, parsed.port
-    uuid = urllib.parse.unquote(parsed.username or "")
-    password = urllib.parse.unquote(parsed.password or "")
-    if not server or not port or not uuid or not password:
-        raise ValueError("لینک TUIC باید UUID، رمز، سرور و پورت داشته باشد.")
-    q = urllib.parse.parse_qs(parsed.query)
-    tls = {"enabled": True, "server_name": (q.get("sni") or [server])[0], "alpn": (q.get("alpn") or ["h3"])[0].split(",")}
-    insecure = (q.get("allowInsecure") or q.get("insecure") or [""])[0]
-    if insecure in {"1", "true", "yes"}:
-        tls["insecure"] = True
-    return {
-        "type": "tuic", "tag": "proxy-out", "server": server, "server_port": port,
-        "uuid": uuid, "password": password,
-        "congestion_control": (q.get("congestion_control") or ["bbr"])[0],
-        "udp_relay_mode": (q.get("udp_relay_mode") or ["native"])[0],
-        "tls": tls,
-    }
-
-
 def telegram_proxy(settings):
-    raw = (settings.get("telegram_proxy") or "").strip()
-    if not raw:
-        return {"kind": "direct"}
-    if raw.startswith(("t.me/proxy", "https://t.me/proxy", "http://t.me/proxy", "tg://proxy")):
-        parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
-        q = urllib.parse.parse_qs(parsed.query)
-        secret = (q.get("secret") or [""])[0].lower()
-        server = (q.get("server") or [""])[0]
-        port = int((q.get("port") or ["0"])[0])
-        if not server or not port or not secret:
-            raise ValueError("لینک MTProxy باید شامل server، port و secret باشد.")
-        return {"kind": "mtproto", "server": server, "port": port, "secret": secret}
-    if raw.startswith(("t.me/socks", "https://t.me/socks", "tg://socks")):
-        parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
-        q = urllib.parse.parse_qs(parsed.query)
-        server = (q.get("server") or [""])[0]
-        port = int((q.get("port") or ["0"])[0])
-        user = (q.get("user") or [""])[0]
-        password = (q.get("pass") or [""])[0]
-        auth = (urllib.parse.quote(user, safe="") + ":" + urllib.parse.quote(password, safe="") + "@") if user or password else ""
-        return {"kind": "http", "url": f"socks5h://{auth}{server}:{port}"}
-    p = urllib.parse.urlsplit(raw)
-    scheme = p.scheme.lower()
-    if scheme in {"http", "https", "socks5", "socks5h", "socks4", "socks4a"}:
-        if not p.hostname or not p.port:
-            raise ValueError("آدرس پراکسی باید شامل سرور و پورت باشد.")
-        return {"kind": "http", "url": raw}
-    if scheme == "vless":
-        vless_query = urllib.parse.parse_qs(p.query, keep_blank_values=True)
-        vless_transport = (vless_query.get("type") or vless_query.get("network") or ["tcp"])[0].lower()
-        if vless_transport in {"xhttp", "splithttp"}:
-            return {
-                "kind": "xray",
-                "protocol": "VLESS XHTTP",
-                "outbound": parse_vless_xhttp(raw),
-            }
-    parsers = {
-        "vless": ("VLESS", parse_vless),
-        "vmess": ("VMess", parse_vmess),
-        "trojan": ("Trojan", parse_trojan),
-        "ss": ("Shadowsocks", parse_shadowsocks),
-        "tuic": ("TUIC", parse_tuic),
-        "hysteria2": ("Hysteria2", parse_hy2),
-        "hy2": ("Hysteria2", parse_hy2),
-    }
-    if scheme in parsers:
-        label, parser = parsers[scheme]
-        return {"kind": "singbox", "protocol": label, "outbound": parser(raw)}
-    raise ValueError("پروکسی پشتیبانی نمی‌شود. HTTP/SOCKS5، MTProxy یا لینک‌های VLESS، VMess، Trojan، Shadowsocks، TUIC و Hysteria2 را وارد کن.")
-
-
-def parse_vless_xhttp(raw):
-    """Build an official Xray-core VLESS outbound for XHTTP/SplitHTTP links."""
-    p = urllib.parse.urlsplit(raw)
-    server, port, user_id = p.hostname, p.port, urllib.parse.unquote(p.username or "")
-    if not server or not port or not user_id:
-        raise ValueError("لینک VLESS XHTTP ناقص است؛ UUID، سرور یا پورت وجود ندارد.")
-
-    q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
-    security = (q.get("security") or ["none"])[0].lower()
-    if security not in {"none", "tls", "reality"}:
-        raise ValueError(f"نوع امنیت VLESS با نام «{security}» پشتیبانی نمی‌شود.")
-
-    def first(*names, default=""):
-        for name in names:
-            values = q.get(name)
-            if values:
-                return values[0]
-        return default
-
-    user = {
-        "id": user_id,
-        "encryption": first("encryption", default="none") or "none",
-    }
-    flow = first("flow")
-    if flow:
-        user["flow"] = flow
-
-    stream = {"network": "xhttp", "security": security}
-    xhttp = {}
-    host = first("host")
-    path = first("path")
-    mode = first("mode")
-    if host:
-        xhttp["host"] = host
-    if path:
-        xhttp["path"] = path
-    if mode:
-        mode = mode.lower()
-        if mode not in {"auto", "packet-up", "stream-up", "stream-one"}:
-            raise ValueError("حالت XHTTP نامعتبر است؛ مقادیر مجاز: auto، packet-up، stream-up، stream-one.")
-        xhttp["mode"] = mode
-
-    extra_raw = first("extra")
-    if extra_raw:
-        try:
-            extra = json.loads(extra_raw)
-        except json.JSONDecodeError:
-            # Some subscription generators apply one additional URL-encoding layer.
-            try:
-                extra = json.loads(urllib.parse.unquote(extra_raw))
-            except json.JSONDecodeError as exc:
-                raise ValueError("پارامتر extra در لینک XHTTP باید یک شیء JSON معتبر باشد.") from exc
-        if not isinstance(extra, dict):
-            raise ValueError("پارامتر extra در لینک XHTTP باید یک شیء JSON باشد.")
-        xhttp["extra"] = extra
-
-    stream["xhttpSettings"] = xhttp
-
-    sni = first("sni", "serverName", default=server) or server
-    fingerprint = first("fp", "fingerprint")
-    alpn = [item.strip() for item in first("alpn").split(",") if item.strip()]
-
-    if security == "tls":
-        tls_settings = {"serverName": sni}
-        if fingerprint:
-            tls_settings["fingerprint"] = fingerprint
-        if alpn:
-            tls_settings["alpn"] = alpn
-        ech = first("ech")
-        if ech:
-            tls_settings["echConfigList"] = ech
-        verify_name = first("vcn")
-        if verify_name:
-            tls_settings["verifyPeerCertByName"] = verify_name
-        stream["tlsSettings"] = tls_settings
-    elif security == "reality":
-        public_key = first("pbk", "publicKey")
-        if not public_key:
-            raise ValueError("VLESS Reality به پارامتر pbk نیاز دارد.")
-        reality = {
-            "serverName": sni,
-            "password": public_key,
-        }
-        if fingerprint:
-            reality["fingerprint"] = fingerprint
-        short_id = first("sid", "shortId")
-        if short_id:
-            reality["shortId"] = short_id
-        spider_x = first("spx")
-        if spider_x:
-            reality["spiderX"] = spider_x
-        pq_verify = first("pqv")
-        if pq_verify:
-            reality["mldsa65Verify"] = pq_verify
-        stream["realitySettings"] = reality
-
-    return {
-        "tag": "proxy-out",
-        "protocol": "vless",
-        "settings": {
-            "vnext": [{
-                "address": server,
-                "port": port,
-                "users": [user],
-            }]
-        },
-        "streamSettings": stream,
-    }
-
-
-def parse_vless(raw):
-    p = urllib.parse.urlsplit(raw)
-    server, port, uid = p.hostname, p.port, urllib.parse.unquote(p.username or "")
-    if not server or not port or not uid:
-        raise ValueError("لینک VLESS ناقص است.")
-    q = urllib.parse.parse_qs(p.query)
-    security = (q.get("security") or ["none"])[0].lower()
-    out = {"type": "vless", "tag": "proxy-out", "server": server, "server_port": port, "uuid": uid}
-    flow = (q.get("flow") or [""])[0]
-    if flow:
-        out["flow"] = flow
-    if security in {"tls", "reality"}:
-        tls = {"enabled": True, "server_name": (q.get("sni") or q.get("serverName") or [server])[0]}
-        fp = (q.get("fp") or q.get("fingerprint") or [""])[0]
-        if fp:
-            tls["utls"] = {"enabled": True, "fingerprint": fp}
-        if security == "reality":
-            pbk = (q.get("pbk") or q.get("publicKey") or [""])[0]
-            if not pbk:
-                raise ValueError("VLESS Reality به پارامتر pbk نیاز دارد.")
-            reality = {"enabled": True, "public_key": pbk}
-            sid = (q.get("sid") or q.get("shortId") or [""])[0]
-            if sid:
-                reality["short_id"] = sid
-            tls["reality"] = reality
-        out["tls"] = tls
-    net = (q.get("type") or q.get("network") or ["tcp"])[0].lower()
-    path = (q.get("path") or [""])[0]
-    host = (q.get("host") or q.get("authority") or [""])[0]
-    if net in {"ws", "websocket"}:
-        transport = {"type": "ws"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["headers"] = {"Host": host}
-        out["transport"] = transport
-    elif net in {"grpc", "gun"}:
-        out["transport"] = {"type": "grpc", "service_name": (q.get("serviceName") or [path.lstrip("/")])[0]}
-    elif net in {"httpupgrade", "http-upgrade"}:
-        transport = {"type": "httpupgrade", "path": path}
-        if host:
-            transport["host"] = host
-        out["transport"] = transport
-    elif net in {"http", "h2"}:
-        transport = {"type": "http"}
-        if path:
-            transport["path"] = path
-        if host:
-            transport["host"] = [part.strip() for part in host.split(",") if part.strip()]
-        out["transport"] = transport
-    elif net == "quic":
-        out["transport"] = {"type": "quic"}
-    elif net in {"tcp", "raw", ""}:
-        pass
-    else:
-        raise ValueError(
-            f"نوع انتقال VLESS با نام «{net}» در پارسر فعلی پشتیبانی نمی‌شود. "
-            "نوع‌های TCP، WS، gRPC، HTTP، HTTPUpgrade و QUIC پشتیبانی می‌شوند؛ "
-            "XHTTP/SplitHTTP با نسخه رسمی sing-box نصب‌شده قابل اجرا نیست."
-        )
-    return out
-
-
-def parse_hy2(raw):
-    p = urllib.parse.urlsplit(raw)
-    server, port = p.hostname, p.port
-    password = urllib.parse.unquote(p.username or p.password or "")
-    if not server or not port or not password:
-        raise ValueError("لینک Hysteria2 باید سرور، پورت و رمز داشته باشد.")
-    q = urllib.parse.parse_qs(p.query)
-    tls = {"enabled": True, "server_name": (q.get("sni") or [server])[0], "alpn": (q.get("alpn") or ["h3"])[0].split(",")}
-    insecure = (q.get("insecure") or q.get("allowInsecure") or [""])[0]
-    if insecure in {"1", "true", "yes"}:
-        tls["insecure"] = True
-    out = {"type": "hysteria2", "tag": "proxy-out", "server": server, "server_port": port, "password": password, "tls": tls}
-    obfs = (q.get("obfs") or [""])[0]
-    obfs_password = (q.get("obfs-password") or q.get("obfs_password") or [""])[0]
-    if obfs:
-        if not obfs_password:
-            raise ValueError("Hysteria2 obfs-password ندارد.")
-        out["obfs"] = {"type": obfs, "password": obfs_password}
-    return out
+    """Use the common parser for the shared Telegram proxy setting."""
+    return parse_telegram_proxy(settings.get("telegram_proxy", ""))
 
 
 def start_singbox(outbound):
@@ -1423,12 +1086,650 @@ def update_settings():
                 "include_keywords": request.form.get("include_keywords", "").strip(),
                 "exclude_keywords": request.form.get("exclude_keywords", "").strip(),
             }
+        if "telegram_token" in values and values["telegram_token"]:
+            user_bot_token = read_user_bot_configuration(USER_BOT_CONFIG_PATH)["token"]
+            if user_bot_token and hmac.compare_digest(
+                values["telegram_token"], user_bot_token
+            ):
+                raise ValueError(
+                    "توکن ربات مدیر و ربات کاربران باید مستقل و متفاوت باشند."
+                )
         save_settings(values)
         flash("تنظیمات ذخیره شد.", "success")
     except Exception as exc:
         app.logger.exception("Failed to save panel settings")
         flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
+
+def user_bot_token_conflicts_with_manager(token: str) -> bool:
+    """Prevent reusing the manager bot token for the isolated user bot."""
+    candidate = str(token or "")
+    manager_token = str(get_settings().get("telegram_token", "") or "")
+    return bool(candidate and manager_token and hmac.compare_digest(candidate, manager_token))
+
+
+def sync_user_bot_proxy_snapshot() -> None:
+    """Copy the current shared Telegram proxy into the bot's private env file."""
+    values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+    shared_proxy = str(get_settings().get("telegram_proxy", "") or "")
+    try:
+        parsed = parse_telegram_proxy(shared_proxy)
+    except Exception as exc:
+        raise UserBotConfigurationError(
+            "پراکسی مشترک تلگرام در تنظیمات اصلی معتبر نیست."
+        ) from exc
+    if parsed.get("kind") == "mtproto":
+        raise UserBotConfigurationError(
+            "MTProxy مستقیم برای HTTP Bot API ربات جدید قابل استفاده نیست؛ "
+            "در تنظیمات تلگرام پنل از HTTP/SOCKS5 یا VLESS استفاده کن."
+        )
+    save_user_bot_configuration(
+        USER_BOT_CONFIG_PATH,
+        token=values["token"],
+        required_channel=values["required_channel"],
+        join_url=values["join_url"],
+        tsetmc_interval=values["tsetmc_interval"],
+        codal_interval=values["codal_interval"],
+        telegram_proxy=shared_proxy,
+    )
+
+
+def user_bot_configuration_summary() -> dict:
+    """Return display-safe bot settings; never pass the token to a template."""
+    try:
+        values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        public = public_user_bot_configuration(values)
+        conflict = user_bot_token_conflicts_with_manager(values["token"])
+        shared_proxy = str(get_settings().get("telegram_proxy", "") or "")
+        proxy_synced = hmac.compare_digest(values["telegram_proxy"], shared_proxy)
+        try:
+            proxy_kind = parse_telegram_proxy(shared_proxy).get("kind", "direct")
+        except Exception:
+            proxy_kind = "invalid"
+        return {
+            "available": True,
+            **public,
+            "proxy_configured": bool(shared_proxy),
+            "proxy_synced": proxy_synced,
+            "proxy_kind": proxy_kind,
+            "ready": public["ready"] and not conflict,
+            "conflict": conflict,
+            "error": (
+                "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+                if conflict else ""
+            ),
+        }
+    except UserBotConfigurationError as exc:
+        return {
+            "available": False,
+            "token_configured": False,
+            "token_masked": "",
+            "required_channel": "",
+            "join_url": "",
+            "tsetmc_interval": "45",
+            "codal_interval": "180",
+            "ready": False,
+            "conflict": False,
+            "proxy_configured": False,
+            "proxy_synced": False,
+            "proxy_kind": "unknown",
+            "error": str(exc),
+        }
+
+
+def user_bot_service_status() -> dict:
+    """Read the isolated systemd unit's state without elevating privileges."""
+    def query_state(argument: str) -> str:
+        try:
+            result = subprocess.run(
+                [SYSTEMCTL_BIN, argument, USER_BOT_SERVICE_NAME],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            value = (result.stdout or "").strip()
+            return value.splitlines()[0] if value else "unknown"
+        except Exception:
+            return "unavailable"
+
+    active_state = query_state("is-active")
+    enabled_state = query_state("is-enabled")
+    return {
+        "available": active_state != "unavailable" and enabled_state != "unavailable",
+        "active_state": active_state,
+        "enabled_state": enabled_state,
+        "active": active_state == "active",
+        "enabled": enabled_state == "enabled",
+        "installed": enabled_state not in {"not-found", "unavailable"},
+    }
+
+
+def run_user_bot_service_action(action: str) -> None:
+    """Manage only the user bot through narrowly scoped systemd/Polkit rules."""
+    command_by_action = {
+        "start": ("start", USER_BOT_SERVICE_NAME),
+        "stop": ("stop", USER_BOT_SERVICE_NAME),
+        "restart": ("restart", USER_BOT_SERVICE_NAME),
+        # Unit-file changes are performed by immutable root-owned helper units.
+        "enable": ("start", USER_BOT_ENABLE_HELPER_SERVICE_NAME),
+        "disable": ("start", USER_BOT_DISABLE_HELPER_SERVICE_NAME),
+    }
+    if action not in command_by_action:
+        raise ValueError("عملیات سرویس نامعتبر است.")
+
+    if action in {"start", "restart", "enable"}:
+        values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        if user_bot_token_conflicts_with_manager(values["token"]):
+            raise UserBotConfigurationError(
+                "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+            )
+        if not public_user_bot_configuration(values)["ready"]:
+            raise UserBotConfigurationError(
+                "ابتدا توکن، کانال اجباری و لینک عضویت را کامل و ذخیره کن."
+            )
+        sync_user_bot_proxy_snapshot()
+
+    systemd_action, target_unit = command_by_action[action]
+    try:
+        result = subprocess.run(
+            [SYSTEMCTL_BIN, "--no-ask-password", systemd_action, target_unit],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            "ارتباط با systemd برقرار نشد؛ نصب واحدها و قانون محدود Polkit را بررسی کن."
+        ) from exc
+    if result.returncode != 0:
+        raise RuntimeError(
+            "عملیات سرویس انجام نشد؛ قانون محدود Polkit و واحدهای کمکی ربات را بررسی کن."
+        )
+
+
+def user_bot_user_overview(query: str = "") -> dict:
+    """Read-only overview of users and their private bot watchlists."""
+    if not USER_BOT_DB_PATH.is_file():
+        return {"available": False, "users": [], "total_users": 0, "total_symbols": 0}
+
+    try:
+        con = sqlite3.connect(str(USER_BOT_DB_PATH), timeout=5)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        try:
+            users = con.execute(
+                """SELECT u.telegram_user_id,u.username,u.first_name,u.access_state,
+                          u.created_at,u.last_seen_at,m.member_status,m.is_member,m.checked_at,
+                          COUNT(s.ins_code) AS symbol_count
+                   FROM user_bot_users u
+                   LEFT JOIN user_bot_memberships m ON m.telegram_user_id=u.telegram_user_id
+                   LEFT JOIN user_bot_symbols s ON s.telegram_user_id=u.telegram_user_id
+                   GROUP BY u.telegram_user_id
+                   ORDER BY u.last_seen_at DESC LIMIT 1000"""
+            ).fetchall()
+            symbols = con.execute(
+                """SELECT telegram_user_id,ins_code,symbol,name,flow
+                   FROM user_bot_symbols ORDER BY symbol COLLATE NOCASE"""
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        app.logger.exception("Unable to read user-bot overview database")
+        return {"available": False, "users": [], "total_users": 0, "total_symbols": 0}
+
+    symbols_by_user = {}
+    for symbol in symbols:
+        symbols_by_user.setdefault(int(symbol["telegram_user_id"]), []).append(dict(symbol))
+
+    query_norm = normalize_symbol(query)
+    result = []
+    for row in users:
+        user = dict(row)
+        user_id = int(user["telegram_user_id"])
+        user["symbols"] = symbols_by_user.get(user_id, [])
+        searchable = " ".join(
+            [
+                str(user.get("telegram_user_id", "")),
+                str(user.get("username", "")),
+                str(user.get("first_name", "")),
+                " ".join(item["symbol"] + " " + item["name"] for item in user["symbols"]),
+            ]
+        )
+        if query_norm and query_norm not in normalize_symbol(searchable):
+            continue
+        result.append(user)
+
+    return {
+        "available": True,
+        "users": result,
+        "total_users": len(users),
+        "total_symbols": len(symbols),
+    }
+
+
+def full_backup_environment() -> dict[str, str]:
+    """Collect only the panel's required runtime settings for full backup."""
+    values = {str(key): str(value) for key, value in os.environ.items()}
+    values.update({
+        "APP_PORT": str(PORT),
+        "PANEL_PATH": PANEL_PATH.lstrip("/"),
+        "ADMIN_USER": ADMIN_USER,
+        "ADMIN_PASSWORD_HASH": ADMIN_PASSWORD_HASH,
+        "SESSION_SECRET": SESSION_SECRET,
+        "DATA_DIR": str(DATA_DIR),
+        "DB_PATH": str(DB_PATH),
+        "TZ": values.get("TZ", "Asia/Tehran"),
+    })
+    if "USER_BOT_DB_PATH" in values:
+        values["USER_BOT_DB_PATH"] = str(USER_BOT_DB_PATH)
+    return values
+
+
+def full_backup_apply_command() -> str:
+    """Return a root command only when every validated staging file is present."""
+    stage_manager = FULL_BACKUP_RESTORE_DIR / "restore-manager.sqlite3"
+    stage_user_bot = FULL_BACKUP_RESTORE_DIR / "restore-user-bot.sqlite3"
+    stage_config = FULL_BACKUP_RESTORE_DIR / "restore-user-bot.env"
+    stage_environment = FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"
+    staged = (stage_manager, stage_user_bot, stage_config, stage_environment)
+    if FULL_BACKUP_RESTORE_DIR.is_symlink() or not FULL_BACKUP_RESTORE_DIR.is_dir():
+        return ""
+    if any(path.is_symlink() or not path.is_file() for path in staged):
+        return ""
+    commands = [
+        ["sudo", "systemctl", "stop", "iranstock-watcher.service"],
+        ["sudo", "rm", "-f", "--", str(DB_PATH) + "-wal", str(DB_PATH) + "-shm",
+         str(USER_BOT_DB_PATH) + "-wal", str(USER_BOT_DB_PATH) + "-shm"],
+        ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+         str(stage_manager), str(DB_PATH)],
+        ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+         str(stage_user_bot), str(USER_BOT_DB_PATH)],
+        ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+         str(stage_config), str(USER_BOT_CONFIG_PATH)],
+        ["sudo", "install", "-o", "root", "-g", "root", "-m", "0600",
+         str(stage_environment), "/etc/iranstock-watcher.env"],
+        ["sudo", "systemctl", "start", "iranstock-watcher.service"],
+        ["sudo", "rm", "-f", "--", str(stage_manager), str(stage_user_bot),
+         str(stage_config), str(stage_environment)],
+    ]
+    return " && \\\n".join(
+        " ".join(shlex.quote(part) for part in command)
+        for command in commands
+    )
+
+
+@bp.route("/full-backup")
+@login_required
+def full_backup_page():
+    return render_template(
+        "full_backup.html",
+        csrf=csrf_token(),
+        panel_path=PANEL_PATH,
+        recovery_env_path=str(FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"),
+        apply_command=full_backup_apply_command(),
+        pre_restore_path=str(FULL_BACKUP_RESTORE_DIR / "pre-restore.zip"),
+    )
+
+
+@bp.route("/full-backup/download")
+@login_required
+def full_backup_download():
+    try:
+        if USER_BOT_DB_PATH.is_symlink():
+            raise FullBackupError("مسیر دیتابیس ربات کاربران نباید پیوند نمادین باشد.")
+        if not USER_BOT_DB_PATH.is_file():
+            UserBotDatabase(USER_BOT_DB_PATH).initialize()
+        payload = create_full_backup(
+            manager_db_path=DB_PATH,
+            user_bot_db_path=USER_BOT_DB_PATH,
+            user_bot_config_path=USER_BOT_CONFIG_PATH,
+            environment=full_backup_environment(),
+        )
+    except FullBackupError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("panel.full_backup_page"))
+    filename = "iranstock-full-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".zip"
+    response = send_file(
+        io.BytesIO(payload),
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name=filename,
+        max_age=0,
+    )
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
+@bp.route("/full-backup/restore", methods=["POST"])
+@login_required
+def full_backup_restore():
+    worker = get_worker()
+    if worker.running:
+        flash("برای بازیابی کامل، ابتدا پایشگر مدیر را از داشبورد متوقف کن.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+
+    service = user_bot_service_status()
+    if (
+        not service.get("available")
+        or service.get("active_state") != "inactive"
+        or service.get("enabled_state") != "disabled"
+    ):
+        flash(
+            "برای بازیابی کامل، سرویس ربات کاربران باید قابل بررسی، inactive و disabled باشد. "
+            "ابتدا آن را متوقف و شروع خودکارش را غیرفعال کن.",
+            "error",
+        )
+        return redirect(url_for("panel.full_backup_page"))
+
+    uploaded = request.files.get("backup_file")
+    if uploaded is None or not uploaded.filename:
+        flash("فایل ZIP بک‌آپ کامل را انتخاب کن.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+    if not uploaded.filename.lower().endswith(".zip"):
+        flash("فقط فایل ZIP با پسوند zip پذیرفته می‌شود.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+    raw_backup = uploaded.stream.read(MAX_BACKUP_BYTES + 1)
+    if len(raw_backup) > MAX_BACKUP_BYTES:
+        flash("حجم فایل بک‌آپ از حد مجاز ۲۵۶ مگابایت بیشتر است.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+
+    try:
+        if USER_BOT_DB_PATH.is_symlink():
+            raise FullBackupError("مسیر دیتابیس ربات کاربران نباید پیوند نمادین باشد.")
+        if not USER_BOT_DB_PATH.is_file():
+            UserBotDatabase(USER_BOT_DB_PATH).initialize()
+        result = restore_full_backup(
+            raw_backup,
+            manager_db_path=DB_PATH,
+            user_bot_db_path=USER_BOT_DB_PATH,
+            user_bot_config_path=USER_BOT_CONFIG_PATH,
+            recovery_dir=FULL_BACKUP_RESTORE_DIR,
+            current_environment=full_backup_environment(),
+        )
+        flash(
+            "فایل‌های ZIP بازیابی با موفقیت بررسی و در مسیر staging آماده شدند؛ "
+            "دیتابیس زنده هنوز تغییر نکرده است. پیش از اعمال، یک نسخهٔ ZIP از وضعیت فعلی مقصد نیز ذخیره شده است. "
+            "برای اعمال نهایی، فرمان root که در همین صفحه نمایش داده می‌شود را از SSH اجرا کن. فرمان ابتدا پنل مدیر را متوقف می‌کند، "
+            "فایل‌های دیتابیس و تنظیمات را نصب می‌کند و سپس فقط سرویس مدیر را دوباره راه می‌اندازد. "
+            "سرویس ربات کاربران start یا enable نمی‌شود. پس از اعمال، کاربران ربات باید /start را برای تأیید عضویت بفرستند.",
+            "success",
+        )
+    except FullBackupError as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning("Full backup restore failed (%s)", type(exc).__name__)
+        flash("بازیابی کامل ناموفق بود؛ وضعیت دیتابیس‌ها و مجوز مسیر مقصد را بررسی کن.", "error")
+    return redirect(url_for("panel.full_backup_page"))
+
+
+@bp.route("/user-bot/backup")
+@login_required
+def user_bot_backup_download():
+    try:
+        if not USER_BOT_DB_PATH.is_file():
+            UserBotDatabase(USER_BOT_DB_PATH).initialize()
+        payload = export_user_bot_backup(USER_BOT_DB_PATH)
+    except UserBotBackupError as exc:
+        abort(404, str(exc))
+    filename = "iranstock-userbot-members-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
+    response = send_file(
+        io.BytesIO(payload),
+        mimetype="application/json",
+        as_attachment=True,
+        download_name=filename,
+        max_age=0,
+    )
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@bp.route("/user-bot/restore", methods=["POST"])
+@login_required
+def user_bot_restore():
+    service = user_bot_service_status()
+    if service.get("active_state") != "inactive":
+        flash("برای جلوگیری از تداخل با صف و پردازش ربات، وضعیت سرویس باید دقیقاً inactive باشد؛ ابتدا ربات را متوقف کن و وضعیت را دوباره بررسی کن.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+    uploaded = request.files.get("backup_file")
+    if uploaded is None or not uploaded.filename:
+        flash("ابتدا فایل پشتیبان JSON را انتخاب کن.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+    if not uploaded.filename.lower().endswith(".json"):
+        flash("فقط فایل پشتیبان با پسوند JSON پذیرفته می‌شود.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+    raw_backup = uploaded.stream.read(10 * 1024 * 1024 + 1)
+    try:
+        if len(raw_backup) > 10 * 1024 * 1024:
+            raise UserBotBackupError("حجم فایل پشتیبان از حد مجاز ۱۰ مگابایت بیشتر است.")
+        UserBotDatabase(USER_BOT_DB_PATH).initialize()
+        result = restore_user_bot_backup(USER_BOT_DB_PATH, raw_backup)
+        flash(
+            f"بازیابی انجام شد: {result['users']} کاربر و {result['symbols']} انتخاب نماد. "
+            "کاربران برای تأیید دوباره عضویت کانال باید /start را در ربات بفرستند؛ "
+            "نمادهای انتخابی آن‌ها حفظ شده‌اند.",
+            "success",
+        )
+    except UserBotBackupError as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning("User-bot restore failed (%s)", type(exc).__name__)
+        flash("بازیابی اطلاعات کاربران ناموفق بود؛ فایل و دیتابیس مقصد را بررسی کن.", "error")
+    return redirect(url_for("panel.user_bot_settings"))
+
+
+@bp.route("/user-bot/users")
+@login_required
+def user_bot_users():
+    query = request.args.get("q", "").strip()[:80]
+    overview = user_bot_user_overview(query)
+    return render_template(
+        "user_bot_users.html",
+        csrf=csrf_token(),
+        panel_path=PANEL_PATH,
+        query=query,
+        **overview,
+    )
+
+
+def user_bot_log_overview(level: str = "", component: str = "", query: str = "") -> dict:
+    """Return a bounded, read-only view of user-bot component logs."""
+    if not USER_BOT_DB_PATH.is_file():
+        return {"available": False, "logs": [], "total_logs": 0}
+    try:
+        con = sqlite3.connect(str(USER_BOT_DB_PATH), timeout=5)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        try:
+            clauses = []
+            values = []
+            if level in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+                clauses.append("level=?")
+                values.append(level)
+            if component:
+                clauses.append("component LIKE ?")
+                values.append("%" + component[:80] + "%")
+            if query:
+                clauses.append(
+                    "(event LIKE ? OR result LIKE ? OR correlation_id LIKE ? OR details_json LIKE ? OR user_ref_masked LIKE ?)"
+                )
+                needle = "%" + query[:100] + "%"
+                values.extend([needle] * 5)
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
+            rows = con.execute(
+                "SELECT timestamp,level,component,event,result,correlation_id,user_ref_masked,details_json "
+                "FROM user_bot_logs" + where + " ORDER BY id DESC LIMIT 300",
+                values,
+            ).fetchall()
+            count = con.execute("SELECT COUNT(*) FROM user_bot_logs").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        app.logger.exception("Unable to read user-bot logs")
+        return {"available": False, "logs": [], "total_logs": 0}
+
+    logs = []
+    for row in rows:
+        item = dict(row)
+        try:
+            details = json.loads(item.pop("details_json") or "{}")
+            item["details"] = json.dumps(details, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            item["details"] = "{}"
+        logs.append(item)
+    return {"available": True, "logs": logs, "total_logs": int(count)}
+
+
+@bp.route("/user-bot/logs")
+@login_required
+def user_bot_logs():
+    level = request.args.get("level", "").strip().upper()
+    if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+        level = ""
+    component = request.args.get("component", "").strip()[:80]
+    query = request.args.get("q", "").strip()[:100]
+    overview = user_bot_log_overview(level, component, query)
+    return render_template(
+        "user_bot_logs.html",
+        panel_path=PANEL_PATH,
+        level=level,
+        component=component,
+        query=query,
+        **overview,
+    )
+
+
+@bp.route("/user-bot/settings", methods=["GET", "POST"])
+@login_required
+def user_bot_settings():
+    if request.method == "POST":
+        try:
+            submitted_token = request.form.get("token", "").strip()
+            clear_token = request.form.get("clear_token") == "on"
+            if clear_token:
+                effective_token = ""
+            elif submitted_token:
+                effective_token = submitted_token
+            else:
+                effective_token = read_user_bot_configuration(USER_BOT_CONFIG_PATH)["token"]
+            if user_bot_token_conflicts_with_manager(effective_token):
+                raise UserBotConfigurationError(
+                    "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+                )
+            save_user_bot_configuration(
+                USER_BOT_CONFIG_PATH,
+                token=submitted_token,
+                required_channel=request.form.get("required_channel", ""),
+                join_url=request.form.get("join_url", ""),
+                tsetmc_interval=request.form.get("tsetmc_interval", "45"),
+                codal_interval=request.form.get("codal_interval", "180"),
+                clear_token=clear_token,
+                telegram_proxy=str(get_settings().get("telegram_proxy", "") or ""),
+            )
+            flash(
+                "تنظیمات ربات در فایل مستقل و با دسترسی محدود ذخیره شد. برای اعمال تغییرات، سرویس را جداگانه راه‌اندازی مجدد کن.",
+                "success",
+            )
+        except UserBotConfigurationError as exc:
+            flash(str(exc), "error")
+        except Exception as exc:
+            app.logger.warning("User-bot config save failed (%s)", type(exc).__name__)
+            flash("ذخیره تنظیمات ربات ناموفق بود.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+
+    return render_template(
+        "user_bot_settings.html",
+        csrf=csrf_token(),
+        panel_path=PANEL_PATH,
+        config=user_bot_configuration_summary(),
+        service=user_bot_service_status(),
+    )
+
+
+@bp.route("/user-bot/test", methods=["POST"])
+@login_required
+def user_bot_test():
+    try:
+        values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        if user_bot_token_conflicts_with_manager(values["token"]):
+            raise UserBotConfigurationError(
+                "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+            )
+        if not public_user_bot_configuration(values)["ready"]:
+            raise UserBotConfigurationError(
+                "ابتدا تنظیمات ربات را کامل و ذخیره کن."
+            )
+        proxy_manager = TelegramProxyManager(
+            str(get_settings().get("telegram_proxy", "") or "")
+        )
+        api = None
+        try:
+            proxy_url = proxy_manager.start()
+            api = TelegramBotAPI(values["token"], proxy_url=proxy_url)
+            me = api.get_me()
+            if not isinstance(me, dict) or not me.get("id") or not me.get("is_bot"):
+                raise RuntimeError("Invalid bot identity.")
+            membership = api.get_chat_member(
+                values["required_channel"], int(me["id"])
+            )
+            status = str((membership or {}).get("status", "")).lower()
+            if status not in {"creator", "administrator"}:
+                flash(
+                    "توکن معتبر است، اما ربات مدیر کانال اجباری نیست. دسترسی Administrator به ربات بده.",
+                    "error",
+                )
+            else:
+                username = str(me.get("username") or "").strip()
+                suffix = f" (@{username})" if username else ""
+                flash(
+                    "اتصال Bot API برقرار است و پراکسی مشترک و دسترسی Administrator کانال تأیید شد." + suffix,
+                    "success",
+                )
+        finally:
+            if api is not None:
+                api.close()
+            proxy_manager.close()
+    except (UserBotConfigurationError, TelegramProxyError) as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning("User-bot API verification failed (%s)", type(exc).__name__)
+        flash(
+            "بررسی اتصال ناموفق بود؛ توکن ربات، دسترسی شبکه و مدیر بودن ربات در کانال را بررسی کن.",
+            "error",
+        )
+    return redirect(url_for("panel.user_bot_settings"))
+
+
+@bp.route("/user-bot/service/<action>", methods=["POST"])
+@login_required
+def user_bot_service(action):
+    if action not in {"start", "stop", "restart", "enable", "disable"}:
+        abort(404)
+    try:
+        run_user_bot_service_action(action)
+        labels = {
+            "start": "شروع",
+            "stop": "توقف",
+            "restart": "راه‌اندازی مجدد",
+            "enable": "فعال‌سازی شروع خودکار",
+            "disable": "غیرفعال‌سازی شروع خودکار",
+        }
+        flash(f"درخواست «{labels[action]}» برای سرویس مستقل ربات اجرا شد.", "success")
+    except (UserBotConfigurationError, ValueError) as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning(
+            "User-bot service action failed (action=%s, type=%s)",
+            action,
+            type(exc).__name__,
+        )
+        flash("عملیات سرویس انجام نشد؛ وضعیت systemd و مجوزهای نصب را بررسی کن.", "error")
+    return redirect(url_for("panel.user_bot_settings"))
+
 
 @bp.route("/api/jalali-calendar")
 @login_required

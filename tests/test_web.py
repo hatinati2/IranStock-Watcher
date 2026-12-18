@@ -1,5 +1,8 @@
+import io
 import os
 import re
+import sqlite3
+import zipfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -7,6 +10,7 @@ from unittest.mock import patch
 TEST_DATA = tempfile.mkdtemp(prefix="iranstock-test-")
 os.environ["DATA_DIR"] = TEST_DATA
 os.environ["DB_PATH"] = os.path.join(TEST_DATA, "test.db")
+os.environ["USER_BOT_DB_PATH"] = os.path.join(TEST_DATA, "user-bot.sqlite3")
 os.environ["APP_PORT"] = "19085"
 os.environ["PANEL_PATH"] = "test-panel-path"
 os.environ["ADMIN_USER"] = "testadmin"
@@ -14,6 +18,8 @@ from werkzeug.security import generate_password_hash
 os.environ["ADMIN_PASSWORD_HASH"] = generate_password_hash("test-password-123")
 
 import app as watcher
+from user_bot.database import UserBotDatabase
+from user_bot.backup import export_user_bot_backup
 
 
 class WatcherWebTests(unittest.TestCase):
@@ -35,6 +41,7 @@ class WatcherWebTests(unittest.TestCase):
             "telegram_channel_id": "-100222222",
             "send_history": "1",
         })
+        watcher.USER_BOT_CONFIG_PATH.unlink(missing_ok=True)
         self.client = watcher.app.test_client()
 
     def login(self):
@@ -46,6 +53,147 @@ class WatcherWebTests(unittest.TestCase):
             "csrf": csrf, "username": "testadmin", "password": "test-password-123"
         })
         self.assertEqual(response.status_code, 302)
+
+    def test_admin_can_view_each_user_watchlist_without_changing_manager_watchlist(self):
+        user_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        user_db.initialize()
+        user_db.upsert_user(
+            user_id=987654321,
+            chat_id=987654321,
+            username="market_user",
+            first_name="کاربر آزمایشی",
+        )
+        user_db.record_membership(
+            user_id=987654321,
+            channel_id="@required_channel",
+            member_status="member",
+            is_member=True,
+            valid_until=9999999999,
+        )
+        user_db.add_symbol(
+            user_id=987654321,
+            ins_code="ins-987",
+            symbol="فولاد",
+            name="فولاد مبارکه",
+            flow="بورس",
+        )
+        user_db.add_symbol(
+            user_id=987654321,
+            ins_code="ins-988",
+            symbol="فملی",
+            name="ملی صنایع مس ایران",
+            flow="بورس",
+        )
+
+        with watcher.db_connect() as con:
+            con.execute(
+                "INSERT INTO watchlist(ins_code,symbol,name,flow,added_at) VALUES(?,?,?,?,?)",
+                ("manager-only", "مدیر-نماد", "", "", "2026-12-18"),
+            )
+        manager_before = watcher.get_watchlist()
+
+        self.login()
+        response = self.client.get(
+            watcher.PANEL_PATH + "/user-bot/users?q=فولاد"
+        )
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("@market_user", html)
+        self.assertIn("987654321", html)
+        self.assertIn("فولاد", html)
+        self.assertIn("فملی", html)
+        self.assertIn("فقط برای مشاهده", html)
+        self.assertEqual(watcher.get_watchlist(), manager_before)
+
+    def test_admin_can_filter_user_bot_logs_without_exposing_secrets(self):
+        user_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        user_db.initialize()
+        user_db.upsert_user(user_id=876543210, chat_id=876543210, username="log_user")
+        user_db.log(
+            level="ERROR",
+            component="membership",
+            event="membership_check_failed",
+            result="temporary_error",
+            user_id=876543210,
+            correlation_id="update-55",
+            details={"telegram_error_code": 400, "bot_token": "123456:DO_NOT_SHOW"},
+        )
+        user_db.log(
+            level="INFO",
+            component="tsetmc_collector",
+            event="poll_cycle_completed",
+            result="ok",
+            details={"symbols": 2, "new_messages": 1},
+        )
+
+        self.login()
+        response = self.client.get(
+            watcher.PANEL_PATH + "/user-bot/logs?level=ERROR&component=membership"
+        )
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("membership_check_failed", html)
+        self.assertIn("***3210", html)
+        self.assertNotIn("876543210", html)
+        self.assertNotIn("123456:DO_NOT_SHOW", html)
+        self.assertIn("[REDACTED]", html)
+        self.assertNotIn("poll_cycle_completed", html)
+
+    def test_admin_can_download_and_restore_user_bot_backup(self):
+        source_path = os.path.join(TEST_DATA, "source-user-bot.sqlite3")
+        source_db = UserBotDatabase(source_path)
+        source_db.initialize()
+        source_db.upsert_user(
+            user_id=123123123,
+            chat_id=123123123,
+            username="backup_member",
+            first_name="Backup Member",
+        )
+        source_db.add_symbol(
+            user_id=123123123,
+            ins_code="ins-backup",
+            symbol="فولاد",
+            name="فولاد مبارکه",
+            flow="بورس",
+        )
+        payload = export_user_bot_backup(source_path)
+        target_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        target_db.initialize()
+
+        self.login()
+        download = self.client.get(watcher.PANEL_PATH + "/user-bot/backup")
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.mimetype, "application/json")
+
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        csrf_match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(csrf_match)
+        csrf = csrf_match.group(1).decode()
+        with patch.object(
+            watcher, "user_bot_service_status",
+            return_value={"active_state": "inactive", "active": False},
+        ):
+            restored = self.client.post(
+                watcher.PANEL_PATH + "/user-bot/restore",
+                data={
+                    "csrf": csrf,
+                    "backup_file": (io.BytesIO(payload), "members.json"),
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(restored.status_code, 302)
+
+        target_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        self.assertEqual(
+            [item["symbol"] for item in target_db.get_user_symbols(123123123)],
+            ["فولاد"],
+        )
+        with target_db.connect() as con:
+            user = con.execute(
+                "SELECT access_state FROM user_bot_users WHERE telegram_user_id=?",
+                (123123123,),
+            ).fetchone()
+            self.assertEqual(user["access_state"], "pending")
 
     def test_db_connect_closes_connection_after_success(self):
         with watcher.db_connect() as con:
@@ -405,6 +553,501 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(settings["telegram_codal_channel_id"], "-100666666")
         self.assertEqual(settings["start_date"], original_date)
         self.assertEqual(settings["codal_enabled"], "1")
+    def _user_bot_csrf(self):
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        self.assertEqual(page.status_code, 200)
+        match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        return match.group(1).decode()
+
+    def _save_user_bot_config(self, token="123456:ABCdefghij_0123456789-abcdefghijk"):
+        csrf = self._user_bot_csrf()
+        return self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": token,
+            "required_channel": "@required_channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "45",
+            "codal_interval": "180",
+        })
+
+    def test_user_bot_settings_are_separate_private_and_masked(self):
+        self.login()
+        token = "123456:ABCdefghij_0123456789-abcdefghijk"
+        response = self._save_user_bot_config(token)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(watcher.USER_BOT_CONFIG_PATH.is_file())
+        self.assertEqual(watcher.USER_BOT_CONFIG_PATH.stat().st_mode & 0o777, 0o600)
+        stored = watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8")
+        self.assertIn("USER_BOT_TOKEN=" + token, stored)
+
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        html = page.get_data(as_text=True)
+        self.assertNotIn(token, html)
+        self.assertIn("توکن فعلی", html)
+        self.assertIn("@required_channel", html)
+        self.assertIn("تنظیمات ربات کاربران", html)
+
+        with watcher.db_connect() as con:
+            setting_keys = {
+                row["key"] for row in con.execute("SELECT key FROM settings")
+            }
+        self.assertNotIn("USER_BOT_TOKEN", setting_keys)
+        self.assertNotIn("user_bot_token", setting_keys)
+
+    def test_empty_token_field_preserves_existing_token_and_explicit_clear_removes_it(self):
+        self.login()
+        token = "123456:ABCdefghij_0123456789-abcdefghijk"
+        self._save_user_bot_config(token)
+        csrf = self._user_bot_csrf()
+        self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": "",
+            "required_channel": "@required_channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "60",
+            "codal_interval": "240",
+        })
+        stored = watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8")
+        self.assertIn("USER_BOT_TOKEN=" + token, stored)
+        self.assertIn("USER_BOT_TSETMC_INTERVAL=60", stored)
+
+        csrf = self._user_bot_csrf()
+        self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": "",
+            "required_channel": "@required_channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "60",
+            "codal_interval": "240",
+            "clear_token": "on",
+        })
+        self.assertNotIn("USER_BOT_TOKEN=", watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8"))
+
+    def test_user_bot_config_rejects_environment_injection_and_invalid_channel(self):
+        self.login()
+        csrf = self._user_bot_csrf()
+        response = self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": "123456:BAD_TOKEN;EVIL=value",
+            "required_channel": "@required_channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "45",
+            "codal_interval": "180",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(watcher.USER_BOT_CONFIG_PATH.exists())
+
+        csrf = self._user_bot_csrf()
+        response = self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": "",
+            "required_channel": "https://evil.example/channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "45",
+            "codal_interval": "180",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(watcher.USER_BOT_CONFIG_PATH.exists())
+
+    def test_user_bot_service_start_requires_complete_config_and_targets_only_its_unit(self):
+        self.login()
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher.subprocess, "run") as run_mock:
+            self.client.post(
+                watcher.PANEL_PATH + "/user-bot/service/start",
+                data={"csrf": csrf},
+            )
+        run_mock.assert_not_called()
+
+        self._save_user_bot_config()
+        csrf = self._user_bot_csrf()
+        completed = watcher.subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with patch.object(watcher, "SYSTEMCTL_BIN", "/usr/bin/systemctl"):
+            with patch.object(watcher.subprocess, "run", return_value=completed) as run_mock:
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/user-bot/service/start",
+                    data={"csrf": csrf},
+                )
+        self.assertEqual(response.status_code, 302)
+        run_mock.assert_called_once_with(
+            ["/usr/bin/systemctl", "--no-ask-password", "start", "iranstock-userbot.service"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+
+    def test_user_bot_service_actions_use_only_scoped_systemd_units(self):
+        self.login()
+        self._save_user_bot_config()
+        completed = watcher.subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        expected = [
+            ("start", "start", "iranstock-userbot.service"),
+            ("stop", "stop", "iranstock-userbot.service"),
+            ("restart", "restart", "iranstock-userbot.service"),
+            ("enable", "start", "iranstock-userbot-enable.service"),
+            ("disable", "start", "iranstock-userbot-disable.service"),
+        ]
+        with patch.object(watcher, "SYSTEMCTL_BIN", "/usr/bin/systemctl"):
+            with patch.object(watcher, "sync_user_bot_proxy_snapshot"):
+                with patch.object(watcher.subprocess, "run", return_value=completed) as run_mock:
+                    for action, _verb, _unit in expected:
+                        watcher.run_user_bot_service_action(action)
+
+        self.assertEqual(len(run_mock.call_args_list), len(expected))
+        for call, (_action, verb, unit) in zip(run_mock.call_args_list, expected):
+            self.assertEqual(
+                call.args[0],
+                ["/usr/bin/systemctl", "--no-ask-password", verb, unit],
+            )
+            self.assertEqual(call.kwargs["timeout"], 20)
+
+    def test_user_bot_service_action_rejects_unlisted_action(self):
+        with self.assertRaisesRegex(ValueError, "نامعتبر"):
+            watcher.run_user_bot_service_action("daemon-reload")
+
+    def test_user_bot_api_check_reports_incompatible_mtproxy(self):
+        self.login()
+        self._save_user_bot_config()
+        watcher.save_settings({
+            "telegram_proxy": "https://t.me/proxy?server=proxy.example.com&port=443&secret=abcdef"
+        })
+        csrf = self._user_bot_csrf()
+
+        class MTProxyManager:
+            def __init__(self, raw):
+                self.raw = raw
+            def start(self):
+                raise watcher.TelegramProxyError(
+                    "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست."
+                )
+            def close(self):
+                return None
+
+        with patch.object(watcher, "TelegramProxyManager", MTProxyManager):
+            response = self.client.post(
+                watcher.PANEL_PATH + "/user-bot/test",
+                data={"csrf": csrf},
+            )
+        self.assertEqual(response.status_code, 302)
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        self.assertIn("MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست", page.get_data(as_text=True))
+
+    def test_user_bot_api_check_uses_shared_panel_proxy(self):
+        self.login()
+        self._save_user_bot_config()
+        shared_proxy = "socks5h://127.0.0.1:1080"
+        watcher.save_settings({"telegram_proxy": shared_proxy})
+        csrf = self._user_bot_csrf()
+        seen = {}
+
+        class FakeProxyManager:
+            def __init__(self, raw):
+                seen["raw_proxy"] = raw
+            def start(self):
+                return "socks5h://127.0.0.1:18080"
+            def close(self):
+                seen["closed"] = True
+
+        class FakeAPI:
+            def __init__(self, token, proxy_url=None):
+                seen["api_proxy"] = proxy_url
+            def get_me(self):
+                return {"id": 4242, "is_bot": True, "username": "sample_user_bot"}
+            def get_chat_member(self, chat_id, user_id):
+                return {"status": "administrator"}
+            def close(self):
+                seen["api_closed"] = True
+
+        with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+            with patch.object(watcher, "TelegramBotAPI", FakeAPI):
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/user-bot/test",
+                    data={"csrf": csrf},
+                )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(seen["raw_proxy"], shared_proxy)
+        self.assertEqual(seen["api_proxy"], "socks5h://127.0.0.1:18080")
+        self.assertTrue(seen["closed"])
+        self.assertTrue(seen["api_closed"])
+
+    def test_user_bot_saved_config_snapshots_shared_proxy_without_plaintext(self):
+        self.login()
+        shared_proxy = "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws"
+        watcher.save_settings({"telegram_proxy": shared_proxy})
+        self._save_user_bot_config()
+        from user_bot.configuration import read_user_bot_configuration
+        stored = watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8")
+        self.assertNotIn(shared_proxy, stored)
+        self.assertIn("USER_BOT_TELEGRAM_PROXY_B64=", stored)
+        values = read_user_bot_configuration(watcher.USER_BOT_CONFIG_PATH)
+        self.assertEqual(values["telegram_proxy"], shared_proxy)
+
+    def test_user_bot_api_check_requires_bot_admin_channel_access(self):
+        self.login()
+        self._save_user_bot_config()
+        csrf = self._user_bot_csrf()
+
+        class FakeAPI:
+            def __init__(self, token, proxy_url=None):
+                self.token = token
+                self.proxy_url = proxy_url
+
+            def close(self):
+                return None
+
+            def get_me(self):
+                return {"id": 4242, "is_bot": True, "username": "sample_user_bot"}
+
+            def get_chat_member(self, chat_id, user_id):
+                return {"status": "administrator"}
+
+        with patch.object(watcher, "TelegramBotAPI", FakeAPI):
+            response = self.client.post(
+                watcher.PANEL_PATH + "/user-bot/test",
+                data={"csrf": csrf},
+            )
+        self.assertEqual(response.status_code, 302)
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        self.assertIn("دسترسی Administrator کانال تأیید شد", page.get_data(as_text=True))
+
+        class NonAdminAPI(FakeAPI):
+            def get_chat_member(self, chat_id, user_id):
+                return {"status": "member"}
+
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher, "TelegramBotAPI", NonAdminAPI):
+            self.client.post(
+                watcher.PANEL_PATH + "/user-bot/test",
+                data={"csrf": csrf},
+            )
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        self.assertIn("ربات مدیر کانال اجباری نیست", page.get_data(as_text=True))
+
+
+    def test_user_bot_db_path_and_log_level_survive_panel_resave(self):
+        self.login()
+        token = "123456:ABCdefghij_0123456789-abcdefghijk"
+        watcher.USER_BOT_CONFIG_PATH.write_text(
+            "\n".join([
+                "USER_BOT_TOKEN=\"" + token + "\"",
+                "USER_BOT_REQUIRED_CHANNEL=@required_channel",
+                "USER_BOT_JOIN_URL=https://t.me/required_channel",
+                "USER_BOT_DB_PATH=\"/opt/iranstock-watcher/data/custom-user-bot.sqlite3\"",
+                "USER_BOT_LOG_LEVEL=DEBUG",
+                "USER_BOT_TSETMC_INTERVAL=45",
+                "USER_BOT_CODAL_INTERVAL=180",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        watcher.USER_BOT_CONFIG_PATH.chmod(0o600)
+        csrf = self._user_bot_csrf()
+        self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": "",
+            "required_channel": "@required_channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "55",
+            "codal_interval": "240",
+        })
+        stored = watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            "USER_BOT_DB_PATH=/opt/iranstock-watcher/data/custom-user-bot.sqlite3",
+            stored,
+        )
+        self.assertIn("USER_BOT_LOG_LEVEL=DEBUG", stored)
+        self.assertIn("USER_BOT_TSETMC_INTERVAL=55", stored)
+        self.assertIn("USER_BOT_CODAL_INTERVAL=240", stored)
+    def test_user_bot_rejects_reuse_of_manager_bot_token(self):
+        self.login()
+        manager_token = "654321:ManagerToken_0123456789-abcdefghijk"
+        watcher.save_settings({"telegram_token": manager_token})
+
+        csrf = self._user_bot_csrf()
+        response = self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": manager_token,
+            "required_channel": "@required_channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "45",
+            "codal_interval": "180",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(watcher.USER_BOT_CONFIG_PATH.exists())
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        self.assertIn("توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد", page.get_data(as_text=True))
+
+        watcher.USER_BOT_CONFIG_PATH.write_text(
+            "\n".join([
+                "USER_BOT_TOKEN=" + manager_token,
+                "USER_BOT_REQUIRED_CHANNEL=@required_channel",
+                "USER_BOT_JOIN_URL=https://t.me/required_channel",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        watcher.USER_BOT_CONFIG_PATH.chmod(0o600)
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher.subprocess, "run") as run_mock:
+            self.client.post(
+                watcher.PANEL_PATH + "/user-bot/service/start",
+                data={"csrf": csrf},
+            )
+        run_mock.assert_not_called()
+
+
+    def test_manager_settings_cannot_reuse_configured_user_bot_token(self):
+        self.login()
+        user_token = "654321:UserBotToken_0123456789-abcdefghijk"
+        manager_token_before = watcher.get_settings().get("telegram_token", "")
+        self._save_user_bot_config(user_token)
+
+        csrf = self._user_bot_csrf()
+        response = self.client.post(watcher.PANEL_PATH + "/settings", data={
+            "csrf": csrf,
+            "telegram_token": user_token,
+            "telegram_chat_id": "",
+            "telegram_tsetmc_channel_id": "",
+            "telegram_codal_channel_id": "",
+            "telegram_proxy": "",
+            "telegram_api_id": "",
+            "telegram_api_hash": "",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(watcher.get_settings().get("telegram_token", ""), manager_token_before)
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        self.assertIn("توکن ربات مدیر و ربات کاربران باید مستقل و متفاوت باشند", page.get_data(as_text=True))
+
+
+
+    def test_admin_can_download_and_restore_plain_zip_full_backup(self):
+        from types import SimpleNamespace
+
+        self.login()
+        user_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        user_db.initialize()
+        user_db.upsert_user(
+            user_id=567890123,
+            chat_id=567890123,
+            username="full_backup_member",
+            first_name="عضو بک‌آپ",
+        )
+        user_db.add_symbol(
+            user_id=567890123,
+            ins_code="ins-full-1",
+            symbol="فملی",
+            name="ملی صنایع مس ایران",
+            flow="بورس",
+        )
+        watcher.USER_BOT_CONFIG_PATH.write_text(
+            "\n".join([
+                "USER_BOT_TOKEN=654321:PRIVATE_USER_BOT_TOKEN",
+                "USER_BOT_REQUIRED_CHANNEL=@private_channel",
+                "USER_BOT_JOIN_URL=https://t.me/private_channel",
+                "USER_BOT_TSETMC_INTERVAL=45",
+                "USER_BOT_CODAL_INTERVAL=180",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        watcher.USER_BOT_CONFIG_PATH.chmod(0o600)
+        config_before = watcher.USER_BOT_CONFIG_PATH.read_bytes()
+
+        download = self.client.get(watcher.PANEL_PATH + "/full-backup/download")
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.mimetype, "application/zip")
+        self.assertTrue(download.data.startswith(b"PK"))
+        with zipfile.ZipFile(io.BytesIO(download.data), "r") as backup_zip:
+            self.assertIn(
+                b"PRIVATE_USER_BOT_TOKEN",
+                backup_zip.read("configuration/user-bot.env"),
+            )
+
+        watcher.save_settings({"telegram_token": "654321:CHANGED_TOKEN"})
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher, "get_worker", return_value=SimpleNamespace(running=False)):
+            with patch.object(
+                watcher, "user_bot_service_status",
+                return_value={
+                    "available": True,
+                    "active_state": "inactive",
+                    "enabled_state": "disabled",
+                    "active": False,
+                    "enabled": False,
+                },
+            ):
+                restored = self.client.post(
+                    watcher.PANEL_PATH + "/full-backup/restore",
+                    data={
+                        "csrf": csrf,
+                        "backup_file": (io.BytesIO(download.data), "complete.zip"),
+                    },
+                    content_type="multipart/form-data",
+                )
+
+        self.assertEqual(restored.status_code, 302)
+        self.assertEqual(watcher.get_settings()["telegram_token"], "654321:CHANGED_TOKEN")
+        self.assertEqual(watcher.USER_BOT_CONFIG_PATH.read_bytes(), config_before)
+        stage = watcher.FULL_BACKUP_RESTORE_DIR
+        self.assertTrue((stage / "iranstock-watcher.env").is_file())
+        self.assertTrue((stage / "restore-manager.sqlite3").is_file())
+        self.assertTrue((stage / "restore-user-bot.sqlite3").is_file())
+        self.assertTrue((stage / "restore-user-bot.env").is_file())
+        self.assertIn(
+            "PRIVATE_USER_BOT_TOKEN",
+            (stage / "restore-user-bot.env").read_text(encoding="utf-8"),
+        )
+        with sqlite3.connect(stage / "restore-manager.sqlite3") as restored_db:
+            self.assertEqual(
+                dict(restored_db.execute("SELECT key,value FROM settings"))["telegram_token"],
+                "123456:TEST_TOKEN",
+            )
+        with sqlite3.connect(stage / "restore-user-bot.sqlite3") as staged_user_db:
+            row = staged_user_db.execute(
+                "SELECT access_state FROM user_bot_users WHERE telegram_user_id=567890123"
+            ).fetchone()
+            self.assertEqual(row[0], "pending")
+            self.assertEqual(
+                staged_user_db.execute(
+                    "SELECT COUNT(*) FROM user_bot_symbols WHERE telegram_user_id=567890123"
+                ).fetchone()[0],
+                1,
+            )
+        self.assertTrue((stage / "pre-restore.zip").is_file())
+        restore_page = self.client.get(watcher.PANEL_PATH + "/full-backup")
+        self.assertEqual(restore_page.status_code, 200)
+        restore_html = restore_page.get_data(as_text=True)
+        self.assertIn("sudo systemctl stop", restore_html)
+        self.assertIn("restore-manager.sqlite3", restore_html)
+        self.assertIn("sudo systemctl start", restore_html)
+
+    def test_full_backup_restore_refuses_enabled_user_bot(self):
+        from types import SimpleNamespace
+
+        self.login()
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher, "get_worker", return_value=SimpleNamespace(running=False)):
+            with patch.object(
+                watcher, "user_bot_service_status",
+                return_value={
+                    "available": True,
+                    "active_state": "inactive",
+                    "enabled_state": "enabled",
+                    "active": False,
+                    "enabled": True,
+                },
+            ):
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/full-backup/restore",
+                    data={"csrf": csrf},
+                    content_type="multipart/form-data",
+                )
+        self.assertEqual(response.status_code, 302)
+        page = self.client.get(watcher.PANEL_PATH + "/full-backup")
+        self.assertIn("inactive و disabled", page.get_data(as_text=True))
 
 
 if __name__ == "__main__":

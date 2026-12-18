@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>تنظیمات ربات کاربران | دیده‌بان بورس ایران</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">IRAN STOCK WATCHER · USER BOT</div>
+        <h1>تنظیمات ربات مستقل کاربران</h1>
+        <p class="muted">توکن، کانال عضویت اجباری و سرویس جدا از پایشگر مدیر</p>
+      </div>
+      <div class="topbar-actions">
+        <a class="ghost nav-link" href="{{ url_for('panel.dashboard') }}">داشبورد اصلی</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.user_bot_users') }}">کاربران و واچ‌لیست‌ها</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.full_backup_page') }}">بک‌آپ کامل</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.user_bot_logs') }}">لاگ‌های ربات</a>
+      </div>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <section class="user-bot-config-grid">
+      <div class="stat-card">
+        <span class="stat-label">تنظیمات</span>
+        <strong class="{{ 'ok' if config.ready else 'muted' }}">{{ 'کامل' if config.ready else 'نیازمند تنظیم' }}</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">وضعیت سرویس</span>
+        <strong class="{{ 'ok' if service.active else 'muted' }}">{{ 'در حال اجرا' if service.active else service.active_state }}</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">شروع خودکار</span>
+        <strong>{{ 'فعال' if service.enabled else service.enabled_state }}</strong>
+      </div>
+    </section>
+
+    <div class="user-bot-config-layout">
+      <main class="main-column">
+        <section class="panel">
+          <div class="config-panel-heading">
+            <h2>پیکربندی ربات تلگرام</h2>
+            <span class="user-bot-state {{ 'member' if config.token_configured else 'pending' }}">{{ 'توکن ذخیره شده' if config.token_configured else 'توکن ثبت نشده' }}</span>
+          </div>
+          <div class="panel-body">
+            {% if config.error %}
+              <p class="flash error">{{ config.error }}</p>
+            {% endif %}
+            <form method="post" action="{{ url_for('panel.user_bot_settings') }}" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label for="user-bot-token">توکن ربات جدید کاربران</label>
+              <input id="user-bot-token" name="token" type="password" value="" autocomplete="new-password" placeholder="{{ 'ذخیره شده؛ برای حفظ توکن خالی بگذار' if config.token_configured else 'توکن ربات مستقل از BotFather' }}">
+              {% if config.token_configured %}
+                <small class="note">توکن فعلی: <span dir="ltr">{{ config.token_masked }}</span>. مقدار کامل هرگز در این صفحه نمایش داده نمی‌شود.</small>
+              {% else %}
+                <small class="note">توکن ربات کاربران باید با توکن ربات فعلی مدیر متفاوت باشد.</small>
+              {% endif %}
+
+              <label for="user-bot-channel">شناسه کانال عضویت اجباری</label>
+              <input id="user-bot-channel" name="required_channel" value="{{ config.required_channel }}" placeholder="@channel_name یا -100..." dir="ltr" required>
+
+              <label for="user-bot-join-url">لینک عضویت کانال</label>
+              <input id="user-bot-join-url" name="join_url" type="url" value="{{ config.join_url }}" placeholder="https://t.me/channel_name" dir="ltr" required>
+
+              <div class="two-col">
+                <div>
+                  <label for="user-bot-tsetmc-interval">فاصله بررسی TSETMC (ثانیه)</label>
+                  <input id="user-bot-tsetmc-interval" name="tsetmc_interval" type="number" min="20" max="600" value="{{ config.tsetmc_interval }}" required>
+                </div>
+                <div>
+                  <label for="user-bot-codal-interval">فاصله بررسی کدال (ثانیه)</label>
+                  <input id="user-bot-codal-interval" name="codal_interval" type="number" min="120" max="3600" value="{{ config.codal_interval }}" required>
+                </div>
+              </div>
+
+              {% if config.token_configured %}
+                <label class="check-line"><input type="checkbox" name="clear_token"> حذف صریح توکن ذخیره‌شده</label>
+              {% endif %}
+              <button class="primary full" type="submit">ذخیره تنظیمات ربات کاربران</button>
+            </form>
+            <p class="note config-security-note">توکن در فایل محیطی مستقل با مجوز دسترسی فقط برای حساب سرویس ذخیره می‌شود؛ در دیتابیس تنظیمات مدیر، HTML پنل یا لاگ‌ها ذخیره و نمایش داده نمی‌شود. واردکردن توکن جدید یا حذف صریح آن لازم است؛ خالی‌گذاشتن فیلد، توکن ذخیره‌شده را حفظ می‌کند.</p>
+            <div class="note config-security-note">
+              <strong>پراکسی مشترک تلگرام:</strong>
+              همه ربات‌های تلگرام از همان پراکسی‌ای استفاده می‌کنند که در تنظیمات تلگرام داشبورد اصلی تعریف شده است؛ اینجا نیازی به واردکردن لینک پراکسی جداگانه نیست.
+              <span>نوع فعلی: {{ config.proxy_kind|default('نامشخص') }} · وضعیت کپی تنظیم: {{ 'همگام' if config.proxy_synced else 'با تنظیمات اصلی متفاوت؛ هنگام شروع یا راه‌اندازی مجدد به‌روزرسانی می‌شود' }}</span>
+              هر ربات پل محلی مستقل خودش را اجرا می‌کند تا توقف یا راه‌اندازی مجدد یک ربات روی دیگری اثر نگذارد. برای اعمال تغییر پراکسی به رباتی که در حال اجراست، آن ربات را restart کن.
+            </div>
+
+            <form method="post" action="{{ url_for('panel.user_bot_test') }}" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="secondary full" type="submit" {% if not config.ready %}disabled{% endif %}>بررسی اتصال ربات و دسترسی مدیر کانال</button>
+            </form>
+          </div>
+        </section>
+      </main>
+
+      <aside class="side-column">
+        <section class="panel">
+          <div class="config-panel-heading"><h2>مدیریت سرویس مستقل</h2></div>
+          <div class="panel-body">
+            {% if not service.available %}
+              <p class="note">وضعیت systemd در این محیط قابل خواندن نیست؛ نصب سرویس را بررسی کن.</p>
+            {% elif not service.installed %}
+              <p class="note">واحد iranstock-userbot.service هنوز نصب نشده است. نصب‌کننده پروژه باید ابتدا اجرا شود.</p>
+            {% else %}
+              <div class="service-state-row"><span>وضعیت اجرا</span><strong>{{ service.active_state }}</strong></div>
+              <div class="service-state-row"><span>شروع هنگام راه‌اندازی سرور</span><strong>{{ service.enabled_state }}</strong></div>
+            {% endif %}
+            <div class="service-actions">
+              <form method="post" action="{{ url_for('panel.user_bot_service', action='start') }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="primary full" type="submit" {% if not config.ready or service.active %}disabled{% endif %}>شروع ربات</button>
+              </form>
+              <form method="post" action="{{ url_for('panel.user_bot_service', action='stop') }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="danger full" type="submit" {% if not service.active %}disabled{% endif %}>توقف ربات</button>
+              </form>
+              <form method="post" action="{{ url_for('panel.user_bot_service', action='restart') }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="secondary full" type="submit" {% if not config.ready or not service.active %}disabled{% endif %}>راه‌اندازی مجدد ربات</button>
+              </form>
+              <form method="post" action="{{ url_for('panel.user_bot_service', action='enable') }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="secondary full" type="submit" {% if not config.ready or service.enabled %}disabled{% endif %}>فعال‌سازی شروع خودکار</button>
+              </form>
+              <form method="post" action="{{ url_for('panel.user_bot_service', action='disable') }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="ghost full" type="submit" {% if not service.enabled %}disabled{% endif %}>غیرفعال‌سازی شروع خودکار</button>
+              </form>
+            </div>
+            <p class="note config-security-note">این دکمه‌ها فقط واحد iranstock-userbot.service و دو واحد کمکی ثابت برای فعال‌سازی یا غیرفعال‌سازی شروع خودکار را هدف می‌گیرند. مجوز Polkit فقط برای کاربر iranstock و همین واحدها صادر می‌شود؛ محدودیت امنیتی NoNewPrivileges سرویس پنل و ربات حفظ می‌شود. هیچ‌کدام سرویس اصلی، MonitorWorker، واچ‌لیست مدیر یا صف اعلان فعلی را تغییر نمی‌دهند. ذخیره تنظیمات نیز سرویس را خودکار restart یا فعال نمی‌کند.</p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="config-panel-heading"><h2>پیوندهای مدیریتی</h2></div>
+          <div class="panel-body link-stack">
+            <a href="{{ url_for('panel.user_bot_users') }}">مشاهده کاربران و نمادهای انتخابی</a>
+            <a href="{{ url_for('panel.full_backup_page') }}">بک‌آپ کامل و بازیابی سرور</a>
+            <a href="{{ url_for('panel.user_bot_logs') }}">مشاهده و فیلتر لاگ‌های مستقل</a>
+            <a href="{{ url_for('panel.dashboard') }}">بازگشت به پایشگر اصلی</a>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="config-panel-heading"><h2>پشتیبان‌گیری و بازیابی اعضا</h2></div>
+          <div class="panel-body">
+            <p class="note">
+              فایل پشتیبان شامل شناسه تلگرام کاربران و نمادهای انتخابی آن‌هاست؛
+              توکن ربات، پراکسی، گزارش‌ها و صف ارسال در آن قرار نمی‌گیرد.
+              فایل را خصوصی نگه دار.
+            </p>
+            <a class="secondary full" href="{{ url_for('panel.user_bot_backup_download') }}">دانلود پشتیبان اعضا و نمادها</a>
+            <form method="post" action="{{ url_for('panel.user_bot_restore') }}" enctype="multipart/form-data" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label for="user-bot-backup-file">بازیابی فایل پشتیبان JSON</label>
+              <input id="user-bot-backup-file" name="backup_file" type="file" accept=".json,application/json" required>
+              <button class="primary full" type="submit">بازیابی و ادغام کاربران و نمادها</button>
+            </form>
+            <p class="note config-security-note">
+              بازیابی به‌صورت ادغام انجام می‌شود و کاربران فعلی مقصد حذف نمی‌شوند.
+              برای امنیت، وضعیت عضویت کانال دوباره بررسی می‌شود؛ کاربران فقط کافی است
+              /start را به ربات بفرستند و نیازی به انتخاب مجدد نمادها ندارند.
+              زمان شروع اعلان نمادهای بازیابی‌شده از زمان بازیابی محاسبه می‌شود تا گزارش‌های قدیمی ارسال نشوند.
+            </p>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+</body>
+</html>

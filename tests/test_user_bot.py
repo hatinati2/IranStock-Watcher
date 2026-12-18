@@ -1,0 +1,978 @@
+import tempfile
+import unittest
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from user_bot.bot import BotConfig, UserBot
+from user_bot.database import UserBotDatabase
+from user_bot.telegram_api import TelegramAPIError
+from user_bot.market_data import (
+    UserMarketCollector,
+    parse_tsetmc_date,
+    tsetmc_published_epoch,
+    codal_date,
+    codal_published_epoch,
+    codal_datetime_text,
+    jalali_datetime_text,
+)
+
+TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+
+def future_market_time(seconds=90):
+    return datetime.now(TEHRAN_TZ) + timedelta(seconds=seconds)
+
+
+def jalali_market_time(value):
+    import jdatetime
+    day = jdatetime.date.fromgregorian(date=value.date()).strftime("%Y/%m/%d")
+    return day + " " + value.strftime("%H:%M:%S")
+
+
+class FakeTelegramAPI:
+    def __init__(self, member=None, member_error=None):
+        self.member = member or {"status": "member"}
+        self.member_error = member_error
+        self.messages = []
+        self.callbacks = []
+        self.member_calls = []
+        self.send_error = None
+
+    def get_me(self):
+        return {"id": 123, "is_bot": True}
+
+    def get_chat_member(self, channel_id, user_id):
+        self.member_calls.append((channel_id, user_id))
+        if self.member_error:
+            raise self.member_error
+        return self.member
+
+    def send_message(self, chat_id, text, reply_markup=None):
+        if self.send_error:
+            raise self.send_error
+        self.messages.append((chat_id, text, reply_markup))
+        return {"message_id": len(self.messages)}
+
+    def answer_callback_query(self, callback_query_id, text=""):
+        self.callbacks.append((callback_query_id, text))
+        return True
+
+    def get_updates(self, *, offset, timeout=25):
+        return []
+
+
+class FakeResponse:
+    def __init__(self, payload, status_code=200):
+        self._payload = payload
+        self.status_code = status_code
+        self.headers = {}
+        import json
+        self.content = json.dumps(payload).encode("utf-8")
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class FakeMarketSession:
+    def __init__(self):
+        self.tsetmc_messages = []
+        self.codal_reports = []
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if "/Msg/GetMsgByInsCode/" in url:
+            return FakeResponse({"msg": list(self.tsetmc_messages)})
+        if "search.codal.ir" in url:
+            params = kwargs.get("params", {})
+            page = int(params.get("PageNumber", 1))
+            start = (page - 1) * 20
+            reports = self.codal_reports[start:start + 20]
+            return FakeResponse({"Letters": list(reports), "Total": str(len(self.codal_reports))})
+        raise AssertionError(f"Unexpected market-data URL: {url}")
+
+
+class UserBotIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="iranstock-userbot-test-")
+        self.root = Path(self.temp.name)
+        self.manager_db_path = self.root / "iranstock.db"
+        self.user_db_path = self.root / "user-bot.sqlite3"
+
+        # Simulate the existing manager database and its private watchlist.
+        import sqlite3
+        with sqlite3.connect(self.manager_db_path) as con:
+            con.execute(
+                "CREATE TABLE watchlist (ins_code TEXT PRIMARY KEY, symbol TEXT NOT NULL)"
+            )
+            con.execute(
+                "INSERT INTO watchlist(ins_code,symbol) VALUES('manager-1','مدیر-نماد')"
+            )
+
+        self.db = UserBotDatabase(self.user_db_path)
+        self.db.initialize()
+        self.api = FakeTelegramAPI()
+        self.config = BotConfig(
+            token="123456:TEST_TOKEN",
+            required_channel="@required_channel",
+            join_url="https://t.me/required_channel",
+            database_path=str(self.user_db_path),
+        )
+        self.bot = UserBot(self.config, self.db, self.api)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_user_database_is_physically_separate_from_manager_database(self):
+        self.assertNotEqual(self.manager_db_path.resolve(), self.user_db_path.resolve())
+        import sqlite3
+        with sqlite3.connect(self.manager_db_path) as manager:
+            self.assertEqual(
+                manager.execute("SELECT symbol FROM watchlist").fetchone()[0],
+                "مدیر-نماد",
+            )
+            self.assertIsNone(
+                manager.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='user_bot_symbols'"
+                ).fetchone()
+            )
+        with self.db.connect() as user_db:
+            self.assertIsNone(
+                user_db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='watchlist'"
+                ).fetchone()
+            )
+
+    def test_user_symbol_lists_are_independent(self):
+        self.db.upsert_user(user_id=10101, chat_id=10101, username="first")
+        self.db.upsert_user(user_id=20202, chat_id=20202, username="second")
+
+        self.assertTrue(self.db.add_symbol(
+            user_id=10101, ins_code="ins-a", symbol="فولاد", name="فولاد مبارکه"
+        ))
+        self.assertTrue(self.db.add_symbol(
+            user_id=20202, ins_code="ins-b", symbol="خودرو", name="ایران خودرو"
+        ))
+        self.assertEqual(
+            [x["symbol"] for x in self.db.get_user_symbols(10101)],
+            ["فولاد"],
+        )
+        self.assertEqual(
+            [x["symbol"] for x in self.db.get_user_symbols(20202)],
+            ["خودرو"],
+        )
+        self.assertEqual(self.db.get_subscribed_ins_codes(), ["ins-a", "ins-b"])
+
+        self.assertTrue(self.db.remove_symbol(user_id=10101, ins_code="ins-a"))
+        self.assertEqual(self.db.get_user_symbols(10101), [])
+        self.assertEqual(
+            [x["symbol"] for x in self.db.get_user_symbols(20202)],
+            ["خودرو"],
+        )
+
+    def test_membership_gate_accepts_only_verified_member_states(self):
+        self.assertTrue(self.bot._is_member({"status": "creator"}))
+        self.assertTrue(self.bot._is_member({"status": "administrator"}))
+        self.assertTrue(self.bot._is_member({"status": "member"}))
+        self.assertTrue(self.bot._is_member({"status": "restricted", "is_member": True}))
+        self.assertFalse(self.bot._is_member({"status": "restricted", "is_member": False}))
+        self.assertFalse(self.bot._is_member({"status": "left"}))
+        self.assertFalse(self.bot._is_member({"status": "kicked"}))
+        self.assertFalse(self.bot._is_member({"status": "unknown"}))
+
+    def test_start_registers_user_and_shows_membership_gate(self):
+        self.bot.process_update({
+            "update_id": 10,
+            "message": {
+                "text": "/start",
+                "chat": {"id": 10101, "type": "private"},
+                "from": {"id": 10101, "username": "first", "first_name": "First"},
+            },
+        })
+
+        with self.db.connect() as con:
+            user = con.execute(
+                "SELECT telegram_user_id,access_state FROM user_bot_users WHERE telegram_user_id=10101"
+            ).fetchone()
+        self.assertIsNotNone(user)
+        self.assertEqual(user["access_state"], "pending")
+        self.assertEqual(len(self.api.messages), 1)
+        markup = self.api.messages[0][2]
+        self.assertEqual(markup["inline_keyboard"][0][0]["url"], self.config.join_url)
+        self.assertEqual(markup["inline_keyboard"][1][0]["callback_data"], "membership:check")
+        self.assertEqual(self.db.next_update_offset(), 11)
+
+    def test_member_callback_grants_access_only_after_telegram_verification(self):
+        self.bot.process_update({
+            "update_id": 11,
+            "callback_query": {
+                "id": "callback-1",
+                "data": "membership:check",
+                "from": {"id": 10101},
+                "message": {"chat": {"id": 10101, "type": "private"}},
+            },
+        })
+
+        self.assertEqual(self.api.member_calls, [("@required_channel", 10101)])
+        self.assertEqual(self.api.callbacks, [("callback-1", "")])
+        self.assertTrue(self.db.has_valid_membership(
+            10101, "@required_channel", __import__("time").time()
+        ))
+        with self.db.connect() as con:
+            user = con.execute(
+                "SELECT access_state FROM user_bot_users WHERE telegram_user_id=10101"
+            ).fetchone()
+        self.assertEqual(user["access_state"], "active")
+        self.assertIn("تأیید شد", self.api.messages[-1][1])
+
+    def test_non_member_is_denied_and_kept_pending(self):
+        self.api.member = {"status": "left"}
+        self.bot.process_update({
+            "update_id": 12,
+            "callback_query": {
+                "id": "callback-2",
+                "data": "membership:check",
+                "from": {"id": 20202},
+                "message": {"chat": {"id": 20202, "type": "private"}},
+            },
+        })
+
+        self.assertFalse(self.db.has_valid_membership(
+            20202, "@required_channel", __import__("time").time()
+        ))
+        with self.db.connect() as con:
+            user = con.execute(
+                "SELECT access_state FROM user_bot_users WHERE telegram_user_id=20202"
+            ).fetchone()
+        self.assertEqual(user["access_state"], "pending")
+        self.assertIn("عضو", self.api.messages[-1][1])
+
+    def test_membership_api_error_fails_closed(self):
+        self.api.member_error = TelegramAPIError(400, "Bad Request")
+        self.bot.process_update({
+            "update_id": 13,
+            "callback_query": {
+                "id": "callback-3",
+                "data": "membership:check",
+                "from": {"id": 30303},
+                "message": {"chat": {"id": 30303, "type": "private"}},
+            },
+        })
+
+        self.assertFalse(self.db.has_valid_membership(
+            30303, "@required_channel", __import__("time").time()
+        ))
+        with self.db.connect() as con:
+            membership = con.execute(
+                "SELECT member_status,is_member,last_error_code FROM user_bot_memberships WHERE telegram_user_id=30303"
+            ).fetchone()
+        self.assertEqual(membership["member_status"], "error")
+        self.assertEqual(membership["is_member"], 0)
+        self.assertEqual(membership["last_error_code"], 400)
+
+    def test_logs_mask_user_id_and_do_not_store_token(self):
+        self.db.log(
+            level="INFO",
+            component="membership",
+            event="membership_checked",
+            result="member",
+            user_id=123456789,
+            details={"status": "member", "bot_token": "123456:VERY_SECRET", "nested": {"api_hash": "hidden"}},
+        )
+        with self.db.connect() as con:
+            row = con.execute("SELECT * FROM user_bot_logs").fetchone()
+        self.assertEqual(row["user_ref_masked"], "***6789")
+        self.assertNotIn(self.config.token, row["details_json"])
+        self.assertNotIn("123456:VERY_SECRET", row["details_json"])
+        self.assertIn("[REDACTED]", row["details_json"])
+        self.assertNotIn(str(123456789), row["user_ref_masked"])
+
+    def test_update_ids_are_idempotent(self):
+        self.assertTrue(self.db.record_update(100))
+        self.assertFalse(self.db.record_update(100))
+        self.assertEqual(self.db.next_update_offset(), 101)
+
+    def test_duplicate_start_update_is_not_processed_twice(self):
+        update = {
+            "update_id": 14,
+            "message": {
+                "text": "/start",
+                "chat": {"id": 40404, "type": "private"},
+                "from": {"id": 40404, "username": "fourth", "first_name": "Fourth"},
+            },
+        }
+        self.assertTrue(self.bot.process_update(update))
+        self.assertTrue(self.bot.process_update(update))
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertTrue(self.db.is_update_processed(14))
+
+    def activate_user(self, user_id: int, update_id: int):
+        self.bot.process_update({
+            "update_id": update_id,
+            "callback_query": {
+                "id": f"membership-{user_id}",
+                "data": "membership:check",
+                "from": {"id": user_id},
+                "message": {"chat": {"id": user_id, "type": "private"}},
+            },
+        })
+
+    def press_callback(self, user_id: int, update_id: int, data: str):
+        self.bot.process_update({
+            "update_id": update_id,
+            "callback_query": {
+                "id": f"callback-{update_id}",
+                "data": data,
+                "from": {"id": user_id},
+                "message": {"chat": {"id": user_id, "type": "private"}},
+            },
+        })
+
+    def send_private_text(self, user_id: int, update_id: int, text: str):
+        self.bot.process_update({
+            "update_id": update_id,
+            "message": {
+                "text": text,
+                "chat": {"id": user_id, "type": "private"},
+                "from": {"id": user_id, "username": f"user{user_id}"},
+            },
+        })
+
+    def test_member_can_search_and_add_symbol_to_private_watchlist(self):
+        self.activate_user(10101, 20)
+        self.bot.symbol_search = lambda query: [{
+            "ins_code": "ins-101",
+            "symbol": "فولاد",
+            "name": "فولاد مبارکه",
+            "flow": "بورس",
+        }]
+        self.press_callback(10101, 21, "symbols:search")
+        self.send_private_text(10101, 22, "فولاد")
+        self.assertEqual(self.db.get_user_state(10101, "pending_action"), "")
+        candidate = self.db.get_symbol_candidate(
+            user_id=10101, ins_code="ins-101", now=__import__("time").time()
+        )
+        self.assertEqual(candidate["symbol"], "فولاد")
+
+        self.press_callback(10101, 23, "symbol:add:ins-101")
+        self.assertEqual(
+            [x["symbol"] for x in self.db.get_user_symbols(10101)],
+            ["فولاد"],
+        )
+        self.assertTrue(any("به فهرست شخصی تو اضافه شد" in item[1] for item in self.api.messages))
+
+    def test_user_cannot_add_another_users_search_candidate(self):
+        self.activate_user(10101, 30)
+        self.activate_user(20202, 31)
+        self.bot.symbol_search = lambda query: [{
+            "ins_code": "ins-202",
+            "symbol": "خودرو",
+            "name": "ایران خودرو",
+            "flow": "بورس",
+        }]
+        self.press_callback(10101, 32, "symbols:search")
+        self.send_private_text(10101, 33, "خودرو")
+        self.press_callback(20202, 34, "symbol:add:ins-202")
+
+        self.assertEqual(self.db.get_user_symbols(20202), [])
+        self.assertEqual(self.db.get_user_symbols(10101), [])
+        self.assertTrue(any("منقضی شده" in item[1] for item in self.api.messages))
+
+    def test_unverified_user_cannot_open_symbol_search(self):
+        self.bot.process_update({
+            "update_id": 40,
+            "message": {
+                "text": "/start",
+                "chat": {"id": 30303, "type": "private"},
+                "from": {"id": 30303},
+            },
+        })
+        self.press_callback(30303, 41, "symbols:search")
+        self.assertNotEqual(
+            self.db.get_user_state(30303, "pending_action"),
+            "search_symbol",
+        )
+        self.assertFalse(self.db.get_user_symbols(30303))
+        self.assertTrue(any("ابتدا در کانال" in item[1] for item in self.api.messages))
+
+    def test_market_event_is_queued_only_for_users_subscribed_to_that_symbol(self):
+        for user_id in (11111, 22222, 33333):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=11111, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=22222, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=33333, ins_code="ins-b", symbol="خودرو")
+
+        inserted, queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="observer-1",
+            ins_code="ins-a",
+            symbol="فولاد",
+            title="پیام ناظر آزمایشی",
+            body="متن پیام",
+            published_at="۱۴۰۵/۱۰/۰۱",
+            published_epoch=time.time() + 10,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 2)
+        inserted_again, queued_again = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="observer-1",
+            ins_code="ins-a",
+            symbol="فولاد",
+            title="پیام ناظر آزمایشی",
+        )
+        self.assertFalse(inserted_again)
+        self.assertEqual(queued_again, 0)
+        pending = self.db.get_pending_deliveries(limit=20)
+        self.assertEqual({row["telegram_user_id"] for row in pending}, {11111, 22222})
+        self.assertNotIn(33333, {row["telegram_user_id"] for row in pending})
+
+    def test_codal_event_routes_to_all_users_with_same_normalized_symbol(self):
+        for user_id, code, symbol in (
+            (80808, "ins-codal-a", "وسكاب"),
+            (90909, "ins-codal-b", "وسکاب"),
+        ):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+            self.db.add_symbol(user_id=user_id, ins_code=code, symbol=symbol)
+        inserted, queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-normalized-symbol",
+            ins_code="ins-codal-a",
+            symbol="وسكاب",
+            title="اطلاعیه نماد مشترک",
+            published_epoch=time.time() + 10,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 2)
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(
+            {row["telegram_user_id"] for row in pending},
+            {80808, 90909},
+        )
+
+    def test_dispatch_sends_only_to_members_with_matching_symbol_subscription(self):
+        for user_id in (11111, 22222, 33333):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=11111, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=22222, ins_code="ins-a", symbol="فولاد")
+        self.db.add_symbol(user_id=33333, ins_code="ins-b", symbol="خودرو")
+        for user_id in (11111, 22222, 33333):
+            self.db.record_membership(
+                user_id=user_id,
+                channel_id="@required_channel",
+                member_status="member",
+                is_member=True,
+                valid_until=__import__("time").time() + 300,
+            )
+        self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-1",
+            ins_code="ins-a",
+            symbol="فولاد",
+            title="اطلاعیه آزمایشی",
+            published_at="۱۴۰۵/۱۰/۰۱",
+            url="https://www.codal.ir/example",
+            published_epoch=time.time() + 10,
+        )
+
+        summary = self.bot.dispatch_pending()
+        self.assertEqual(summary["sent"], 2)
+        self.assertEqual({row[0] for row in self.api.messages}, {11111, 22222})
+        with self.db.connect() as con:
+            status = con.execute(
+                "SELECT status,COUNT(*) AS count FROM user_bot_deliveries GROUP BY status"
+            ).fetchall()
+        self.assertEqual({row["status"]: row["count"] for row in status}, {"sent": 2})
+
+    def test_dispatch_skips_delivery_when_channel_membership_is_not_valid(self):
+        self.api.member = {"status": "left"}
+        self.db.upsert_user(user_id=44444, chat_id=44444)
+        self.db.add_symbol(user_id=44444, ins_code="ins-c", symbol="شستا")
+        self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="observer-left",
+            ins_code="ins-c",
+            symbol="شستا",
+            title="پیام برای عضو خارج‌شده",
+            published_epoch=time.time() + 10,
+        )
+        summary = self.bot.dispatch_pending()
+        self.assertEqual(summary["skipped"], 1)
+        self.assertEqual(self.api.messages, [])
+        with self.db.connect() as con:
+            status = con.execute("SELECT status FROM user_bot_deliveries").fetchone()["status"]
+        self.assertEqual(status, "skipped")
+
+    def test_dispatch_retries_rate_limited_telegram_delivery(self):
+        self.db.upsert_user(user_id=55555, chat_id=55555)
+        self.db.add_symbol(user_id=55555, ins_code="ins-d", symbol="نماد")
+        self.db.record_membership(
+            user_id=55555,
+            channel_id="@required_channel",
+            member_status="member",
+            is_member=True,
+            valid_until=__import__("time").time() + 300,
+        )
+        self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-429",
+            ins_code="ins-d",
+            symbol="نماد",
+            title="تست محدودیت نرخ",
+            published_epoch=time.time() + 10,
+        )
+        self.api.send_error = TelegramAPIError(429, "Too Many Requests", retry_after=15)
+        summary = self.bot.dispatch_pending()
+        self.assertEqual(summary["retrying"], 1)
+        with self.db.connect() as con:
+            row = con.execute("SELECT status,attempts,next_attempt FROM user_bot_deliveries").fetchone()
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["attempts"], 1)
+        self.assertGreaterEqual(row["next_attempt"], __import__("time").time() + 14)
+
+    def test_tsetmc_collector_baselines_then_enqueues_only_new_messages(self):
+        self.db.upsert_user(user_id=66666, chat_id=66666)
+        self.db.add_symbol(user_id=66666, ins_code="ins-tse", symbol="فولاد")
+        session = FakeMarketSession()
+        first_time = future_market_time(90)
+        second_time = first_time + timedelta(seconds=10)
+        session.tsetmc_messages = [{
+            "tseMsgIdn": "tse-1",
+            "dEven": first_time.strftime("%Y%m%d"),
+            "hEven": first_time.strftime("%H%M%S"),
+            "tseTitle": "پیام قبلی",
+            "tseDesc": "متن",
+        }]
+        collector = UserMarketCollector(self.db, session=session, tsetmc_pause_seconds=0)
+        baseline = collector.poll_tsetmc_symbol({"ins_code": "ins-tse", "symbol": "فولاد"})
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["deliveries_queued"], 0)
+
+        session.tsetmc_messages.append({
+            "tseMsgIdn": "tse-2",
+            "dEven": second_time.strftime("%Y%m%d"),
+            "hEven": second_time.strftime("%H%M%S"),
+            "tseTitle": "پیام جدید",
+            "tseDesc": "متن جدید",
+        })
+        result = collector.poll_tsetmc_symbol({"ins_code": "ins-tse", "symbol": "فولاد"})
+        self.assertEqual(result["new_messages"], 1)
+        self.assertEqual(result["deliveries_queued"], 1)
+        self.assertEqual(self.db.get_pending_deliveries()[0]["title"], "پیام جدید")
+
+    def test_codal_collector_baselines_then_enqueues_new_report(self):
+        self.db.upsert_user(user_id=77777, chat_id=77777)
+        self.db.add_symbol(user_id=77777, ins_code="ins-codal", symbol="فولاد")
+        session = FakeMarketSession()
+        first_time = future_market_time(90)
+        second_time = first_time + timedelta(seconds=10)
+        session.codal_reports = [{
+            "TracingNo": "codal-old",
+            "Symbol": "فولاد",
+            "Title": "گزارش قبلی",
+            "PublishDateTime": jalali_market_time(first_time),
+            "CompanyName": "شرکت آزمایشی",
+            "Url": "/Reports/old",
+        }]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        baseline = collector.poll_codal_symbol({"ins_code": "ins-codal", "symbol": "فولاد"})
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["deliveries_queued"], 0)
+
+        session.codal_reports.append({
+            "TracingNo": "codal-new",
+            "Symbol": "فولاد",
+            "Title": "گزارش جدید",
+            "PublishDateTime": jalali_market_time(second_time),
+            "CompanyName": "شرکت آزمایشی",
+            "Url": "/Reports/new",
+        })
+        result = collector.poll_codal_symbol({"ins_code": "ins-codal", "symbol": "فولاد"})
+        self.assertEqual(result["new_reports"], 1)
+        self.assertEqual(result["deliveries_queued"], 1)
+        pending = self.db.get_pending_deliveries()
+        self.assertEqual(pending[0]["title"], "گزارش جدید")
+        self.assertTrue(pending[0]["url"].startswith("https://www.codal.ir/"))
+
+    def test_codal_collector_paginates_through_a_burst_until_seen_boundary(self):
+        self.db.upsert_user(user_id=78787, chat_id=78787)
+        self.db.add_symbol(user_id=78787, ins_code="ins-codal-pages", symbol="فولاد")
+        session = FakeMarketSession()
+        baseline_time = future_market_time(30)
+        baseline_reports = [
+            {
+                "TracingNo": f"codal-old-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش قبلی {index}",
+                "PublishDateTime": jalali_market_time(baseline_time),
+                "Url": f"/Reports/old-{index}",
+            }
+            for index in range(20)
+        ]
+        session.codal_reports = baseline_reports
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        baseline = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-pages", "symbol": "فولاد"}
+        )
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["pages_read"], 1)
+        self.assertEqual(baseline["deliveries_queued"], 0)
+
+        burst_time = future_market_time(45)
+        new_reports = [
+            {
+                "TracingNo": f"codal-new-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش تازه {index}",
+                "PublishDateTime": jalali_market_time(burst_time),
+                "Url": f"/Reports/new-{index}",
+            }
+            for index in range(25)
+        ]
+        session.codal_reports = new_reports + baseline_reports
+
+        result = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-pages", "symbol": "فولاد"}
+        )
+        self.assertEqual(result["pages_read"], 2)
+        self.assertFalse(result["pagination_truncated"])
+        self.assertEqual(result["new_reports"], 25)
+        self.assertEqual(result["deliveries_queued"], 25)
+        pending = self.db.get_pending_deliveries(limit=100)
+        self.assertEqual(len(pending), 25)
+        self.assertTrue(all(row["title"].startswith("گزارش تازه") for row in pending))
+
+    def test_codal_collector_stops_at_ten_page_safety_cap(self):
+        self.db.upsert_user(user_id=79797, chat_id=79797)
+        self.db.add_symbol(user_id=79797, ins_code="ins-codal-cap", symbol="فولاد")
+        session = FakeMarketSession()
+        report_time = future_market_time(45)
+        session.codal_reports = [
+            {
+                "TracingNo": f"codal-cap-{index}",
+                "Symbol": "فولاد",
+                "Title": f"اطلاعیه {index}",
+                "PublishDateTime": jalali_market_time(report_time),
+                "Url": f"/Reports/cap-{index}",
+            }
+            for index in range(205)
+        ]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        result = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-cap", "symbol": "فولاد"}
+        )
+        self.assertTrue(result["baseline"])
+        self.assertEqual(result["pages_read"], 10)
+        self.assertTrue(result["pagination_truncated"])
+        self.assertTrue(result["backfill_pending"])
+        self.assertTrue(result["baseline_backfill"])
+        self.assertEqual(result["deliveries_queued"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        # The next cycle resumes page 11, marks the remaining initial records
+        # as baseline, and must not emit the unscanned archive as new alerts.
+        resumed = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-cap", "symbol": "فولاد"}
+        )
+        self.assertFalse(resumed["baseline"])
+        self.assertFalse(resumed["backfill_pending"])
+        self.assertFalse(resumed["baseline_backfill"])
+        self.assertEqual(resumed["deliveries_queued"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        # A genuinely new publication after baseline completion is delivered.
+        session.codal_reports.insert(0, {
+            "TracingNo": "codal-cap-after-baseline",
+            "Symbol": "فولاد",
+            "Title": "اطلاعیه تازه پس از baseline",
+            "PublishDateTime": jalali_market_time(future_market_time(60)),
+            "Url": "/Reports/cap-after-baseline",
+        })
+        fresh = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-cap", "symbol": "فولاد"}
+        )
+        self.assertEqual(fresh["new_reports"], 1)
+        self.assertEqual(fresh["deliveries_queued"], 1)
+        self.assertEqual(
+            self.db.get_pending_deliveries()[0]["title"],
+            "اطلاعیه تازه پس از baseline",
+        )
+
+    def test_codal_collector_resumes_truncated_burst_on_next_cycle_without_skipping(self):
+        self.db.upsert_user(user_id=81818, chat_id=81818)
+        self.db.add_symbol(user_id=81818, ins_code="ins-codal-resume", symbol="فولاد")
+        session = FakeMarketSession()
+        baseline_time = future_market_time(20)
+        baseline_reports = [
+            {
+                "TracingNo": f"codal-resume-old-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش پایه {index}",
+                "PublishDateTime": jalali_market_time(baseline_time),
+                "Url": f"/Reports/resume-old-{index}",
+            }
+            for index in range(20)
+        ]
+        session.codal_reports = baseline_reports
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-resume", "symbol": "فولاد"}
+        )
+
+        burst_time = future_market_time(45)
+        burst_reports = [
+            {
+                "TracingNo": f"codal-resume-new-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش تازه {index}",
+                "PublishDateTime": jalali_market_time(burst_time),
+                "Url": f"/Reports/resume-new-{index}",
+            }
+            for index in range(205)
+        ]
+        session.codal_reports = burst_reports + baseline_reports
+        first = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-resume", "symbol": "فولاد"}
+        )
+        self.assertEqual(first["pages_read"], 10)
+        self.assertTrue(first["pagination_truncated"])
+        self.assertEqual(first["new_reports"], 200)
+        self.assertEqual(first["deliveries_queued"], 200)
+
+        second = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-resume", "symbol": "فولاد"}
+        )
+        self.assertEqual(second["pages_read"], 3)
+        self.assertFalse(second["backfill_pending"])
+        self.assertEqual(second["new_reports"], 5)
+        self.assertEqual(second["deliveries_queued"], 5)
+        with self.db.connect() as con:
+            pending_count = con.execute(
+                "SELECT COUNT(*) FROM user_bot_deliveries WHERE status='pending'"
+            ).fetchone()[0]
+        self.assertEqual(pending_count, 205)
+        # Delivery fetch deliberately caps each batch at 200 rows.
+        pending_batch = self.db.get_pending_deliveries(limit=250)
+        self.assertEqual(len(pending_batch), 200)
+
+    def test_event_published_before_symbol_subscription_is_never_queued(self):
+        self.db.upsert_user(user_id=12121, chat_id=12121)
+        self.db.add_symbol(user_id=12121, ins_code="ins-late", symbol="فولاد")
+        inserted, queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="old-before-subscription",
+            ins_code="ins-late",
+            symbol="فولاد",
+            title="گزارش قدیمی",
+            published_epoch=time.time() - 60,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+    def test_old_pending_delivery_is_suppressed_during_expiry_sweep(self):
+        self.db.upsert_user(user_id=13131, chat_id=13131)
+        self.db.add_symbol(user_id=13131, ins_code="ins-old", symbol="نماد")
+        now = time.time()
+        with self.db.connect() as con:
+            cur = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,published_at,url,published_epoch,created_at)
+                   VALUES('tsetmc','old-queued','ins-old','نماد','قدیمی','','',?,?)""",
+                (now - 4 * 24 * 3600, datetime.now(timezone.utc).isoformat()),
+            )
+            con.execute(
+                """INSERT INTO user_bot_deliveries
+                   (message_id,telegram_user_id,status,eligible_after)
+                   VALUES(?,13131,'pending',?)""",
+                (cur.lastrowid, now - 5 * 24 * 3600),
+            )
+        suppressed = self.db.expire_stale_deliveries(now=now)
+        self.assertEqual(suppressed, 1)
+        with self.db.connect() as con:
+            status = con.execute(
+                "SELECT status FROM user_bot_deliveries"
+            ).fetchone()["status"]
+        self.assertEqual(status, "skipped")
+        self.assertEqual(self.db.get_pending_deliveries(now=now), [])
+
+    def test_legacy_pending_queue_is_marked_skipped_during_schema_migration(self):
+        import sqlite3
+        legacy_path = self.root / "legacy-user-bot.sqlite3"
+        with sqlite3.connect(legacy_path) as con:
+            con.execute(
+                """CREATE TABLE user_bot_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    ins_code TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    published_at TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(source, external_id)
+                )"""
+            )
+            con.execute(
+                """CREATE TABLE user_bot_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id INTEGER NOT NULL,
+                    telegram_user_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    sent_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE(message_id, telegram_user_id)
+                )"""
+            )
+            cur = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','legacy-1','ins-legacy','نماد','گزارش قدیمی',?)""",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+            con.execute(
+                """INSERT INTO user_bot_deliveries(message_id,telegram_user_id,status)
+                   VALUES(900,99999,'pending')"""
+            )
+            con.execute(
+                """UPDATE user_bot_deliveries SET message_id=? WHERE telegram_user_id=99999""",
+                (cur.lastrowid,),
+            )
+
+        legacy_db = UserBotDatabase(legacy_path)
+        legacy_db.initialize()
+        with legacy_db.connect() as con:
+            row = con.execute(
+                """SELECT d.status,d.eligible_after,m.published_epoch
+                   FROM user_bot_deliveries d
+                   JOIN user_bot_messages m ON m.id=d.message_id"""
+            ).fetchone()
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["eligible_after"], 0)
+        self.assertIsNone(row["published_epoch"])
+
+    def test_enqueue_without_a_trustworthy_publication_time_fails_closed(self):
+        self.db.upsert_user(user_id=14141, chat_id=14141)
+        self.db.add_symbol(user_id=14141, ins_code="ins-untimed", symbol="نماد")
+        inserted, queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="untimed-event",
+            ins_code="ins-untimed",
+            symbol="نماد",
+            title="زمان نامشخص",
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+    def test_environment_configuration_requires_https_tme_join_url(self):
+        with patch.dict("os.environ", {
+            "USER_BOT_TOKEN": "123456:TEST_TOKEN",
+            "USER_BOT_REQUIRED_CHANNEL": "@required_channel",
+            "USER_BOT_JOIN_URL": "http://t.me/required_channel",
+            "USER_BOT_DB_PATH": str(self.user_db_path),
+        }, clear=False):
+            with self.assertRaises(RuntimeError):
+                BotConfig.from_env()
+
+
+    def test_tsetmc_dates_accept_gregorian_api_and_jalali_values_but_display_shamsi(self):
+        import jdatetime
+
+        jalali = jdatetime.date(1404, 1, 1)
+        gregorian = jalali.togregorian()
+        raw_time = "123456"
+
+        # Current TSETMC CDN API uses Gregorian dEven.
+        gregorian_message = {
+            "dEven": gregorian.strftime("%Y%m%d"),
+            "hEven": raw_time,
+        }
+        self.assertEqual(parse_tsetmc_date(gregorian_message), gregorian)
+        self.assertEqual(
+            jalali_datetime_text(parse_tsetmc_date(gregorian_message), "12:34:56"),
+            "۱۴۰۴/۰۱/۰۱ ۱۲:۳۴:۵۶",
+        )
+
+        # Also accept Persian/Jalali dEven values from any Persian-facing feed.
+        jalali_message = {
+            "dEven": "۱۴۰۴/۰۱/۰۱",
+            "hEven": raw_time,
+        }
+        self.assertEqual(parse_tsetmc_date(jalali_message), gregorian)
+
+        expected_epoch = datetime(
+            gregorian.year, gregorian.month, gregorian.day,
+            12, 34, 56, tzinfo=TEHRAN_TZ,
+        ).timestamp()
+        self.assertAlmostEqual(
+            tsetmc_published_epoch(jalali_message),
+            expected_epoch,
+            places=3,
+        )
+        self.assertIsNone(parse_tsetmc_date({"dEven": "۱۶۵۰/۰۱/۰۱"}))
+
+    def test_codal_jalali_publication_date_converts_to_correct_tehran_epoch(self):
+        import jdatetime
+
+        jalali = jdatetime.date(1404, 1, 1)
+        gregorian = jalali.togregorian()
+        report = {"PublishDateTime": "۱۴۰۴/۰۱/۰۱ ۱۲:۳۴:۵۶"}
+
+        self.assertEqual(codal_date(report), gregorian)
+        self.assertEqual(codal_datetime_text(report), "۱۴۰۴/۰۱/۰۱ ۱۲:۳۴:۵۶")
+
+        expected_epoch = datetime(
+            gregorian.year, gregorian.month, gregorian.day,
+            12, 34, 56, tzinfo=TEHRAN_TZ,
+        ).timestamp()
+        self.assertAlmostEqual(
+            codal_published_epoch(report),
+            expected_epoch,
+            places=3,
+        )
+
+    def test_years_old_jalali_codal_archive_is_never_queued(self):
+        old_report = {"PublishDateTime": "۱۳۹۸/۰۱/۰۱ ۱۰:۰۰:۰۰"}
+        old_epoch = codal_published_epoch(old_report)
+
+        self.assertIsNotNone(old_epoch)
+        self.assertLess(old_epoch, time.time() - 72 * 60 * 60)
+
+        self.db.upsert_user(user_id=15151, chat_id=15151)
+        self.db.add_symbol(user_id=15151, ins_code="ins-old-codal", symbol="نماد")
+        inserted, queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="old-jalali-archive-1398",
+            ins_code="ins-old-codal",
+            symbol="نماد",
+            title="آرشیو قدیمی کدال",
+            published_at="۱۳۹۸/۰۱/۰۱ ۱۰:۰۰:۰۰",
+            published_epoch=old_epoch,
+        )
+
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

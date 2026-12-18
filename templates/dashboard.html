@@ -15,10 +15,15 @@
         <h1>دیده‌بان بورس ایران</h1>
         <p class="muted">پایش پیام ناظر TSETMC و اطلاعیه‌های کدال</p>
       </div>
-      <form method="post" action="{{ url_for('panel.logout') }}">
-        <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="ghost" type="submit">خروج</button>
-      </form>
+      <div class="topbar-actions">
+        <a class="ghost nav-link" href="{{ url_for('panel.user_bot_settings') }}">تنظیمات ربات کاربران</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.full_backup_page') }}">بک‌آپ کامل</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.user_bot_users') }}">کاربران ربات و واچ‌لیست‌ها</a>
+        <form method="post" action="{{ url_for('panel.logout') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="ghost" type="submit">خروج</button>
+        </form>
+      </div>
     </header>
 
     {% with messages = get_flashed_messages(with_categories=true) %}

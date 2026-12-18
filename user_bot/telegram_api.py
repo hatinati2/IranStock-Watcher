@@ -1,0 +1,94 @@
+"""Small Telegram Bot API client; never logs the bot token or request URL."""
+from __future__ import annotations
+
+import requests
+
+
+class TelegramAPIError(RuntimeError):
+    def __init__(
+        self,
+        error_code: int | None,
+        description: str,
+        *,
+        retry_after: int | None = None,
+    ):
+        super().__init__(description)
+        self.error_code = error_code
+        self.description = description
+        self.retry_after = retry_after
+
+
+class TelegramBotAPI:
+    def __init__(self, token: str, *, session=None, timeout: tuple[float, float] = (10, 35), proxy_url: str | None = None):
+        token = (token or "").strip()
+        if not token or ":" not in token:
+            raise ValueError("A valid Telegram bot token is required.")
+        self._token = token
+        self._session = session or requests.Session()
+        # Do not silently inherit ambient proxy variables from another service.
+        self._session.trust_env = False
+        self._proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        self._timeout = timeout
+
+    def call(self, method: str, payload: dict | None = None):
+        request_options = {
+            "json": payload or {},
+            "timeout": self._timeout,
+        }
+        if self._proxies:
+            request_options["proxies"] = self._proxies
+        response = self._session.post(
+            f"https://api.telegram.org/bot{self._token}/{method}",
+            **request_options,
+        )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise TelegramAPIError(response.status_code, "Telegram returned a non-JSON response.") from exc
+        if not isinstance(body, dict) or not body.get("ok"):
+            error_code = body.get("error_code") if isinstance(body, dict) else response.status_code
+            description = body.get("description", "Telegram API request failed.") if isinstance(body, dict) else "Telegram API request failed."
+            parameters = body.get("parameters") if isinstance(body, dict) else {}
+            retry_after = (parameters or {}).get("retry_after")
+            try:
+                retry_after = int(retry_after) if retry_after is not None else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise TelegramAPIError(error_code, str(description)[:300], retry_after=retry_after)
+        return body.get("result")
+
+    def close(self):
+        close = getattr(self._session, "close", None)
+        if callable(close):
+            close()
+
+    def get_me(self):
+        return self.call("getMe")
+
+    def get_updates(self, *, offset: int, timeout: int = 25):
+        return self.call(
+            "getUpdates",
+            {
+                "offset": int(offset),
+                "timeout": int(timeout),
+                "allowed_updates": ["message", "callback_query"],
+            },
+        )
+
+    def send_message(self, chat_id: int, text: str, reply_markup: dict | None = None):
+        payload = {"chat_id": int(chat_id), "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self.call("sendMessage", payload)
+
+    def get_chat_member(self, chat_id: str, user_id: int):
+        return self.call(
+            "getChatMember",
+            {"chat_id": str(chat_id), "user_id": int(user_id)},
+        )
+
+    def answer_callback_query(self, callback_query_id: str, text: str = ""):
+        payload = {"callback_query_id": str(callback_query_id)}
+        if text:
+            payload["text"] = text[:180]
+        return self.call("answerCallbackQuery", payload)

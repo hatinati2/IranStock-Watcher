@@ -2,16 +2,27 @@
 set -Eeuo pipefail
 
 REPO_URL="https://github.com/hatinati2/IranStock-Watcher.git"
+INSTALL_BRANCH="${INSTALL_BRANCH:-main}"
 ROOT_DIR="/opt/iranstock-watcher"
 APP_DIR="$ROOT_DIR/app"
 DATA_DIR="$ROOT_DIR/data"
 SERVICE_NAME="iranstock-watcher"
+USER_BOT_SERVICE_NAME="iranstock-userbot.service"
+USER_BOT_WAS_ACTIVE=0
 SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME.service"
 ENV_FILE="/etc/iranstock-watcher.env"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "این نصب‌کننده باید با دسترسی root اجرا شود."
   echo "اجرا: sudo ./install.sh"
+  exit 1
+fi
+
+# Never run the fresh installer over an existing installation. This prevents
+# accidental replacement of the panel EnvironmentFile and login credentials.
+if [[ -e "$APP_DIR/.git" || -e "$ENV_FILE" || -e "$DATA_DIR/iranstock.db" ]]; then
+  echo "نصب موجود شناسایی شد؛ برای ارتقای سرور فعلی از update.sh استفاده کن."
+  echo "install.sh فقط برای نصب تازه است و برای جلوگیری از بازنویسی تنظیمات متوقف شد."
   exit 1
 fi
 
@@ -22,6 +33,10 @@ if [[ ! -r /dev/tty ]]; then
   exit 1
 fi
 exec 3<>/dev/tty
+
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$USER_BOT_SERVICE_NAME"; then
+  USER_BOT_WAS_ACTIVE=1
+fi
 
 echo
 echo "=========================================="
@@ -69,32 +84,29 @@ echo
 echo "نصب پیش‌نیازهای سیستم..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y python3 python3-venv python3-pip git curl ca-certificates tar
+apt-get install -y python3 python3-venv python3-pip git curl ca-certificates tar sudo polkitd
 
 if ! id iranstock >/dev/null 2>&1; then
   useradd --system --home "$ROOT_DIR" --shell /usr/sbin/nologin iranstock
 fi
 
 mkdir -p "$ROOT_DIR" "$DATA_DIR"
-if [[ -d "$APP_DIR/.git" ]]; then
-  git -C "$APP_DIR" pull --ff-only
-else
-  if [[ -e "$APP_DIR" ]]; then
-    mv "$APP_DIR" "${APP_DIR}.backup.$(date +%Y%m%d%H%M%S)"
-  fi
-  git clone --depth 1 "$REPO_URL" "$APP_DIR"
+if [[ -e "$APP_DIR" ]]; then
+  mv "$APP_DIR" "${APP_DIR}.backup.$(date +%Y%m%d%H%M%S)"
 fi
+git clone --depth 1 --branch "$INSTALL_BRANCH" --single-branch "$REPO_URL" "$APP_DIR"
 
 python3 -m venv "$ROOT_DIR/venv"
-"$ROOT_DIR/venv/bin/pip" install --upgrade pip wheel
-"$ROOT_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+chown -R iranstock:iranstock "$ROOT_DIR/venv"
+runuser -u iranstock -- "$ROOT_DIR/venv/bin/pip" install --upgrade pip wheel
+runuser -u iranstock -- "$ROOT_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt"
 
+umask 077
 export APP_PORT PANEL_PATH ADMIN_USER ADMIN_PASSWORD DATA_DIR
-"$ROOT_DIR/venv/bin/python" - "$ENV_FILE" <<'PY'
-import os, secrets, sys
+runuser --preserve-environment -u iranstock -- "$ROOT_DIR/venv/bin/python" - <<'PY' > "$ENV_FILE"
+import os, secrets
 from werkzeug.security import generate_password_hash
 
-out = sys.argv[1]
 password = os.environ.pop("ADMIN_PASSWORD")
 values = {
     "APP_PORT": os.environ["APP_PORT"],
@@ -106,11 +118,58 @@ values = {
     "DB_PATH": os.path.join(os.environ["DATA_DIR"], "iranstock.db"),
     "TZ": "Asia/Tehran",
 }
-with open(out, "w", encoding="utf-8") as f:
-    for key, value in values.items():
-        f.write(f'{key}="{value}"\n')
+for key, value in values.items():
+    print(f'{key}="{value}"')
 PY
+chown root:root "$ENV_FILE"
+chmod 0600 "$ENV_FILE"
 unset ADMIN_PASSWORD
+
+# Install the isolated user-bot unit, fixed root-owned unit-file helpers,
+# and a Polkit rule scoped to the iranstock account and these exact units.
+SYSTEMCTL_BIN="$(command -v systemctl)"
+VISUDO_BIN="$(command -v visudo)"
+USER_BOT_UNIT_TARGET="/etc/systemd/system/$USER_BOT_SERVICE_NAME"
+USER_BOT_SUDOERS_TARGET="/etc/sudoers.d/iranstock-userbot"
+POLKIT_RULE_TARGET="/etc/polkit-1/rules.d/50-iranstock-userbot.rules"
+
+install -o root -g root -m 0644 "$APP_DIR/deploy/iranstock-userbot.service" "$USER_BOT_UNIT_TARGET"
+for HELPER_UNIT in iranstock-userbot-enable.service iranstock-userbot-disable.service; do
+  HELPER_TMP="$(mktemp)"
+  sed "s|/usr/bin/systemctl|$SYSTEMCTL_BIN|g" "$APP_DIR/deploy/$HELPER_UNIT" > "$HELPER_TMP"
+  install -o root -g root -m 0644 "$HELPER_TMP" "/etc/systemd/system/$HELPER_UNIT"
+  rm -f "$HELPER_TMP"
+done
+install -d -o root -g root -m 0755 /etc/polkit-1/rules.d
+install -o root -g root -m 0644 "$APP_DIR/deploy/50-iranstock-userbot.rules" "$POLKIT_RULE_TARGET"
+
+# Sudo is retained only for the updater's restart of the main panel unit.
+# The web process itself controls the isolated user bot through Polkit.
+install -d -o root -g root -m 0750 /etc/sudoers.d
+USER_BOT_SUDOERS_TMP="$(mktemp /etc/sudoers.d/.iranstock-userbot.XXXXXX)"
+printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service\n' "$SYSTEMCTL_BIN" > "$USER_BOT_SUDOERS_TMP"
+chmod 0440 "$USER_BOT_SUDOERS_TMP"
+if ! "$VISUDO_BIN" -cf "$USER_BOT_SUDOERS_TMP"; then
+  rm -f "$USER_BOT_SUDOERS_TMP"
+  echo "اعتبارسنجی فایل sudoers ناموفق بود."
+  exit 1
+fi
+install -o root -g root -m 0440 "$USER_BOT_SUDOERS_TMP" "$USER_BOT_SUDOERS_TARGET"
+rm -f "$USER_BOT_SUDOERS_TMP"
+
+# Copy legacy credentials forward without deleting the original file.
+if [[ ! -e "$DATA_DIR/user-bot.env" && -f /etc/iranstock-userbot.env ]]; then
+  install -o iranstock -g iranstock -m 0600 /etc/iranstock-userbot.env "$DATA_DIR/user-bot.env"
+fi
+if [[ -e "$DATA_DIR/user-bot.env" ]]; then
+  if [[ -L "$DATA_DIR/user-bot.env" ]]; then
+    echo "فایل تنظیمات ربات نباید پیوند نمادین باشد."
+    exit 1
+  fi
+  chown iranstock:iranstock "$DATA_DIR/user-bot.env"
+  chmod 0600 "$DATA_DIR/user-bot.env"
+fi
+systemctl daemon-reload
 
 install -m 0644 "$APP_DIR/deploy/iranstock-watcher.service" "$SERVICE_FILE"
 chown -R iranstock:iranstock "$ROOT_DIR"

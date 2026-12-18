@@ -1,0 +1,13 @@
+[Unit]
+Description=Disable IranStock Watcher User Telegram Bot at boot (fixed helper)
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/systemctl disable iranstock-userbot.service
+NoNewPrivileges=true
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/systemd/system

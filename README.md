@@ -20,6 +20,14 @@
 curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/main/install.sh | sudo bash
 ```
 
+اگر قابلیت ربات مستقل کاربران هنوز در شاخه اصلی ادغام نشده و می‌خواهی نسخه آزمایشی آن را روی یک **سرور تازه** نصب کنی، شاخه را صریحاً تعیین کن:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/feature/user-telegram-bot/install.sh | sudo env INSTALL_BRANCH=feature/user-telegram-bot bash
+```
+
+پس از ادغام Pull Request، دستور نصب معمولی بالا از شاخه `main` استفاده می‌کند. برای ارتقای سروری که از قبل نصب شده است، هرگز `install.sh` را اجرا نکن؛ از `update.sh` و راهنمای مهاجرت ربات مستقل استفاده کن.
+
 ## نصب مرحله‌ای (روش جایگزین)
 
 ```bash
@@ -55,8 +63,7 @@ sudo bash /opt/iranstock-watcher/app/install_xray.sh
 برای دریافت آخرین نسخه از شاخه اصلی و راه‌اندازی مجدد پنل:
 
 ```bash
-sudo -u iranstock git -C /opt/iranstock-watcher/app pull --ff-only origin main
-sudo systemctl restart iranstock-watcher
+sudo -u iranstock bash /opt/iranstock-watcher/app/update.sh
 ```
 
 
@@ -181,8 +188,7 @@ curl -sS -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:4030/my-private-
 فرمان به‌روزرسانی امن پروژه:
 
 ```bash
-sudo -u iranstock git -C /opt/iranstock-watcher/app pull --ff-only origin main
-sudo systemctl restart iranstock-watcher
+sudo -u iranstock bash /opt/iranstock-watcher/app/update.sh
 sudo systemctl status iranstock-watcher --no-pager --full
 ```
 
@@ -196,3 +202,12 @@ sudo systemctl status iranstock-watcher --no-pager --full
 
 ### تفکیک مقصدهای تلگرام
 در تنظیمات تلگرام می‌توان دو کانال جدا تعیین کرد: کانال پیام‌های ناظر TSETMC و کانال اطلاعیه‌های کدال. چت شخصی، در صورت واردشدن Chat ID، هر دو نوع پیام را دریافت می‌کند. در نصب‌های قدیمی، کانال مشترک قبلی تا زمان تعیین کانال‌های اختصاصی به‌عنوان مقصد پیش‌فرض حفظ می‌شود.
+
+
+## ربات مستقل کاربران تلگرام
+
+پس از دریافت نسخه‌ای که شامل این قابلیت است، تنظیم توکن جدید، شناسه و لینک کانال اجباری و فاصله Collectorها از مسیر «تنظیمات ربات کاربران» در پنل انجام می‌شود. نصب‌کننده واحد جداگانه `iranstock-userbot.service` را ثبت می‌کند اما آن را خودکار فعال یا شروع نمی‌کند. راه‌اندازی، توقف و فعال‌سازی شروع خودکار فقط از بخش مدیریت ربات و پس از ذخیره پیکربندی انجام می‌شود.
+
+راهنمای مدیر: [docs/fa/USER-BOT-ADMIN.md](docs/fa/USER-BOT-ADMIN.md)
+
+به‌روزرسانی از مسیر `update.sh` انجام می‌شود. اسکریپت وضعیت فعال‌بودن هر دو سرویس را پیش از دریافت کد ثبت می‌کند و فقط سرویسی را restart می‌کند که پیش از به‌روزرسانی فعال بوده است؛ دیتابیس‌ها و فایل تنظیمات خصوصی ربات را جایگزین یا حذف نمی‌کند.

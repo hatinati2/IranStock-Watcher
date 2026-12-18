@@ -1,0 +1,13 @@
+[Unit]
+Description=Enable IranStock Watcher User Telegram Bot at boot (fixed helper)
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/systemctl enable iranstock-userbot.service
+NoNewPrivileges=true
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/systemd/system

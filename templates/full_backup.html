@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>بک‌آپ کامل و بازیابی | دیده‌بان بورس ایران</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">IRAN STOCK WATCHER · DISASTER RECOVERY</div>
+        <h1>بک‌آپ کامل و بازیابی سرور</h1>
+        <p class="muted">نسخهٔ کامل ZIP از دیتابیس‌ها، تنظیمات، ربات‌ها و سوابق پنل</p>
+      </div>
+      <div class="topbar-actions">
+        <a class="ghost nav-link" href="{{ url_for('panel.dashboard') }}">داشبورد اصلی</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.user_bot_settings') }}">تنظیمات ربات کاربران</a>
+      </div>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="flash {{ category }}"><pre class="backup-flash">{{ message }}</pre></div>
+      {% endfor %}
+    {% endwith %}
+
+    {% if apply_command %}
+    <section class="panel">
+      <div class="config-panel-heading"><h2>فرمان نهایی اعمال بازیابی</h2></div>
+      <div class="panel-body">
+        <p class="flash warning">فایل‌های بازیابی اعتبارسنجی شده و آماده‌اند؛ دیتابیس زنده هنوز تغییر نکرده است. فقط پس از بررسی مسیرها، این فرمان را در SSH و با root اجرا کن.</p>
+        <pre class="code-block" dir="ltr" style="white-space:pre-wrap;overflow-wrap:anywhere">{{ apply_command }}</pre>
+        {% if pre_restore_path %}
+          <p class="note">نسخهٔ ZIP وضعیت قبلی مقصد (بدون رمزگذاری):</p>
+          <code dir="ltr">{{ pre_restore_path }}</code>
+        {% endif %}
+        <p class="note">این فرمان فقط پنل مدیر را متوقف و دوباره راه‌اندازی می‌کند. ربات کاربران start یا enable نمی‌شود. پس از اجرای موفق، فایل‌های staging پاک می‌شوند و این فرمان از صفحه حذف خواهد شد.</p>
+      </div>
+    </section>
+    {% endif %}
+
+    <div class="user-bot-config-layout">
+      <main class="main-column">
+        <section class="panel">
+          <div class="config-panel-heading"><h2>ساخت بک‌آپ کامل</h2></div>
+          <div class="panel-body">
+            <p>فایل خروجی یک ZIP معمولی و بدون رمزگذاری است و شامل این اطلاعات می‌شود:</p>
+            <ul>
+              <li>دیتابیس مدیر: توکن ربات مدیر، چت شخصی، شناسه و آدرس کانال‌ها، تنظیمات و پراکسی.</li>
+              <li>دیتابیس ربات کاربران: تمام کاربران، واچ‌لیست‌های مستقل، تاریخچهٔ پیام‌ها، صف و وضعیت تحویل‌ها و لاگ‌ها.</li>
+              <li>فایل تنظیمات ربات کاربران: توکن مستقل، کانال اجباری، لینک عضویت و تنظیمات اجرایی.</li>
+              <li>نام کاربری مدیر، هش رمز ورود، متغیر نشست و مسیر پنل برای بازیابی ورود قبلی.</li>
+            </ul>
+            <p class="flash warning">این ZIP رمزگذاری نشده و شامل توکن‌های تلگرام و تنظیمات ورود است. هر کسی به فایل دسترسی داشته باشد می‌تواند این اطلاعات را بخواند؛ آن را فقط در محل شخصی و امن نگه دار و در اختیار دیگران قرار نده.</p>
+            <a class="primary full" href="{{ url_for('panel.full_backup_download') }}">دانلود بک‌آپ کامل ZIP</a>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="config-panel-heading"><h2>بازیابی کامل روی همین سرور یا سرور جدید</h2></div>
+          <div class="panel-body">
+            <p>فایل ZIP بک‌آپ کامل با پسوند <code>.zip</code> را انتخاب کن؛ هیچ رمز جداگانه‌ای لازم نیست.</p>
+            <form method="post" action="{{ url_for('panel.full_backup_restore') }}" enctype="multipart/form-data" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label for="full-backup-file">انتخاب فایل بک‌آپ کامل</label>
+              <input id="full-backup-file" name="backup_file" type="file" accept=".zip,application/zip" required>
+              <button class="danger full" type="submit">آماده‌سازی بازیابی کامل از فایل</button>
+            </form>
+            <p class="note config-security-note">
+              آماده‌سازی بازیابی فقط وقتی مجاز است که پایشگر مدیر متوقف و سرویس ربات کاربران دقیقاً inactive و disabled باشد.
+              فایل‌های جدید فقط در مسیر staging آماده می‌شوند و دیتابیس‌های زنده هنوز تغییر نمی‌کنند. پس از بررسی پیام موفقیت، فرمان root نمایش‌داده‌شده را از SSH اجرا کن؛ آن فرمان پنل را متوقف می‌کند، فایل‌ها را نصب و سپس پنل را دوباره راه‌اندازی می‌کند.
+              صف‌های pending قدیمی برای جلوگیری از ارسال دوباره به skipped تبدیل می‌شوند.
+              ربات کاربران خاموش می‌ماند و تأیید عضویت کانال برای کاربران دوباره لازم است.
+            </p>
+          </div>
+        </section>
+      </main>
+
+      <aside class="side-column">
+        <section class="panel">
+          <div class="config-panel-heading"><h2>انتقال به سرور تازه</h2></div>
+          <div class="panel-body">
+            <ol>
+              <li>فایل <code>.zip</code> را روی کامپیوتر خودت نگهداری کن؛ کلید یا رمز جداگانه‌ای وجود ندارد.</li>
+              <li>روی سرور جدید نسخهٔ سازگار برنامه را نصب کن و مطمئن شو سرویس ربات کاربران خاموش و غیرفعال است.</li>
+              
+              <li>وارد پنل سرور جدید شو و فایل ZIP بک‌آپ را در همین صفحه آپلود کن.</li>
+              <li>پس از آماده‌سازی، فرمان root نمایش‌داده‌شده در پیام نتیجه را از SSH اجرا کن تا دیتابیس‌ها، تنظیمات ربات و نام کاربری، رمز و مسیر ورود پنل قبلی نصب شوند. فرمان فقط سرویس مدیر را start می‌کند؛ سرویس ربات کاربران همچنان inactive و disabled می‌ماند.</li>
+            </ol>
+            <p class="note">مسیر دیتابیس‌ها با مسیرهای نصب جدید تنظیم می‌شود؛ تنظیمات پراکسی، توکن‌ها، شناسه و لینک کانال‌ها از نسخه پشتیبان برمی‌گردند.</p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="config-panel-heading"><h2>نگهداری امن</h2></div>
+          <div class="panel-body">
+            <ul>
+              
+              <li>فایل بک‌آپ رمزگذاری نشده و حاوی توکن‌ها، هش رمز پنل و اطلاعات خصوصی است؛ آن را عمومی یا در GitHub قرار نده.</li>
+              <li>پنل همچنان HTTP است و هیچ HTTPS یا گواهی اضافه نشده است؛ فایل بک‌آپ را فقط روی شبکهٔ مورداعتماد جابه‌جا کن.</li>
+              <li>پس از بازیابی، کاربران ربات باید با <code>/start</code> عضویت خود را دوباره بررسی کنند.</li>
+            </ul>
+          </div>
+        </section>
+      </aside>
+    </div>
+    <footer>IranStock Watcher · بک‌آپ کامل ZIP بدون رمزگذاری · پنل HTTP</footer>
+  </div>
+</body>
+</html>
