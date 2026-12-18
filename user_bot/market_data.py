@@ -289,7 +289,7 @@ class UserMarketCollector:
             raw = response.content
         try:
             result = response.json()
-        except (ValueError, requests.JSONDecodeError):
+        except ValueError:
             result = codal_xml(raw)
         if not isinstance(result, dict) or not isinstance(result.get("Letters"), list):
             result = codal_xml(raw)
@@ -397,6 +397,10 @@ class UserMarketCollector:
 
     def poll_codal(self) -> dict:
         instruments = self.db.get_subscribed_symbols()
+        unique_by_symbol = {}
+        for instrument in instruments:
+            unique_by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
+        instruments = list(unique_by_symbol.values())
         summary = {"symbols": len(instruments), "new_reports": 0, "deliveries_queued": 0, "errors": 0}
         for instrument in instruments:
             try:
