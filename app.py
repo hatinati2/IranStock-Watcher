@@ -44,8 +44,9 @@ DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
 USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-bot.sqlite3")))
 USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
 USER_BOT_SERVICE_NAME = "iranstock-userbot.service"
+USER_BOT_ENABLE_HELPER_SERVICE_NAME = "iranstock-userbot-enable.service"
+USER_BOT_DISABLE_HELPER_SERVICE_NAME = "iranstock-userbot-disable.service"
 SYSTEMCTL_BIN = shutil.which("systemctl") or "/usr/bin/systemctl"
-SUDO_BIN = shutil.which("sudo") or "/usr/bin/sudo"
 PANEL_PATH = "/" + re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("PANEL_PATH", "iran-stock"))
 PORT = int(os.environ.get("APP_PORT", "8085"))
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "change-this-secret-before-use")
@@ -1189,9 +1190,16 @@ def user_bot_service_status() -> dict:
 
 
 def run_user_bot_service_action(action: str) -> None:
-    """Run only explicitly allow-listed commands against the user-bot unit."""
-    allowed_actions = {"start", "stop", "restart", "enable", "disable"}
-    if action not in allowed_actions:
+    """Manage only the user bot through narrowly scoped systemd/Polkit rules."""
+    command_by_action = {
+        "start": ("start", USER_BOT_SERVICE_NAME),
+        "stop": ("stop", USER_BOT_SERVICE_NAME),
+        "restart": ("restart", USER_BOT_SERVICE_NAME),
+        # Unit-file changes are performed by immutable root-owned helper units.
+        "enable": ("start", USER_BOT_ENABLE_HELPER_SERVICE_NAME),
+        "disable": ("start", USER_BOT_DISABLE_HELPER_SERVICE_NAME),
+    }
+    if action not in command_by_action:
         raise ValueError("عملیات سرویس نامعتبر است.")
 
     if action in {"start", "restart", "enable"}:
@@ -1206,16 +1214,22 @@ def run_user_bot_service_action(action: str) -> None:
             )
         sync_user_bot_proxy_snapshot()
 
-    result = subprocess.run(
-        [SUDO_BIN, "-n", SYSTEMCTL_BIN, action, USER_BOT_SERVICE_NAME],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
+    systemd_action, target_unit = command_by_action[action]
+    try:
+        result = subprocess.run(
+            [SYSTEMCTL_BIN, "--no-ask-password", systemd_action, target_unit],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            "ارتباط با systemd برقرار نشد؛ نصب واحدها و قانون محدود Polkit را بررسی کن."
+        ) from exc
     if result.returncode != 0:
         raise RuntimeError(
-            "فرمان سرویس اجرا نشد؛ نصب‌کننده و مجوز محدود systemd را بررسی کن."
+            "عملیات سرویس انجام نشد؛ قانون محدود Polkit و واحدهای کمکی ربات را بررسی کن."
         )
 
 
