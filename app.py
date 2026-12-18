@@ -1507,6 +1507,74 @@ def user_bot_users():
     )
 
 
+def user_bot_log_overview(level: str = "", component: str = "", query: str = "") -> dict:
+    """Return a bounded, read-only view of user-bot component logs."""
+    if not USER_BOT_DB_PATH.is_file():
+        return {"available": False, "logs": [], "total_logs": 0}
+    encoded_path = urllib.parse.quote(str(USER_BOT_DB_PATH.resolve()), safe="/:")
+    try:
+        con = sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True, timeout=5)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        try:
+            clauses = []
+            values = []
+            if level in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+                clauses.append("level=?")
+                values.append(level)
+            if component:
+                clauses.append("component LIKE ?")
+                values.append("%" + component[:80] + "%")
+            if query:
+                clauses.append(
+                    "(event LIKE ? OR result LIKE ? OR correlation_id LIKE ? OR details_json LIKE ? OR user_ref_masked LIKE ?)"
+                )
+                needle = "%" + query[:100] + "%"
+                values.extend([needle] * 5)
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
+            rows = con.execute(
+                "SELECT timestamp,level,component,event,result,correlation_id,user_ref_masked,details_json "
+                "FROM user_bot_logs" + where + " ORDER BY id DESC LIMIT 300",
+                values,
+            ).fetchall()
+            count = con.execute("SELECT COUNT(*) FROM user_bot_logs").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        app.logger.exception("Unable to read user-bot logs")
+        return {"available": False, "logs": [], "total_logs": 0}
+
+    logs = []
+    for row in rows:
+        item = dict(row)
+        try:
+            details = json.loads(item.pop("details_json") or "{}")
+            item["details"] = json.dumps(details, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            item["details"] = "{}"
+        logs.append(item)
+    return {"available": True, "logs": logs, "total_logs": int(count)}
+
+
+@bp.route("/user-bot/logs")
+@login_required
+def user_bot_logs():
+    level = request.args.get("level", "").strip().upper()
+    if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+        level = ""
+    component = request.args.get("component", "").strip()[:80]
+    query = request.args.get("q", "").strip()[:100]
+    overview = user_bot_log_overview(level, component, query)
+    return render_template(
+        "user_bot_logs.html",
+        panel_path=PANEL_PATH,
+        level=level,
+        component=component,
+        query=query,
+        **overview,
+    )
+
+
 @bp.route("/api/jalali-calendar")
 @login_required
 def jalali_calendar():
