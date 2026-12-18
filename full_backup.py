@@ -571,6 +571,12 @@ def restore_full_backup(
     staged_config = recovery_path / "restore-user-bot.env"
     staged_environment = recovery_path / "iranstock-watcher.env"
 
+    # Clear any previous staging set so a failed new preparation cannot expose a mixed set.
+    for staged_path in (staged_manager, staged_user_bot, staged_config, staged_environment):
+        if staged_path.is_symlink() or (staged_path.exists() and not staged_path.is_file()):
+            raise FullBackupError("یکی از فایل‌های staging بازیابی نوع یا مسیر ناامن دارد.")
+        staged_path.unlink(missing_ok=True)
+
     # Validate all bytes before publishing the staging set. Active files are untouched.
     _write_bytes_atomic(staged_manager, manager_data, mode=0o600)
     _write_bytes_atomic(staged_user_bot, user_bot_data, mode=0o600)
