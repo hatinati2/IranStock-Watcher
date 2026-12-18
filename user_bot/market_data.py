@@ -40,14 +40,26 @@ def normalize_symbol(value) -> str:
 
 
 def parse_tsetmc_date(message: dict) -> date | None:
+    """Parse TSETMC dEven, accepting Gregorian API values and Jalali values.
+
+    The current CDN API documents dEven as Gregorian YYYYMMDD, while other
+    TSETMC surfaces and Persian-facing data can expose Jalali dates. Convert
+    either calendar to a Gregorian date for internal epoch comparisons. Any
+    ambiguous year range or invalid calendar date fails closed.
+    """
     raw = message.get("dEven") or message.get("date") or ""
     text = re.sub(r"\D", "", digits_ascii(raw))
     if len(text) < 8:
         return None
     try:
-        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        year, month, day = int(text[:4]), int(text[4:6]), int(text[6:8])
+        if 1200 <= year <= 1600:
+            return jdatetime.date(year, month, day).togregorian()
+        if 1700 <= year <= 2500:
+            return date(year, month, day)
     except ValueError:
         return None
+    return None
 
 
 def tsetmc_published_epoch(message: dict) -> float | None:
