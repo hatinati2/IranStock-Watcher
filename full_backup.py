@@ -174,6 +174,9 @@ def _panel_environment(environment: Mapping[str, object] | None) -> dict[str, st
         if len(text) > MAX_ENV_VALUE_LENGTH or any(ord(char) < 32 or ord(char) == 127 for char in text):
             raise FullBackupError(f"متغیر محیطی {key} قابل ذخیره‌سازی امن نیست.")
         result[key] = text
+    for required in ("APP_PORT", "PANEL_PATH", "ADMIN_USER", "ADMIN_PASSWORD_HASH", "SESSION_SECRET"):
+        if not result.get(required):
+            raise FullBackupError(f"متغیر ضروری {required} برای بازیابی کامل موجود نیست.")
     if "APP_PORT" in result:
         try:
             port = int(result["APP_PORT"])
