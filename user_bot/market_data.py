@@ -54,7 +54,7 @@ def tsetmc_published_epoch(message: dict) -> float | None:
     """Parse TSETMC's Gregorian date + HHMMSS clock as Tehran local time."""
     published = parse_tsetmc_date(message)
     raw_clock = re.sub(
-        r"\\D", "", digits_ascii(message.get("hEven") or message.get("time") or "")
+        r"\D", "", digits_ascii(message.get("hEven") or message.get("time") or "")
     )
     if published is None or len(raw_clock) < 6:
         return None
@@ -78,7 +78,7 @@ def codal_published_epoch(report: dict) -> float | None:
         codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent")
     )
     match = re.search(
-        r"\\d{4}[/.-]\\d{1,2}[/.-]\\d{1,2}(?:[ T]+(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2}))?)?",
+        r"\d{4}[/.-]\d{1,2}[/.-]\d{1,2}(?:[ T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?",
         raw,
     )
     hour = int(match.group(1)) if match and match.group(1) else 0
