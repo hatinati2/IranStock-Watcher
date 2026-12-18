@@ -72,6 +72,28 @@ class UserBotDatabase:
                 CREATE INDEX IF NOT EXISTS idx_user_bot_symbols_ins_code
                     ON user_bot_symbols(ins_code);
 
+                CREATE TABLE IF NOT EXISTS user_bot_symbol_candidates (
+                    telegram_user_id INTEGER NOT NULL,
+                    ins_code TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    flow TEXT NOT NULL DEFAULT '',
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY(telegram_user_id, ins_code),
+                    FOREIGN KEY(telegram_user_id)
+                        REFERENCES user_bot_users(telegram_user_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS user_bot_user_state (
+                    telegram_user_id INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(telegram_user_id, key),
+                    FOREIGN KEY(telegram_user_id)
+                        REFERENCES user_bot_users(telegram_user_id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS user_bot_updates (
                     update_id INTEGER PRIMARY KEY,
                     processed_at TEXT NOT NULL
@@ -282,6 +304,74 @@ class UserBotDatabase:
                 (int(user_id),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def set_user_state(self, user_id: int, key: str, value: str) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            con.execute(
+                """INSERT INTO user_bot_user_state(telegram_user_id,key,value,updated_at)
+                   VALUES(?,?,?,?)
+                   ON CONFLICT(telegram_user_id,key) DO UPDATE SET
+                     value=excluded.value,updated_at=excluded.updated_at""",
+                (int(user_id), str(key)[:64], str(value)[:500], now),
+            )
+
+    def get_user_state(self, user_id: int, key: str, default: str = "") -> str:
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT value FROM user_bot_user_state WHERE telegram_user_id=? AND key=?",
+                (int(user_id), str(key)[:64]),
+            ).fetchone()
+        return row["value"] if row else default
+
+    def clear_user_state(self, user_id: int, key: str) -> None:
+        with self.connect() as con:
+            con.execute(
+                "DELETE FROM user_bot_user_state WHERE telegram_user_id=? AND key=?",
+                (int(user_id), str(key)[:64]),
+            )
+
+    def cache_symbol_candidates(
+        self,
+        *,
+        user_id: int,
+        candidates: list[dict],
+        expires_at: float,
+    ) -> None:
+        with self.connect() as con:
+            con.execute(
+                "DELETE FROM user_bot_symbol_candidates WHERE telegram_user_id=? AND expires_at<=?",
+                (int(user_id), datetime.now().timestamp()),
+            )
+            for item in candidates:
+                con.execute(
+                    """INSERT INTO user_bot_symbol_candidates
+                       (telegram_user_id,ins_code,symbol,name,flow,expires_at)
+                       VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(telegram_user_id,ins_code) DO UPDATE SET
+                         symbol=excluded.symbol,name=excluded.name,flow=excluded.flow,
+                         expires_at=excluded.expires_at""",
+                    (
+                        int(user_id), str(item["ins_code"]), str(item["symbol"])[:64],
+                        str(item.get("name", ""))[:256], str(item.get("flow", ""))[:128],
+                        float(expires_at),
+                    ),
+                )
+
+    def get_symbol_candidate(
+        self,
+        *,
+        user_id: int,
+        ins_code: str,
+        now: float,
+    ) -> dict | None:
+        with self.connect() as con:
+            row = con.execute(
+                """SELECT ins_code,symbol,name,flow FROM user_bot_symbol_candidates
+                   WHERE telegram_user_id=? AND ins_code=? AND expires_at>?""",
+                (int(user_id), str(ins_code), float(now)),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_subscribed_ins_codes(self) -> list[str]:
         with self.connect() as con:
