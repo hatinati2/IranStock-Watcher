@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import tempfile
@@ -16,6 +17,7 @@ os.environ["ADMIN_PASSWORD_HASH"] = generate_password_hash("test-password-123")
 
 import app as watcher
 from user_bot.database import UserBotDatabase
+from user_bot.backup import export_user_bot_backup
 
 
 class WatcherWebTests(unittest.TestCase):
@@ -134,6 +136,56 @@ class WatcherWebTests(unittest.TestCase):
         self.assertNotIn("123456:DO_NOT_SHOW", html)
         self.assertIn("[REDACTED]", html)
         self.assertNotIn("poll_cycle_completed", html)
+
+    def test_admin_can_download_and_restore_user_bot_backup(self):
+        source_path = os.path.join(TEST_DATA, "source-user-bot.sqlite3")
+        source_db = UserBotDatabase(source_path)
+        source_db.initialize()
+        source_db.upsert_user(
+            user_id=123123123,
+            chat_id=123123123,
+            username="backup_member",
+            first_name="Backup Member",
+        )
+        source_db.add_symbol(
+            user_id=123123123,
+            ins_code="ins-backup",
+            symbol="فولاد",
+            name="فولاد مبارکه",
+            flow="بورس",
+        )
+        payload = export_user_bot_backup(source_path)
+
+        self.login()
+        download = self.client.get(watcher.PANEL_PATH + "/user-bot/backup")
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.mimetype, "application/json")
+
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        csrf_match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(csrf_match)
+        csrf = csrf_match.group(1).decode()
+        restored = self.client.post(
+            watcher.PANEL_PATH + "/user-bot/restore",
+            data={
+                "csrf": csrf,
+                "backup_file": (io.BytesIO(payload), "members.json"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(restored.status_code, 302)
+
+        target_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        self.assertEqual(
+            [item["symbol"] for item in target_db.get_user_symbols(123123123)],
+            ["فولاد"],
+        )
+        with target_db.connect() as con:
+            user = con.execute(
+                "SELECT access_state FROM user_bot_users WHERE telegram_user_id=?",
+                (123123123,),
+            ).fetchone()
+            self.assertEqual(user["access_state"], "pending")
 
     def test_db_connect_closes_connection_after_success(self):
         with watcher.db_connect() as con:
