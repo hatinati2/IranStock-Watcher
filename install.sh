@@ -18,6 +18,14 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+# Never run the fresh installer over an existing installation. This prevents
+# accidental replacement of the panel EnvironmentFile and login credentials.
+if [[ -e "$APP_DIR/.git" || -e "$ENV_FILE" || -e "$DATA_DIR/iranstock.db" ]]; then
+  echo "نصب موجود شناسایی شد؛ برای ارتقای سرور فعلی از update.sh استفاده کن."
+  echo "install.sh فقط برای نصب تازه است و برای جلوگیری از بازنویسی تنظیمات متوقف شد."
+  exit 1
+fi
+
 # When invoked as curl | sudo bash, stdin contains the script itself.
 # Read interactive answers directly from the controlling terminal instead.
 if [[ ! -r /dev/tty ]]; then
@@ -83,20 +91,10 @@ if ! id iranstock >/dev/null 2>&1; then
 fi
 
 mkdir -p "$ROOT_DIR" "$DATA_DIR"
-if [[ -d "$APP_DIR/.git" ]]; then
-  CURRENT_INSTALL_BRANCH="$(git -C "$APP_DIR" branch --show-current)"
-  if [[ "$CURRENT_INSTALL_BRANCH" != "$INSTALL_BRANCH" ]]; then
-    echo "شاخه نصب فعلی $CURRENT_INSTALL_BRANCH است؛ برای جلوگیری از تعویض ناخواسته شاخه، install.sh متوقف شد."
-    echo "برای ارتقای نصب موجود از update.sh استفاده کن."
-    exit 1
-  fi
-  runuser -u iranstock -- git -C "$APP_DIR" pull --ff-only origin "$INSTALL_BRANCH"
-else
-  if [[ -e "$APP_DIR" ]]; then
-    mv "$APP_DIR" "${APP_DIR}.backup.$(date +%Y%m%d%H%M%S)"
-  fi
-  git clone --depth 1 --branch "$INSTALL_BRANCH" --single-branch "$REPO_URL" "$APP_DIR"
+if [[ -e "$APP_DIR" ]]; then
+  mv "$APP_DIR" "${APP_DIR}.backup.$(date +%Y%m%d%H%M%S)"
 fi
+git clone --depth 1 --branch "$INSTALL_BRANCH" --single-branch "$REPO_URL" "$APP_DIR"
 
 python3 -m venv "$ROOT_DIR/venv"
 chown -R iranstock:iranstock "$ROOT_DIR/venv"
