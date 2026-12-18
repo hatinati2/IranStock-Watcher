@@ -1436,10 +1436,8 @@ def user_bot_user_overview(query: str = "") -> dict:
     if not USER_BOT_DB_PATH.is_file():
         return {"available": False, "users": [], "total_users": 0, "total_symbols": 0}
 
-    encoded_path = urllib.parse.quote(str(USER_BOT_DB_PATH.resolve()), safe="/:")
-    uri = f"file:{encoded_path}?mode=ro"
     try:
-        con = sqlite3.connect(uri, uri=True, timeout=5)
+        con = sqlite3.connect(str(USER_BOT_DB_PATH), timeout=5)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA query_only=ON")
         try:
@@ -1511,9 +1509,8 @@ def user_bot_log_overview(level: str = "", component: str = "", query: str = "")
     """Return a bounded, read-only view of user-bot component logs."""
     if not USER_BOT_DB_PATH.is_file():
         return {"available": False, "logs": [], "total_logs": 0}
-    encoded_path = urllib.parse.quote(str(USER_BOT_DB_PATH.resolve()), safe="/:")
     try:
-        con = sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True, timeout=5)
+        con = sqlite3.connect(str(USER_BOT_DB_PATH), timeout=5)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA query_only=ON")
         try:
