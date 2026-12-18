@@ -385,11 +385,22 @@ class UserMarketCollector:
         pages_read = 0
         reached_seen_boundary = False
         reached_age_boundary = False
+        reached_total_boundary = False
         last_page_was_full = False
+        total_pages = None
         cutoff = time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
 
         for page in range(1, CODAL_MAX_PAGES_PER_SYMBOL + 1):
+            if total_pages is not None and page > total_pages:
+                break
             result = self._codal_search(symbol, page=page)
+            if page == 1:
+                try:
+                    total_count = int(digits_ascii(result.get("Total", 0)).replace(",", ""))
+                    if total_count > 0:
+                        total_pages = (total_count + CODAL_PAGE_SIZE - 1) // CODAL_PAGE_SIZE
+                except (TypeError, ValueError):
+                    total_pages = None
             reports = result.get("Letters", [])
             if not isinstance(reports, list):
                 raise RuntimeError("Codal report list is invalid.")
@@ -427,6 +438,9 @@ class UserMarketCollector:
             ):
                 reached_age_boundary = True
                 break
+            if total_pages is not None and page >= total_pages:
+                reached_total_boundary = True
+                break
             if not last_page_was_full:
                 break
 
@@ -435,6 +449,7 @@ class UserMarketCollector:
             and last_page_was_full
             and not reached_seen_boundary
             and not reached_age_boundary
+            and not reached_total_boundary
         )
 
         queued = 0
