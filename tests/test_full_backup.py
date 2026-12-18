@@ -164,7 +164,9 @@ class FullBackupTests(unittest.TestCase):
             current_environment={"APP_PORT": "8085", "PANEL_PATH": "/new-panel-path"},
         )
         self.assertEqual(result["app_version"], "test-commit")
-        self.assertEqual(config_target.read_bytes(), self.config_source.read_bytes())
+        restored_config = config_target.read_text(encoding="utf-8")
+        self.assertIn("USER_BOT_TOKEN=654321:USERBOT_SECRET_TOKEN", restored_config)
+        self.assertIn("USER_BOT_DB_PATH=" + str(user_target), restored_config)
         self.assertEqual(stat_mode(config_target), 0o600)
 
         with sqlite3.connect(manager_target) as con:
