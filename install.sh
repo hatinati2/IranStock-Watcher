@@ -96,12 +96,12 @@ chown -R iranstock:iranstock "$ROOT_DIR/venv"
 runuser -u iranstock -- "$ROOT_DIR/venv/bin/pip" install --upgrade pip wheel
 runuser -u iranstock -- "$ROOT_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt"
 
+umask 077
 export APP_PORT PANEL_PATH ADMIN_USER ADMIN_PASSWORD DATA_DIR
-"$ROOT_DIR/venv/bin/python" - "$ENV_FILE" <<'PY'
-import os, secrets, sys
+runuser --preserve-environment -u iranstock -- "$ROOT_DIR/venv/bin/python" - <<'PY' > "$ENV_FILE"
+import os, secrets
 from werkzeug.security import generate_password_hash
 
-out = sys.argv[1]
 password = os.environ.pop("ADMIN_PASSWORD")
 values = {
     "APP_PORT": os.environ["APP_PORT"],
@@ -113,10 +113,11 @@ values = {
     "DB_PATH": os.path.join(os.environ["DATA_DIR"], "iranstock.db"),
     "TZ": "Asia/Tehran",
 }
-with open(out, "w", encoding="utf-8") as f:
-    for key, value in values.items():
-        f.write(f'{key}="{value}"\n')
+for key, value in values.items():
+    print(f'{key}="{value}"')
 PY
+chown root:root "$ENV_FILE"
+chmod 0600 "$ENV_FILE"
 unset ADMIN_PASSWORD
 
 # Install the isolated user-bot unit and narrowly scoped sudo permissions.
