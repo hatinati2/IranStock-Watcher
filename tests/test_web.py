@@ -2,6 +2,7 @@ import io
 import os
 import re
 import sqlite3
+import zipfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -922,9 +923,8 @@ class WatcherWebTests(unittest.TestCase):
 
 
 
-    def test_admin_can_download_and_restore_encrypted_full_backup(self):
+    def test_admin_can_download_and_restore_plain_zip_full_backup(self):
         from types import SimpleNamespace
-        from full_backup import create_full_backup
 
         self.login()
         user_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
@@ -955,49 +955,51 @@ class WatcherWebTests(unittest.TestCase):
         )
         watcher.USER_BOT_CONFIG_PATH.chmod(0o600)
         config_before = watcher.USER_BOT_CONFIG_PATH.read_bytes()
-        key_path = watcher.DATA_DIR / "test-full-backup.key"
-        key_path.write_text("11" * 32, encoding="ascii")
-        key_path.chmod(0o600)
 
-        with patch.object(watcher, "FULL_BACKUP_KEY_PATH", key_path):
-            download = self.client.get(watcher.PANEL_PATH + "/full-backup/download")
-            self.assertEqual(download.status_code, 200)
-            self.assertEqual(download.mimetype, "application/vnd.iranstock.full-backup")
-            self.assertTrue(download.data.startswith(b"IRANSTOCK-FULL-BACKUP\x00"))
-            self.assertNotIn(b"PRIVATE_USER_BOT_TOKEN", download.data)
+        download = self.client.get(watcher.PANEL_PATH + "/full-backup/download")
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.mimetype, "application/zip")
+        self.assertTrue(download.data.startswith(b"PK"))
+        with zipfile.ZipFile(io.BytesIO(download.data), "r") as backup_zip:
+            self.assertIn(
+                b"PRIVATE_USER_BOT_TOKEN",
+                backup_zip.read("configuration/user-bot.env"),
+            )
 
-            watcher.save_settings({"telegram_token": "654321:CHANGED_TOKEN"})
-            csrf = self._user_bot_csrf()
-            with patch.object(watcher, "get_worker", return_value=SimpleNamespace(running=False)):
-                with patch.object(
-                    watcher, "user_bot_service_status",
-                    return_value={
-                        "available": True,
-                        "active_state": "inactive",
-                        "enabled_state": "disabled",
-                        "active": False,
-                        "enabled": False,
+        watcher.save_settings({"telegram_token": "654321:CHANGED_TOKEN"})
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher, "get_worker", return_value=SimpleNamespace(running=False)):
+            with patch.object(
+                watcher, "user_bot_service_status",
+                return_value={
+                    "available": True,
+                    "active_state": "inactive",
+                    "enabled_state": "disabled",
+                    "active": False,
+                    "enabled": False,
+                },
+            ):
+                restored = self.client.post(
+                    watcher.PANEL_PATH + "/full-backup/restore",
+                    data={
+                        "csrf": csrf,
+                        "backup_file": (io.BytesIO(download.data), "complete.zip"),
                     },
-                ):
-                    restored = self.client.post(
-                        watcher.PANEL_PATH + "/full-backup/restore",
-                        data={
-                            "csrf": csrf,
-                            "backup_file": (io.BytesIO(download.data), "complete.iransbackup"),
-                        },
-                        content_type="multipart/form-data",
-                    )
+                    content_type="multipart/form-data",
+                )
 
         self.assertEqual(restored.status_code, 302)
         self.assertEqual(watcher.get_settings()["telegram_token"], "654321:CHANGED_TOKEN")
-        self.assertTrue(watcher.USER_BOT_CONFIG_PATH.exists())
         self.assertEqual(watcher.USER_BOT_CONFIG_PATH.read_bytes(), config_before)
         stage = watcher.FULL_BACKUP_RESTORE_DIR
         self.assertTrue((stage / "iranstock-watcher.env").is_file())
         self.assertTrue((stage / "restore-manager.sqlite3").is_file())
         self.assertTrue((stage / "restore-user-bot.sqlite3").is_file())
         self.assertTrue((stage / "restore-user-bot.env").is_file())
-        self.assertIn("PRIVATE_USER_BOT_TOKEN", (stage / "restore-user-bot.env").read_text(encoding="utf-8"))
+        self.assertIn(
+            "PRIVATE_USER_BOT_TOKEN",
+            (stage / "restore-user-bot.env").read_text(encoding="utf-8"),
+        )
         with sqlite3.connect(stage / "restore-manager.sqlite3") as restored_db:
             self.assertEqual(
                 dict(restored_db.execute("SELECT key,value FROM settings"))["telegram_token"],
@@ -1014,7 +1016,7 @@ class WatcherWebTests(unittest.TestCase):
                 ).fetchone()[0],
                 1,
             )
-        self.assertTrue((stage / "pre-restore.iransbackup").is_file())
+        self.assertTrue((stage / "pre-restore.zip").is_file())
         restore_page = self.client.get(watcher.PANEL_PATH + "/full-backup")
         self.assertEqual(restore_page.status_code, 200)
         restore_html = restore_page.get_data(as_text=True)
@@ -1026,27 +1028,23 @@ class WatcherWebTests(unittest.TestCase):
         from types import SimpleNamespace
 
         self.login()
-        key_path = watcher.DATA_DIR / "test-full-backup-disabled.key"
-        key_path.write_text("22" * 32, encoding="ascii")
-        key_path.chmod(0o600)
         csrf = self._user_bot_csrf()
-        with patch.object(watcher, "FULL_BACKUP_KEY_PATH", key_path):
-            with patch.object(watcher, "get_worker", return_value=SimpleNamespace(running=False)):
-                with patch.object(
-                    watcher, "user_bot_service_status",
-                    return_value={
-                        "available": True,
-                        "active_state": "inactive",
-                        "enabled_state": "enabled",
-                        "active": False,
-                        "enabled": True,
-                    },
-                ):
-                    response = self.client.post(
-                        watcher.PANEL_PATH + "/full-backup/restore",
-                        data={"csrf": csrf},
-                        content_type="multipart/form-data",
-                    )
+        with patch.object(watcher, "get_worker", return_value=SimpleNamespace(running=False)):
+            with patch.object(
+                watcher, "user_bot_service_status",
+                return_value={
+                    "available": True,
+                    "active_state": "inactive",
+                    "enabled_state": "enabled",
+                    "active": False,
+                    "enabled": True,
+                },
+            ):
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/full-backup/restore",
+                    data={"csrf": csrf},
+                    content_type="multipart/form-data",
+                )
         self.assertEqual(response.status_code, 302)
         page = self.client.get(watcher.PANEL_PATH + "/full-backup")
         self.assertIn("inactive و disabled", page.get_data(as_text=True))
