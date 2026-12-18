@@ -192,9 +192,18 @@ def codal_xml(raw: bytes) -> dict:
 class CodalRateLimitError(RuntimeError):
     """Codal returned HTTP 429 or the collector is still in its cooldown."""
 
-    def __init__(self, cooldown_seconds: int, *, already_active: bool):
+    def __init__(
+        self,
+        cooldown_seconds: int,
+        *,
+        already_active: bool,
+        retry_after_header: str | None = None,
+        retry_after_seconds: int | None = None,
+    ):
         self.cooldown_seconds = max(1, int(cooldown_seconds))
         self.already_active = bool(already_active)
+        self.retry_after_header = retry_after_header
+        self.retry_after_seconds = retry_after_seconds
         super().__init__("Codal rate limit cooldown is active.")
 
 
@@ -347,13 +356,19 @@ class UserMarketCollector:
                 },
             )
             if response.status_code == 429:
+                retry_after_header = response.headers.get("Retry-After")
                 try:
-                    retry_after = int(response.headers.get("Retry-After", "1800"))
+                    retry_after = int(retry_after_header) if retry_after_header else 180
                 except (TypeError, ValueError):
-                    retry_after = 1800
+                    retry_after = 180
                 cooldown_seconds = max(60, retry_after)
                 self._codal_cooldown_until = time.monotonic() + cooldown_seconds
-                raise CodalRateLimitError(cooldown_seconds, already_active=False)
+                raise CodalRateLimitError(
+                    cooldown_seconds,
+                    already_active=False,
+                    retry_after_header=retry_after_header,
+                    retry_after_seconds=retry_after,
+                )
             response.raise_for_status()
             raw = response.content
         try:
@@ -701,6 +716,8 @@ class UserMarketCollector:
                     "WARNING", "codal_collector", "rate_limit_cooldown",
                     "cooldown", symbol=str(instrument.get("symbol", "")),
                     http_status=429 if not exc.already_active else None,
+                    retry_after_header=exc.retry_after_header,
+                    retry_after_seconds=exc.retry_after_seconds,
                     cooldown_seconds=exc.cooldown_seconds,
                     cooldown_already_active=exc.already_active,
                     symbols_skipped=summary["symbols_skipped_rate_limit"],
