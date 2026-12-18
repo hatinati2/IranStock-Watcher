@@ -609,7 +609,7 @@ class UserBotDatabase:
             )
         return max(0, result.rowcount)
 
-    def mark_delivery_sent(self, delivery_id: int) -> None
+    def mark_delivery_sent(self, delivery_id: int) -> None:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self.connect() as con:
             con.execute(
