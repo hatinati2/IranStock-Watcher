@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from full_backup import (
+    FullBackupError,
+    create_full_backup,
+    restore_full_backup,
+)
+from user_bot.database import UserBotDatabase
+
+
+class FullBackupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.source = self.root / "source"
+        self.target = self.root / "target"
+        self.source.mkdir()
+        self.target.mkdir()
+
+        self.manager_source = self.source / "iranstock.sqlite3"
+        self.user_source = self.source / "user-bot.sqlite3"
+        self.config_source = self.source / "user-bot.env"
+        self.key_source = self.source / "backup.key"
+        self.key_source.write_text(secrets.token_hex(32) + "\n", encoding="ascii")
+        self.key_source.chmod(0o600)
+
+        with sqlite3.connect(self.manager_source) as con:
+            con.executescript("""
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE watchlist (
+                    ins_code TEXT PRIMARY KEY, symbol TEXT NOT NULL, name TEXT DEFAULT '',
+                    flow TEXT DEFAULT '', added_at TEXT NOT NULL
+                );
+                CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL,
+                    external_id TEXT NOT NULL, symbol TEXT NOT NULL, title TEXT NOT NULL,
+                    body TEXT DEFAULT '', published_at TEXT DEFAULT '', url TEXT DEFAULT '',
+                    created_at TEXT NOT NULL, UNIQUE(source,external_id)
+                );
+                CREATE TABLE deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL,
+                    destination TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
+                    last_error TEXT DEFAULT '', sent_at TEXT DEFAULT ''
+                );
+                INSERT INTO settings(key,value) VALUES
+                    ('telegram_token','123456:MANAGER_SECRET_TOKEN'),
+                    ('telegram_chat_id','111222333'),
+                    ('telegram_tsetmc_channel_id','@observer_secret'),
+                    ('telegram_codal_channel_id','@codal_secret'),
+                    ('telegram_proxy','socks5://backup-user:backup-password@example.test:1080');
+                INSERT INTO watchlist(ins_code,symbol,name,flow,added_at)
+                    VALUES('ins-1','فولاد','فولاد مبارکه','بورس','2026-12-01');
+                INSERT INTO state(key,value) VALUES('monitor_enabled','true');
+                INSERT INTO messages(source,external_id,symbol,title,body,published_at,url,created_at)
+                    VALUES('tsetmc','event-1','فولاد','عنوان محفوظ','متن','1405/09/20','https://example.test','2026-12-18');
+                INSERT INTO deliveries(message_id,destination,status,attempts)
+                    VALUES(1,'111222333','pending',0);
+            """)
+
+        user_db = UserBotDatabase(self.user_source)
+        user_db.initialize()
+        user_db.upsert_user(
+            user_id=998877665,
+            chat_id=998877665,
+            username="backup_user",
+            first_name="کاربر پشتیبان",
+        )
+        user_db.add_symbol(
+            user_id=998877665,
+            ins_code="ins-user-1",
+            symbol="فملی",
+            name="ملی صنایع مس ایران",
+            flow="بورس",
+        )
+        with user_db.connect() as con:
+            con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,body,published_at,url,published_epoch,created_at)
+                   VALUES('tsetmc','user-event-1','ins-user-1','فملی','پیام کاربران','','1405/09/20','',1790000000,'2026-12-18')"""
+            )
+            message_id = con.execute(
+                "SELECT id FROM user_bot_messages WHERE external_id='user-event-1'"
+            ).fetchone()["id"]
+            con.execute(
+                """INSERT INTO user_bot_deliveries
+                   (message_id,telegram_user_id,status,attempts,next_attempt,eligible_after,last_error,sent_at)
+                   VALUES(?,998877665,'pending',0,0,0,'','')""",
+                (message_id,),
+            )
+
+        self.config_source.write_text(
+            "\n".join([
+                "USER_BOT_TOKEN=654321:USERBOT_SECRET_TOKEN",
+                "USER_BOT_REQUIRED_CHANNEL=@private_required_channel",
+                "USER_BOT_JOIN_URL=https://t.me/private_required_channel",
+                "USER_BOT_TSETMC_INTERVAL=45",
+                "USER_BOT_CODAL_INTERVAL=180",
+                "USER_BOT_DB_PATH=/opt/iranstock-watcher/data/user-bot.sqlite3",
+                "USER_BOT_LOG_LEVEL=INFO",
+                "USER_BOT_TELEGRAM_PROXY_B64=c29ja3M1Oi8vZXhhbXBsZS50ZXN0OjEwODA=",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        self.environment = {
+            "APP_PORT": "8085",
+            "PANEL_PATH": "/private-panel-path",
+            "ADMIN_USER": "secret-admin",
+            "ADMIN_PASSWORD_HASH": "scrypt:32768:8:1$secret-hash",
+            "SESSION_SECRET": "secret-session-value",
+            "DATA_DIR": "/old/server/data",
+            "DB_PATH": "/old/server/data/iranstock.sqlite3",
+            "TZ": "Asia/Tehran",
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_backup(self):
+        return create_full_backup(
+            manager_db_path=self.manager_source,
+            user_bot_db_path=self.user_source,
+            user_bot_config_path=self.config_source,
+            key_path=self.key_source,
+            environment=self.environment,
+            app_version="test-commit",
+        )
+
+    def test_backup_encrypts_all_sensitive_parts_and_restore_keeps_history(self):
+        encrypted = self.make_backup()
+        self.assertTrue(encrypted.startswith(b"IRANSTOCK-FULL-BACKUP\x00"))
+        for secret in (
+            b"MANAGER_SECRET_TOKEN",
+            b"USERBOT_SECRET_TOKEN",
+            b"backup-password",
+            b"secret-session-value",
+            b"private_required_channel",
+        ):
+            self.assertNotIn(secret, encrypted)
+
+        manager_target = self.target / "iranstock.sqlite3"
+        user_target = self.target / "user-bot.sqlite3"
+        config_target = self.target / "user-bot.env"
+        recovery_dir = self.target / "full-backup-restore"
+
+        result = restore_full_backup(
+            encrypted,
+            manager_db_path=manager_target,
+            user_bot_db_path=user_target,
+            user_bot_config_path=config_target,
+            key_path=self.key_source,
+            recovery_dir=recovery_dir,
+            current_environment={"APP_PORT": "8085", "PANEL_PATH": "/new-panel-path"},
+        )
+        self.assertEqual(result["app_version"], "test-commit")
+        self.assertEqual(config_target.read_bytes(), self.config_source.read_bytes())
+        self.assertEqual(stat_mode(config_target), 0o600)
+
+        with sqlite3.connect(manager_target) as con:
+            settings = dict(con.execute("SELECT key,value FROM settings"))
+            self.assertEqual(settings["telegram_token"], "123456:MANAGER_SECRET_TOKEN")
+            self.assertEqual(settings["telegram_tsetmc_channel_id"], "@observer_secret")
+            self.assertEqual(settings["telegram_codal_channel_id"], "@codal_secret")
+            self.assertEqual(
+                con.execute("SELECT symbol FROM watchlist WHERE ins_code='ins-1'").fetchone()[0],
+                "فولاد",
+            )
+            self.assertEqual(
+                con.execute("SELECT title FROM messages WHERE external_id='event-1'").fetchone()[0],
+                "عنوان محفوظ",
+            )
+            self.assertEqual(
+                con.execute("SELECT status FROM deliveries WHERE message_id=1").fetchone()[0],
+                "skipped",
+            )
+            self.assertEqual(
+                con.execute("SELECT value FROM state WHERE key='monitor_enabled'").fetchone()[0],
+                "false",
+            )
+
+        with sqlite3.connect(user_target) as con:
+            self.assertEqual(
+                con.execute(
+                    "SELECT symbol FROM user_bot_symbols WHERE telegram_user_id=998877665"
+                ).fetchone()[0],
+                "فملی",
+            )
+            self.assertEqual(
+                con.execute(
+                    "SELECT title FROM user_bot_messages WHERE external_id='user-event-1'"
+                ).fetchone()[0],
+                "پیام کاربران",
+            )
+            self.assertEqual(
+                con.execute(
+                    "SELECT status FROM user_bot_deliveries WHERE telegram_user_id=998877665"
+                ).fetchone()[0],
+                "skipped",
+            )
+            self.assertEqual(
+                con.execute(
+                    "SELECT access_state FROM user_bot_users WHERE telegram_user_id=998877665"
+                ).fetchone()[0],
+                "pending",
+            )
+            self.assertEqual(
+                con.execute("SELECT COUNT(*) FROM user_bot_memberships").fetchone()[0],
+                0,
+            )
+
+        staged_env = (recovery_dir / "iranstock-watcher.env").read_text(encoding="utf-8")
+        self.assertIn('ADMIN_USER="secret-admin"', staged_env)
+        self.assertIn('SESSION_SECRET="secret-session-value"', staged_env)
+        self.assertIn(f'DB_PATH="{manager_target}"', staged_env)
+        self.assertIn(f'DATA_DIR="{self.target}"', staged_env)
+        self.assertNotIn("MANAGER_SECRET_TOKEN", staged_env)
+
+    def test_wrong_key_and_tampered_backup_are_rejected_without_writing(self):
+        encrypted = self.make_backup()
+        wrong_key = self.target / "wrong.key"
+        wrong_key.write_text(secrets.token_hex(32) + "\n", encoding="ascii")
+        wrong_key.chmod(0o600)
+        with self.assertRaises(FullBackupError):
+            restore_full_backup(
+                encrypted,
+                manager_db_path=self.target / "iranstock.sqlite3",
+                user_bot_db_path=self.target / "user-bot.sqlite3",
+                user_bot_config_path=self.target / "user-bot.env",
+                key_path=wrong_key,
+                recovery_dir=self.target / "restore",
+            )
+        tampered = bytearray(encrypted)
+        tampered[-1] ^= 0x01
+        with self.assertRaises(FullBackupError):
+            restore_full_backup(
+                bytes(tampered),
+                manager_db_path=self.target / "iranstock.sqlite3",
+                user_bot_db_path=self.target / "user-bot.sqlite3",
+                user_bot_config_path=self.target / "user-bot.env",
+                key_path=self.key_source,
+                recovery_dir=self.target / "restore",
+            )
+        self.assertFalse((self.target / "iranstock.sqlite3").exists())
+
+    def test_missing_or_unsafe_key_is_rejected(self):
+        missing = self.target / "missing.key"
+        with self.assertRaises(FullBackupError):
+            create_full_backup(
+                manager_db_path=self.manager_source,
+                user_bot_db_path=self.user_source,
+                user_bot_config_path=self.config_source,
+                key_path=missing,
+            )
+
+        unsafe = self.target / "unsafe.key"
+        unsafe.write_text(secrets.token_hex(32), encoding="ascii")
+        unsafe.chmod(0o644)
+        with self.assertRaises(FullBackupError):
+            create_full_backup(
+                manager_db_path=self.manager_source,
+                user_bot_db_path=self.user_source,
+                user_bot_config_path=self.config_source,
+                key_path=unsafe,
+            )
+
+    def test_missing_manager_database_prevents_a_partial_backup(self):
+        with self.assertRaises(FullBackupError):
+            create_full_backup(
+                manager_db_path=self.target / "missing.sqlite3",
+                user_bot_db_path=self.user_source,
+                user_bot_config_path=self.config_source,
+                key_path=self.key_source,
+            )
+
+
+def stat_mode(path: Path) -> int:
+    import stat
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+if __name__ == "__main__":
+    unittest.main()
