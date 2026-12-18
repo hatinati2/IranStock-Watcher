@@ -317,7 +317,7 @@ class UserBot:
             now = time.monotonic()
             if now - last_codal >= self.config.codal_interval_seconds:
                 try:
-                    self.market_collector.poll_codal()
+                    self.market_collector.poll_codal_with_fallback()
                 except Exception as exc:
                     self._log(
                         "ERROR", "codal_collector", "poll_cycle_crashed", "error",
