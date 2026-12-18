@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import patch
 
 from user_bot.bot import BotConfig, UserBot
 from user_bot.database import UserBotDatabase
@@ -236,7 +236,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(self.db.next_update_offset(), 101)
 
     def test_environment_configuration_requires_https_tme_join_url(self):
-        with Mock.patch.dict("os.environ", {
+        with patch.dict("os.environ", {
             "USER_BOT_TOKEN": "123456:TEST_TOKEN",
             "USER_BOT_REQUIRED_CHANNEL": "@required_channel",
             "USER_BOT_JOIN_URL": "http://t.me/required_channel",
