@@ -1,0 +1,305 @@
+"""Isolated SQLite storage for the end-user Telegram bot.
+
+This database is deliberately separate from the manager's existing iranstock.db.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+
+class UserBotDatabase:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        con = sqlite3.connect(self.path, timeout=30)
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute("PRAGMA journal_mode=WAL")
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def initialize(self) -> None:
+        with self.connect() as con:
+            con.executescript("""
+                CREATE TABLE IF NOT EXISTS user_bot_users (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    first_name TEXT NOT NULL DEFAULT '',
+                    access_state TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(access_state IN ('pending','active','blocked')),
+                    created_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_bot_memberships (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    channel_id TEXT NOT NULL,
+                    member_status TEXT NOT NULL DEFAULT 'unknown',
+                    is_member INTEGER NOT NULL DEFAULT 0 CHECK(is_member IN (0,1)),
+                    checked_at TEXT NOT NULL,
+                    valid_until REAL NOT NULL DEFAULT 0,
+                    last_error_code INTEGER,
+                    FOREIGN KEY(telegram_user_id)
+                        REFERENCES user_bot_users(telegram_user_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS user_bot_symbols (
+                    telegram_user_id INTEGER NOT NULL,
+                    ins_code TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    flow TEXT NOT NULL DEFAULT '',
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY(telegram_user_id, ins_code),
+                    FOREIGN KEY(telegram_user_id)
+                        REFERENCES user_bot_users(telegram_user_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_bot_symbols_ins_code
+                    ON user_bot_symbols(ins_code);
+
+                CREATE TABLE IF NOT EXISTS user_bot_updates (
+                    update_id INTEGER PRIMARY KEY,
+                    processed_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_bot_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL CHECK(source IN ('tsetmc','codal')),
+                    external_id TEXT NOT NULL,
+                    ins_code TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    published_at TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(source, external_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_bot_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id INTEGER NOT NULL,
+                    telegram_user_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending','sent','failed','skipped')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    sent_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE(message_id, telegram_user_id),
+                    FOREIGN KEY(message_id)
+                        REFERENCES user_bot_messages(id) ON DELETE CASCADE,
+                    FOREIGN KEY(telegram_user_id)
+                        REFERENCES user_bot_users(telegram_user_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_bot_deliveries_pending
+                    ON user_bot_deliveries(status, next_attempt);
+
+                CREATE TABLE IF NOT EXISTS user_bot_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    component TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    correlation_id TEXT NOT NULL DEFAULT '',
+                    user_ref_masked TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_bot_logs_recent
+                    ON user_bot_logs(id DESC);
+                CREATE INDEX IF NOT EXISTS idx_user_bot_logs_component
+                    ON user_bot_logs(component, level, id DESC);
+            """)
+
+    @staticmethod
+    def mask_user_id(user_id: int | str | None) -> str:
+        if user_id is None:
+            return ""
+        value = str(user_id)
+        return ("***" + value[-4:]) if len(value) > 4 else "***"
+
+    def log(
+        self,
+        *,
+        level: str,
+        component: str,
+        event: str,
+        result: str,
+        correlation_id: str = "",
+        user_id: int | str | None = None,
+        details: dict | None = None,
+    ) -> None:
+        details_json = json.dumps(details or {}, ensure_ascii=False, sort_keys=True)
+        with self.connect() as con:
+            con.execute(
+                """INSERT INTO user_bot_logs
+                   (timestamp,level,component,event,result,correlation_id,user_ref_masked,details_json)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    level.upper(),
+                    component,
+                    event,
+                    result,
+                    correlation_id,
+                    self.mask_user_id(user_id),
+                    details_json,
+                ),
+            )
+
+    def upsert_user(
+        self,
+        *,
+        user_id: int,
+        chat_id: int,
+        username: str = "",
+        first_name: str = "",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            con.execute(
+                """INSERT INTO user_bot_users
+                   (telegram_user_id,chat_id,username,first_name,access_state,created_at,last_seen_at)
+                   VALUES(?,?,?,?, 'pending', ?, ?)
+                   ON CONFLICT(telegram_user_id) DO UPDATE SET
+                     chat_id=excluded.chat_id,
+                     username=excluded.username,
+                     first_name=excluded.first_name,
+                     last_seen_at=excluded.last_seen_at""",
+                (int(user_id), int(chat_id), username[:64], first_name[:128], now, now),
+            )
+
+    def set_access_state(self, user_id: int, state: str) -> None:
+        if state not in {"pending", "active", "blocked"}:
+            raise ValueError("Invalid user access state.")
+        with self.connect() as con:
+            con.execute(
+                "UPDATE user_bot_users SET access_state=? WHERE telegram_user_id=?",
+                (state, int(user_id)),
+            )
+
+    def record_membership(
+        self,
+        *,
+        user_id: int,
+        channel_id: str,
+        member_status: str,
+        is_member: bool,
+        valid_until: float,
+        error_code: int | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            con.execute(
+                """INSERT INTO user_bot_memberships
+                   (telegram_user_id,channel_id,member_status,is_member,checked_at,valid_until,last_error_code)
+                   VALUES(?,?,?,?,?,?,?)
+                   ON CONFLICT(telegram_user_id) DO UPDATE SET
+                     channel_id=excluded.channel_id,
+                     member_status=excluded.member_status,
+                     is_member=excluded.is_member,
+                     checked_at=excluded.checked_at,
+                     valid_until=excluded.valid_until,
+                     last_error_code=excluded.last_error_code""",
+                (
+                    int(user_id), str(channel_id), str(member_status),
+                    1 if is_member else 0, now, float(valid_until), error_code,
+                ),
+            )
+            con.execute(
+                "UPDATE user_bot_users SET access_state=? WHERE telegram_user_id=?",
+                ("active" if is_member else "pending", int(user_id)),
+            )
+
+    def has_valid_membership(self, user_id: int, channel_id: str, now: float) -> bool:
+        with self.connect() as con:
+            row = con.execute(
+                """SELECT is_member,valid_until,channel_id
+                   FROM user_bot_memberships WHERE telegram_user_id=?""",
+                (int(user_id),),
+            ).fetchone()
+        return bool(
+            row
+            and row["is_member"] == 1
+            and row["channel_id"] == str(channel_id)
+            and row["valid_until"] > float(now)
+        )
+
+    def add_symbol(
+        self,
+        *,
+        user_id: int,
+        ins_code: str,
+        symbol: str,
+        name: str = "",
+        flow: str = "",
+    ) -> bool:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            result = con.execute(
+                """INSERT OR IGNORE INTO user_bot_symbols
+                   (telegram_user_id,ins_code,symbol,name,flow,added_at)
+                   VALUES(?,?,?,?,?,?)""",
+                (int(user_id), str(ins_code), symbol[:64], name[:256], flow[:128], now),
+            )
+        return result.rowcount == 1
+
+    def remove_symbol(self, *, user_id: int, ins_code: str) -> bool:
+        with self.connect() as con:
+            result = con.execute(
+                "DELETE FROM user_bot_symbols WHERE telegram_user_id=? AND ins_code=?",
+                (int(user_id), str(ins_code)),
+            )
+        return result.rowcount == 1
+
+    def get_user_symbols(self, user_id: int) -> list[dict]:
+        with self.connect() as con:
+            rows = con.execute(
+                """SELECT ins_code,symbol,name,flow,added_at
+                   FROM user_bot_symbols WHERE telegram_user_id=?
+                   ORDER BY symbol COLLATE NOCASE""",
+                (int(user_id),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_subscribed_ins_codes(self) -> list[str]:
+        with self.connect() as con:
+            rows = con.execute(
+                "SELECT DISTINCT ins_code FROM user_bot_symbols ORDER BY ins_code"
+            ).fetchall()
+        return [row["ins_code"] for row in rows]
+
+    def record_update(self, update_id: int) -> bool:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            result = con.execute(
+                "INSERT OR IGNORE INTO user_bot_updates(update_id,processed_at) VALUES(?,?)",
+                (int(update_id), now),
+            )
+        return result.rowcount == 1
+
+    def next_update_offset(self) -> int:
+        with self.connect() as con:
+            row = con.execute("SELECT MAX(update_id) AS max_id FROM user_bot_updates").fetchone()
+        return int(row["max_id"] or 0) + 1
