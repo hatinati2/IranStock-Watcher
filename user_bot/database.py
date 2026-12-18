@@ -10,6 +10,16 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+MAX_NOTIFICATION_AGE_SECONDS = 72 * 60 * 60
+
+def _iso_epoch(value) -> float | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
 from pathlib import Path
 from typing import Iterator
 
@@ -137,6 +147,7 @@ class UserBotDatabase:
                     body TEXT NOT NULL DEFAULT '',
                     published_at TEXT NOT NULL DEFAULT '',
                     url TEXT NOT NULL DEFAULT '',
+                    published_epoch REAL,
                     created_at TEXT NOT NULL,
                     UNIQUE(source, external_id)
                 );
@@ -149,6 +160,7 @@ class UserBotDatabase:
                         CHECK(status IN ('pending','sent','failed','skipped')),
                     attempts INTEGER NOT NULL DEFAULT 0,
                     next_attempt REAL NOT NULL DEFAULT 0,
+                    eligible_after REAL NOT NULL DEFAULT 0,
                     last_error TEXT NOT NULL DEFAULT '',
                     sent_at TEXT NOT NULL DEFAULT '',
                     UNIQUE(message_id, telegram_user_id),
@@ -176,6 +188,37 @@ class UserBotDatabase:
                 CREATE INDEX IF NOT EXISTS idx_user_bot_logs_component
                     ON user_bot_logs(component, level, id DESC);
             """)
+            # Existing databases are migrated in place. Legacy queued rows have
+            # no trustworthy publication/cutoff metadata, so suppress them
+            # rather than replaying months of historical reports.
+            message_columns = {
+                row["name"] for row in con.execute("PRAGMA table_info(user_bot_messages)")
+            }
+            if "published_epoch" not in message_columns:
+                con.execute("ALTER TABLE user_bot_messages ADD COLUMN published_epoch REAL")
+            delivery_columns = {
+                row["name"] for row in con.execute("PRAGMA table_info(user_bot_deliveries)")
+            }
+            if "eligible_after" not in delivery_columns:
+                con.execute(
+                    "ALTER TABLE user_bot_deliveries ADD COLUMN eligible_after REAL NOT NULL DEFAULT 0"
+                )
+            con.execute(
+                """UPDATE user_bot_deliveries
+                   SET status='skipped',
+                       attempts=attempts+1,
+                       last_error='Legacy pending delivery suppressed by safe-start migration.'
+                   WHERE status='pending'
+                     AND (
+                       eligible_after<=0
+                       OR NOT EXISTS (
+                           SELECT 1 FROM user_bot_messages m
+                           WHERE m.id=user_bot_deliveries.message_id
+                             AND m.published_epoch IS NOT NULL
+                             AND m.published_epoch>=user_bot_deliveries.eligible_after
+                       )
+                     )"""
+            )
 
     @staticmethod
     def mask_user_id(user_id: int | str | None) -> str:
@@ -438,6 +481,7 @@ class UserBotDatabase:
         body: str = "",
         published_at: str = "",
         url: str = "",
+        published_epoch: float | None = None,
     ) -> tuple[bool, int]:
         if source not in {"tsetmc", "codal"}:
             raise ValueError("Unsupported user-bot message source.")
@@ -445,37 +489,68 @@ class UserBotDatabase:
         with self.connect() as con:
             inserted = con.execute(
                 """INSERT OR IGNORE INTO user_bot_messages
-                   (source,external_id,ins_code,symbol,title,body,published_at,url,created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                   (source,external_id,ins_code,symbol,title,body,published_at,url,published_epoch,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (
                     source, str(external_id), str(ins_code), str(symbol)[:64],
                     str(title)[:1000], str(body)[:3000], str(published_at)[:64],
-                    str(url)[:1000], now,
+                    str(url)[:1000],
+                    float(published_epoch) if published_epoch is not None else None,
+                    now,
                 ),
             )
             if inserted.rowcount != 1:
                 return False, 0
             message_id = inserted.lastrowid
+            # Fail closed when publication time is missing, too old, or
+            # implausibly in the future. New subscriptions never receive history.
+            event_epoch = float(published_epoch) if published_epoch is not None else None
+            now_epoch = time.time()
+            if (
+                event_epoch is None
+                or event_epoch < now_epoch - MAX_NOTIFICATION_AGE_SECONDS
+                or event_epoch > now_epoch + 300
+            ):
+                return True, 0
+
             if source == "codal":
                 candidates = con.execute(
-                    "SELECT DISTINCT telegram_user_id,symbol FROM user_bot_symbols"
+                    """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
+                       FROM user_bot_symbols s
+                       JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id"""
                 ).fetchall()
                 symbol_key = _normalized_symbol_key(symbol)
-                users = [
-                    row for row in candidates
-                    if _normalized_symbol_key(row["symbol"]) == symbol_key
-                ]
+                by_user = {}
+                for row in candidates:
+                    if _normalized_symbol_key(row["symbol"]) != symbol_key:
+                        continue
+                    uid = int(row["telegram_user_id"])
+                    current = by_user.get(uid)
+                    if current is None or str(row["added_at"]) > str(current["added_at"]):
+                        by_user[uid] = row
+                users = list(by_user.values())
             else:
                 users = con.execute(
-                    "SELECT DISTINCT telegram_user_id FROM user_bot_symbols WHERE ins_code=?",
+                    """SELECT s.telegram_user_id,s.added_at,u.created_at
+                       FROM user_bot_symbols s
+                       JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
+                       WHERE s.ins_code=?""",
                     (str(ins_code),),
                 ).fetchall()
             queued = 0
             for row in users:
+                created_epoch = _iso_epoch(row["created_at"])
+                added_epoch = _iso_epoch(row["added_at"])
+                if created_epoch is None or added_epoch is None:
+                    continue
+                eligible_after = max(created_epoch, added_epoch)
+                if event_epoch < eligible_after:
+                    continue
                 result = con.execute(
                     """INSERT OR IGNORE INTO user_bot_deliveries
-                       (message_id,telegram_user_id,status) VALUES(?,?,'pending')""",
-                    (message_id, row["telegram_user_id"]),
+                       (message_id,telegram_user_id,status,eligible_after)
+                       VALUES(?,?,'pending',?)""",
+                    (message_id, row["telegram_user_id"], eligible_after),
                 )
                 queued += max(0, result.rowcount)
         return True, queued
@@ -492,12 +567,46 @@ class UserBotDatabase:
                    JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
                    JOIN user_bot_messages m ON m.id=d.message_id
                    WHERE d.status='pending' AND d.next_attempt<=?
+                     AND d.eligible_after>0
+                     AND m.published_epoch IS NOT NULL
+                     AND m.published_epoch>=d.eligible_after
+                     AND m.published_epoch>=?
                    ORDER BY d.id LIMIT ?""",
-                (timestamp, max(1, min(int(limit), 200))),
+                (
+                    timestamp,
+                    timestamp - MAX_NOTIFICATION_AGE_SECONDS,
+                    max(1, min(int(limit), 200)),
+                ),
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def mark_delivery_sent(self, delivery_id: int) -> None:
+    def expire_stale_deliveries(self, *, now: float | None = None) -> int:
+        """Suppress pending deliveries without valid post-subscription freshness."""
+        timestamp = time.time() if now is None else float(now)
+        cutoff = timestamp - MAX_NOTIFICATION_AGE_SECONDS
+        with self.connect() as con:
+            result = con.execute(
+                """UPDATE user_bot_deliveries
+                   SET status='skipped',
+                       attempts=attempts+1,
+                       last_error='Notification expired or predates this user subscription.'
+                   WHERE status='pending'
+                     AND (
+                       eligible_after<=0
+                       OR NOT EXISTS (
+                           SELECT 1 FROM user_bot_messages m
+                           WHERE m.id=user_bot_deliveries.message_id
+                             AND m.published_epoch IS NOT NULL
+                             AND m.published_epoch>=user_bot_deliveries.eligible_after
+                             AND m.published_epoch>=?
+                             AND m.published_epoch<=?
+                       )
+                     )""",
+                (cutoff, timestamp + 300),
+            )
+        return max(0, result.rowcount)
+
+    def mark_delivery_sent(self, delivery_id: int) -> None
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self.connect() as con:
             con.execute(
