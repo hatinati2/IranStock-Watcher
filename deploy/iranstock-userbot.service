@@ -1,0 +1,24 @@
+[Unit]
+Description=IranStock Watcher User Telegram Bot
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=iranstock
+Group=iranstock
+WorkingDirectory=/opt/iranstock-watcher/app
+EnvironmentFile=/etc/iranstock-userbot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/iranstock-watcher/venv/bin/python -m user_bot.bot
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/iranstock-watcher/data
+
+[Install]
+WantedBy=multi-user.target
