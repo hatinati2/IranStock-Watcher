@@ -627,14 +627,19 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertIsNone(second_details["http_status"])
         self.assertTrue(second_details["cooldown_already_active"])
 
-    def test_codal_rate_limit_uses_180_second_fallback_without_retry_after(self):
+    def test_codal_rate_limit_uses_one_hour_fallback_and_persists_across_restart(self):
         class RateLimitedSession:
+            def __init__(self):
+                self.calls = 0
+
             def get(self, url, **kwargs):
+                self.calls += 1
                 return FakeResponse({"message": "rate limited"}, status_code=429)
 
+        first_session = RateLimitedSession()
         collector = UserMarketCollector(
             self.db,
-            session=RateLimitedSession(),
+            session=first_session,
             tsetmc_pause_seconds=0,
             codal_pause_seconds=1,
         )
@@ -643,10 +648,30 @@ class UserBotIsolationTests(unittest.TestCase):
             collector._codal_search("فولاد")
 
         error = raised.exception
-        self.assertEqual(error.cooldown_seconds, 180)
+        self.assertEqual(error.cooldown_seconds, 3600)
         self.assertIsNone(error.retry_after_header)
-        self.assertEqual(error.retry_after_seconds, 180)
+        self.assertEqual(error.retry_after_seconds, 3600)
         self.assertFalse(error.already_active)
+        self.assertEqual(first_session.calls, 1)
+
+        # A newly constructed collector (e.g. after a service restart) must
+        # honor the persisted cooldown and must not make another HTTP request.
+        second_session = RateLimitedSession()
+        restarted_collector = UserMarketCollector(
+            self.db,
+            session=second_session,
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+        with self.assertRaises(CodalRateLimitError) as restarted:
+            restarted_collector._codal_search("فولاد")
+
+        self.assertTrue(restarted.exception.already_active)
+        self.assertGreaterEqual(restarted.exception.cooldown_seconds, 3598)
+        self.assertEqual(second_session.calls, 0)
+        state = self.db.get_state("codal_rate_limit_state", {})
+        self.assertEqual(state["retry_after_seconds"], 3600)
+        self.assertGreater(state["cooldown_until_epoch"], time.time())
 
     def test_codal_collector_baselines_then_enqueues_new_report(self):
         self.db.upsert_user(user_id=77777, chat_id=77777)
