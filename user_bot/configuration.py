@@ -138,7 +138,8 @@ def read_user_bot_configuration(path: str | Path) -> dict[str, str]:
     database_path = values["database_path"]
     if database_path and (
         not database_path.startswith("/")
-        or any(ch.isspace() or ch in "\\r\\n\\x00\"'=" for ch in database_path)
+        or any(ch.isspace() for ch in database_path)
+        or any(ch in {"\x00", '"', "'", "=", "\\"} for ch in database_path)
         or ".." in Path(database_path).parts
     ):
         raise UserBotConfigurationError("مسیر دیتابیس مستقل ربات معتبر نیست.")
