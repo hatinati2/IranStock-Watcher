@@ -406,6 +406,28 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual({row["telegram_user_id"] for row in pending}, {11111, 22222})
         self.assertNotIn(33333, {row["telegram_user_id"] for row in pending})
 
+    def test_codal_event_routes_to_all_users_with_same_normalized_symbol(self):
+        for user_id, code, symbol in (
+            (80808, "ins-codal-a", "وسكاب"),
+            (90909, "ins-codal-b", "وسکاب"),
+        ):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+            self.db.add_symbol(user_id=user_id, ins_code=code, symbol=symbol)
+        inserted, queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-normalized-symbol",
+            ins_code="ins-codal-a",
+            symbol="وسكاب",
+            title="اطلاعیه نماد مشترک",
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 2)
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(
+            {row["telegram_user_id"] for row in pending},
+            {80808, 90909},
+        )
+
     def test_dispatch_sends_only_to_members_with_matching_symbol_subscription(self):
         for user_id in (11111, 22222, 33333):
             self.db.upsert_user(user_id=user_id, chat_id=user_id)
