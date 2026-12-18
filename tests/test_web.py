@@ -620,6 +620,7 @@ class WatcherWebTests(unittest.TestCase):
 
 
     def test_user_bot_service_actions_use_only_scoped_systemd_units(self):
+        self.login()
         self._save_user_bot_config()
         completed = watcher.subprocess.CompletedProcess([], 0, stdout="", stderr="")
         expected = [
