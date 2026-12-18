@@ -42,6 +42,13 @@ from user_bot.configuration import (
 )
 from user_bot.telegram_api import TelegramBotAPI
 from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
+from full_backup import (
+    MAX_BACKUP_BYTES,
+    FullBackupError,
+    backup_key_status,
+    create_full_backup,
+    restore_full_backup,
+)
 from werkzeug.security import check_password_hash
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +57,8 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
 USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-bot.sqlite3")))
 USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
+FULL_BACKUP_KEY_PATH = Path(os.environ.get("FULL_BACKUP_KEY_PATH", "/etc/iranstock-watcher-backup.key"))
+FULL_BACKUP_RESTORE_DIR = DATA_DIR / "full-backup-restore"
 USER_BOT_SERVICE_NAME = "iranstock-userbot.service"
 USER_BOT_ENABLE_HELPER_SERVICE_NAME = "iranstock-userbot-enable.service"
 USER_BOT_DISABLE_HELPER_SERVICE_NAME = "iranstock-userbot-disable.service"
@@ -91,7 +100,7 @@ DEFAULTS = {
 app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"), static_url_path=PANEL_PATH + "/static")
 app.secret_key = SESSION_SECRET
 app.config.update(
-    MAX_CONTENT_LENGTH=10 * 1024 * 1024 + 64 * 1024,
+    MAX_CONTENT_LENGTH=MAX_BACKUP_BYTES + 64 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Strict",
     SESSION_COOKIE_SECURE=False,
@@ -1299,6 +1308,114 @@ def user_bot_user_overview(query: str = "") -> dict:
         "total_users": len(users),
         "total_symbols": len(symbols),
     }
+
+
+@bp.route("/full-backup")
+@login_required
+def full_backup_page():
+    return render_template(
+        "full_backup.html",
+        csrf=csrf_token(),
+        panel_path=PANEL_PATH,
+        key_status=backup_key_status(FULL_BACKUP_KEY_PATH),
+        key_path=str(FULL_BACKUP_KEY_PATH),
+        recovery_env_path=str(FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"),
+    )
+
+
+@bp.route("/full-backup/download")
+@login_required
+def full_backup_download():
+    try:
+        if not USER_BOT_DB_PATH.is_file():
+            UserBotDatabase(USER_BOT_DB_PATH).initialize()
+        payload = create_full_backup(
+            manager_db_path=DB_PATH,
+            user_bot_db_path=USER_BOT_DB_PATH,
+            user_bot_config_path=USER_BOT_CONFIG_PATH,
+            key_path=FULL_BACKUP_KEY_PATH,
+            environment=os.environ,
+        )
+    except FullBackupError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("panel.full_backup_page"))
+    filename = "iranstock-full-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".iransbackup"
+    response = send_file(
+        io.BytesIO(payload),
+        mimetype="application/vnd.iranstock.full-backup",
+        as_attachment=True,
+        download_name=filename,
+        max_age=0,
+    )
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
+@bp.route("/full-backup/restore", methods=["POST"])
+@login_required
+def full_backup_restore():
+    worker = get_worker()
+    if worker.running:
+        flash("برای بازیابی کامل، ابتدا پایشگر مدیر را از داشبورد متوقف کن.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+
+    service = user_bot_service_status()
+    if (
+        not service.get("available")
+        or service.get("active_state") != "inactive"
+        or service.get("enabled_state") != "disabled"
+    ):
+        flash(
+            "برای بازیابی کامل، سرویس ربات کاربران باید قابل بررسی، inactive و disabled باشد. "
+            "ابتدا آن را متوقف و شروع خودکارش را غیرفعال کن.",
+            "error",
+        )
+        return redirect(url_for("panel.full_backup_page"))
+
+    uploaded = request.files.get("backup_file")
+    if uploaded is None or not uploaded.filename:
+        flash("فایل بک‌آپ کامل رمزگذاری‌شده را انتخاب کن.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+    if not uploaded.filename.lower().endswith(".iransbackup"):
+        flash("فقط فایل با پسوند iransbackup پذیرفته می‌شود.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+    raw_backup = uploaded.stream.read(MAX_BACKUP_BYTES + 1)
+    if len(raw_backup) > MAX_BACKUP_BYTES:
+        flash("حجم فایل بک‌آپ از حد مجاز ۲۵۶ مگابایت بیشتر است.", "error")
+        return redirect(url_for("panel.full_backup_page"))
+
+    try:
+        result = restore_full_backup(
+            raw_backup,
+            manager_db_path=DB_PATH,
+            user_bot_db_path=USER_BOT_DB_PATH,
+            user_bot_config_path=USER_BOT_CONFIG_PATH,
+            key_path=FULL_BACKUP_KEY_PATH,
+            recovery_dir=FULL_BACKUP_RESTORE_DIR,
+            current_environment=os.environ,
+        )
+        flash(
+            "اطلاعات پنل مدیر، تنظیمات ربات‌ها، کاربران، واچ‌لیست‌ها، پیام‌ها و سوابق بازیابی شدند. "
+            "صف‌های قدیمی در انتظار ارسال متوقف شدند؛ پایشگر مدیر و ربات کاربران خودکار شروع نمی‌شوند. "
+            "کاربران ربات برای تأیید عضویت باید دوباره /start را بفرستند.",
+            "success",
+        )
+        flash(
+            "برای بازگرداندن نام کاربری، رمز پنل و مسیر ورود قبلی، این فرمان را با root از SSH اجرا کن؛ "
+            "سپس مسیر و اطلاعات ورود قبلی فعال می‌شود:\n"
+            "sudo install -o root -g root -m 0600 "
+            + result["manager_environment_path"]
+            + " /etc/iranstock-watcher.env && sudo systemctl restart iranstock-watcher.service",
+            "warning",
+        )
+    except FullBackupError as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning("Full backup restore failed (%s)", type(exc).__name__)
+        flash("بازیابی کامل ناموفق بود؛ وضعیت دیتابیس‌ها و مجوز مسیر مقصد را بررسی کن.", "error")
+    return redirect(url_for("panel.full_backup_page"))
 
 
 @bp.route("/user-bot/backup")
