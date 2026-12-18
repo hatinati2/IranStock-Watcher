@@ -696,7 +696,7 @@ class UserMarketCollector:
             except CodalRateLimitError as exc:
                 summary["rate_limited"] = True
                 summary["cooldown_seconds"] = exc.cooldown_seconds
-                summary["symbols_skipped_rate_limit"] = len(instruments) - index
+                summary["symbols_skipped_rate_limit"] = len(instruments) - index - (0 if exc.already_active else 1)
                 self._log(
                     "WARNING", "codal_collector", "rate_limit_cooldown",
                     "cooldown", symbol=str(instrument.get("symbol", "")),
