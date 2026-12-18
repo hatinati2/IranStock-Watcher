@@ -301,6 +301,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(membership["last_error_code"], 400)
 
     def test_membership_failure_logs_telegram_description_method_and_retry_after_safely(self):
+        self.db.upsert_user(user_id=31313, chat_id=31313)
         secret_token = self.config.token
         description = f"Bad Request: invalid bot token {secret_token}"
         self.api.member_error = TelegramAPIError(
