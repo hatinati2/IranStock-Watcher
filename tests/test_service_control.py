@@ -47,14 +47,35 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertNotIn("enable iranstock-userbot.service", installer)
 
     def test_installer_keeps_plain_http_and_does_not_add_proxy_tls_or_firewall(self):
+        import re
+
         installer = (ROOT / "install.sh").read_text(encoding="utf-8").lower()
         panel_unit = (DEPLOY / "iranstock-watcher.service").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
+        # Ignore comments and explanatory echo/printf output. Only executable
+        # command lines are relevant; the installer may document that no
+        # firewall rules are changed.
+        executable_lines = []
+        for line in installer.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.match(r"^(echo|printf)\s", stripped):
+                continue
+            executable_lines.append(stripped)
+        commands = "\n".join(executable_lines)
+
         for forbidden in ("nginx", "certbot", "caddy", "apache2"):
-            self.assertNotIn(forbidden, installer)
+            self.assertIsNone(
+                re.search(rf"(^|[\s/]){forbidden}([\s]|$)", commands),
+                msg=f"Unexpected web proxy/TLS command: {forbidden}",
+            )
         for forbidden in ("ufw", "iptables", "nftables", "firewalld"):
-            self.assertNotIn(forbidden, installer)
+            self.assertIsNone(
+                re.search(rf"(^|[\s/]){forbidden}([\s]|$)", commands),
+                msg=f"Unexpected firewall command: {forbidden}",
+            )
 
         self.assertIn("--bind 0.0.0.0:${APP_PORT}", panel_unit)
         self.assertIn("پنل فقط با HTTP اجرا می‌شود", readme)
