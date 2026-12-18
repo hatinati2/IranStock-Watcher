@@ -11,11 +11,13 @@ class TelegramAPIError(RuntimeError):
         description: str,
         *,
         retry_after: int | None = None,
+        method: str | None = None,
     ):
         super().__init__(description)
         self.error_code = error_code
         self.description = description
         self.retry_after = retry_after
+        self.method = method
 
 
 class TelegramBotAPI:
@@ -44,7 +46,11 @@ class TelegramBotAPI:
         try:
             body = response.json()
         except ValueError as exc:
-            raise TelegramAPIError(response.status_code, "Telegram returned a non-JSON response.") from exc
+            raise TelegramAPIError(
+                response.status_code,
+                "Telegram returned a non-JSON response.",
+                method=method,
+            ) from exc
         if not isinstance(body, dict) or not body.get("ok"):
             error_code = body.get("error_code") if isinstance(body, dict) else response.status_code
             description = body.get("description", "Telegram API request failed.") if isinstance(body, dict) else "Telegram API request failed."
@@ -54,7 +60,12 @@ class TelegramBotAPI:
                 retry_after = int(retry_after) if retry_after is not None else None
             except (TypeError, ValueError):
                 retry_after = None
-            raise TelegramAPIError(error_code, str(description)[:300], retry_after=retry_after)
+            raise TelegramAPIError(
+                error_code,
+                str(description)[:300],
+                retry_after=retry_after,
+                method=method,
+            )
         return body.get("result")
 
     def close(self):

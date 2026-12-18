@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import signal
 import threading
 import time
@@ -86,6 +87,7 @@ class UserBot:
         self._running = False
 
     def _log(self, level, component, event, result, *, user_id=None, correlation_id="", details=None):
+        log_details = details or {}
         self.db.log(
             level=level,
             component=component,
@@ -93,16 +95,62 @@ class UserBot:
             result=result,
             user_id=user_id,
             correlation_id=correlation_id,
-            details=details or {},
+            details=log_details,
         )
-        getattr(LOGGER, level.lower(), LOGGER.info)(
-            "%s %s result=%s user=%s correlation=%s",
+        log_message = "%s %s result=%s user=%s correlation=%s"
+        log_values = (
             component,
             event,
             result,
             self.db.mask_user_id(user_id),
             correlation_id,
         )
+        # Keep Telegram's actionable error text visible in journalctl as well
+        # as in user_bot_logs.details_json. The description is sanitized before
+        # it reaches this method.
+        if log_details.get("telegram_error_description"):
+            log_message += " telegram_error_code=%s telegram_method=%s telegram_error_description=%r"
+            log_values += (
+                log_details.get("telegram_error_code"),
+                log_details.get("telegram_method"),
+                log_details["telegram_error_description"],
+            )
+            retry_after = log_details.get("telegram_retry_after_seconds")
+            if retry_after is not None:
+                log_message += " telegram_retry_after_seconds=%s"
+                log_values += (retry_after,)
+        getattr(LOGGER, level.lower(), LOGGER.info)(log_message, *log_values)
+
+    def _telegram_error_details(self, exc):
+        """Return safe, structured details for a Telegram Bot API error."""
+        if not isinstance(exc, TelegramAPIError):
+            return {}
+
+        description = str(exc.description or "Telegram API request failed.")
+        token = str(self.config.token or "").strip()
+        if token:
+            description = description.replace(token, "[REDACTED]")
+        # Defend against a token echoed in a URL or error body even if it is
+        # not exactly the token currently configured on this bot instance.
+        description = re.sub(
+            r"(?i)(https?://api\.telegram\.org/bot)[^/\s]+",
+            r"\1[REDACTED]",
+            description,
+        )
+        description = re.sub(
+            r"\b[0-9]{5,}:[A-Za-z0-9_-]{6,}\b",
+            "[REDACTED]",
+            description,
+        )
+
+        details = {
+            "telegram_error_code": exc.error_code,
+            "telegram_error_description": description[:300],
+            "telegram_method": exc.method,
+        }
+        if exc.retry_after is not None:
+            details["telegram_retry_after_seconds"] = exc.retry_after
+        return details
 
     @staticmethod
     def _is_member(member: dict) -> bool:
@@ -170,7 +218,10 @@ class UserBot:
                 "temporary_error",
                 user_id=user_id,
                 correlation_id=correlation_id,
-                details={"telegram_error_code": error_code, "error_type": type(exc).__name__},
+                details={
+                    **self._telegram_error_details(exc),
+                    "error_type": type(exc).__name__,
+                },
             )
             return None
 
@@ -273,7 +324,7 @@ class UserBot:
                     "ERROR", "telegram_delivery", "delivery_failed",
                     status, user_id=user_id, correlation_id=correlation_id,
                     details={
-                        "telegram_error_code": error_code,
+                        **self._telegram_error_details(exc),
                         "error_type": type(exc).__name__,
                         "retry_delay_seconds": delay if status == "pending" else 0,
                         "attempt": attempts,
@@ -356,7 +407,10 @@ class UserBot:
                 "update_processing_failed",
                 "retrying",
                 correlation_id=correlation_id,
-                details={"error_type": type(exc).__name__},
+                details={
+                    **self._telegram_error_details(exc),
+                    "error_type": type(exc).__name__,
+                },
             )
             return False
 
@@ -521,7 +575,7 @@ class UserBot:
                     "WARNING", "bot_updates", "callback_answer_failed", "ignored",
                     user_id=user_id, correlation_id=correlation_id,
                     details={
-                        "telegram_error_code": exc.error_code if isinstance(exc, TelegramAPIError) else None,
+                        **self._telegram_error_details(exc),
                         "error_type": type(exc).__name__,
                     },
                 )
@@ -605,7 +659,7 @@ class UserBot:
             self._log(
                 "CRITICAL", "worker_health", "bot_startup_failed", "error",
                 details={
-                    "telegram_error_code": exc.error_code if isinstance(exc, TelegramAPIError) else None,
+                    **self._telegram_error_details(exc),
                     "error_type": type(exc).__name__,
                 },
             )
@@ -636,7 +690,9 @@ class UserBot:
                         "bot_updates",
                         "poll_failed",
                         "retrying",
-                        details={"telegram_error_code": exc.error_code},
+                        details={
+                            **self._telegram_error_details(exc),
+                        },
                     )
                     stop_event.wait(3)
                 except Exception as exc:
