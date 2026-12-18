@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Mapping
 
 
-BACKUP_MAGIC = b"IRANSTOCK-FULL-BACKUP\x00"
 BACKUP_VERSION = 1
 MAX_BACKUP_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_FILES = 8
