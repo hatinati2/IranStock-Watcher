@@ -46,7 +46,6 @@ from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_teleg
 from full_backup import (
     MAX_BACKUP_BYTES,
     FullBackupError,
-    backup_key_status,
     create_full_backup,
     restore_full_backup,
 )
@@ -58,7 +57,6 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
 USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-bot.sqlite3")))
 USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
-FULL_BACKUP_KEY_PATH = Path(os.environ.get("FULL_BACKUP_KEY_PATH", "/etc/iranstock-watcher-backup.key"))
 FULL_BACKUP_RESTORE_DIR = DATA_DIR / "full-backup-restore"
 USER_BOT_SERVICE_NAME = "iranstock-userbot.service"
 USER_BOT_ENABLE_HELPER_SERVICE_NAME = "iranstock-userbot-enable.service"
@@ -1369,11 +1367,9 @@ def full_backup_page():
         "full_backup.html",
         csrf=csrf_token(),
         panel_path=PANEL_PATH,
-        key_status=backup_key_status(FULL_BACKUP_KEY_PATH),
-        key_path=str(FULL_BACKUP_KEY_PATH),
         recovery_env_path=str(FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"),
         apply_command=full_backup_apply_command(),
-        pre_restore_path=str(FULL_BACKUP_RESTORE_DIR / "pre-restore.iransbackup"),
+        pre_restore_path=str(FULL_BACKUP_RESTORE_DIR / "pre-restore.zip"),
     )
 
 
@@ -1389,16 +1385,15 @@ def full_backup_download():
             manager_db_path=DB_PATH,
             user_bot_db_path=USER_BOT_DB_PATH,
             user_bot_config_path=USER_BOT_CONFIG_PATH,
-            key_path=FULL_BACKUP_KEY_PATH,
             environment=full_backup_environment(),
         )
     except FullBackupError as exc:
         flash(str(exc), "error")
         return redirect(url_for("panel.full_backup_page"))
-    filename = "iranstock-full-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".iransbackup"
+    filename = "iranstock-full-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".zip"
     response = send_file(
         io.BytesIO(payload),
-        mimetype="application/vnd.iranstock.full-backup",
+        mimetype="application/zip",
         as_attachment=True,
         download_name=filename,
         max_age=0,
@@ -1432,10 +1427,10 @@ def full_backup_restore():
 
     uploaded = request.files.get("backup_file")
     if uploaded is None or not uploaded.filename:
-        flash("فایل بک‌آپ کامل رمزگذاری‌شده را انتخاب کن.", "error")
+        flash("فایل ZIP بک‌آپ کامل را انتخاب کن.", "error")
         return redirect(url_for("panel.full_backup_page"))
-    if not uploaded.filename.lower().endswith(".iransbackup"):
-        flash("فقط فایل با پسوند iransbackup پذیرفته می‌شود.", "error")
+    if not uploaded.filename.lower().endswith(".zip"):
+        flash("فقط فایل ZIP با پسوند zip پذیرفته می‌شود.", "error")
         return redirect(url_for("panel.full_backup_page"))
     raw_backup = uploaded.stream.read(MAX_BACKUP_BYTES + 1)
     if len(raw_backup) > MAX_BACKUP_BYTES:
@@ -1452,7 +1447,6 @@ def full_backup_restore():
             manager_db_path=DB_PATH,
             user_bot_db_path=USER_BOT_DB_PATH,
             user_bot_config_path=USER_BOT_CONFIG_PATH,
-            key_path=FULL_BACKUP_KEY_PATH,
             recovery_dir=FULL_BACKUP_RESTORE_DIR,
             current_environment=full_backup_environment(),
         )
