@@ -510,6 +510,19 @@ def restore_full_backup(
     if any(path.is_symlink() for path in (manager_path, user_bot_path, config_path, recovery_path)):
         raise FullBackupError("مسیر یکی از فایل‌های مقصد پیوند نمادین است.")
 
+    # Keep one encrypted rollback point for any existing destination before replacement.
+    recovery_path.mkdir(parents=True, exist_ok=True)
+    pre_restore_path = recovery_path / "pre-restore.iransbackup"
+    if manager_path.is_file() and user_bot_path.is_file():
+        safety_backup = create_full_backup(
+            manager_db_path=manager_path,
+            user_bot_db_path=user_bot_path,
+            user_bot_config_path=config_path,
+            key_path=key_path,
+            environment=current_environment,
+        )
+        _write_bytes_atomic(pre_restore_path, safety_backup, mode=0o600)
+
     manager_data = _prepare_manager_database(members[ARCHIVE_DB_MANAGER], manager_path)
     user_bot_data = _prepare_user_bot_database(members[ARCHIVE_DB_USER_BOT])
     recovered_environment = _render_recovery_environment(
@@ -586,4 +599,5 @@ def restore_full_backup(
         "manager_environment_path": str(recovery_path / "iranstock-watcher.env"),
         "app_version": str(manifest.get("app_version", "")),
         "created_at": str(manifest.get("created_at", "")),
+        "pre_restore_path": str(pre_restore_path) if pre_restore_path.exists() else "",
     }
