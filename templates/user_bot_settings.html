@@ -103,6 +103,31 @@
         </section>
       </main>
 
+        <section class="panel">
+          <div class="config-panel-heading">
+            <h2>منابع سه‌گانه دریافت اطلاعیه کدال</h2>
+            <span class="user-bot-state member">تعویض خودکار</span>
+          </div>
+          <div class="panel-body">
+            <p class="note">ربات منابع را به ترتیب زیر امتحان می‌کند. با خطای HTTP، قطع ارتباط، پاسخ نامعتبر یا محدودیت ۴۲۹، به منبع بعدی می‌رود. اگر منبع اول در دوره محدودیت باشد، تا پایان آن دوره دوباره درخواست نمی‌زند.</p>
+            <ol class="link-stack">
+              <li>
+                <strong>اول: جست‌وجوی مستقیم کدال</strong>
+                <div class="note" dir="ltr">https://search.codal.ir/api/search/v2/q</div>
+              </li>
+              <li>
+                <strong>دوم: فهرست اطلاعیه هر نماد در TSETMC</strong>
+                <div class="note" dir="ltr">https://cdn.tsetmc.com/api/Codal/GetPreparedDataByInsCode/20/{InsCode}</div>
+              </li>
+              <li>
+                <strong>سوم: فهرست عمومی اطلاعیه‌های TSETMC</strong>
+                <div class="note" dir="ltr">https://cdn.tsetmc.com/api/Codal/GetPreparedData/100</div>
+              </li>
+            </ol>
+            <p class="note config-security-note">دو مسیر TSETMC در این سرور با پاسخ HTTP 200 آزمایش شده‌اند. صفحه HTML ‏ReportList.aspx فقط قالب Angular برگرداند و به‌عنوان منبع داده استفاده نمی‌شود. شناسه TracingNo برای حذف اطلاعیه‌های تکراری بین منابع مشترک است؛ محدودیت ۷۲ ساعت و جلوگیری از ارسال سوابق قدیمی نیز حفظ می‌شود. دو مسیر TSETMC هر دو روی سرویس CDN تی‌ست‌ام‌سی هستند و جایگزین مستقل از آن دامنه محسوب نمی‌شوند.</p>
+          </div>
+        </section>
+
       <aside class="side-column">
         <section class="panel">
           <div class="config-panel-heading"><h2>مدیریت سرویس مستقل</h2></div>
