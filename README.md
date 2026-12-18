@@ -20,6 +20,14 @@
 curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/main/install.sh | sudo bash
 ```
 
+اگر قابلیت ربات مستقل کاربران هنوز در شاخه اصلی ادغام نشده و می‌خواهی نسخه آزمایشی آن را روی یک **سرور تازه** نصب کنی، شاخه را صریحاً تعیین کن:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/feature/user-telegram-bot/install.sh | sudo env INSTALL_BRANCH=feature/user-telegram-bot bash
+```
+
+پس از ادغام Pull Request، دستور نصب معمولی بالا از شاخه `main` استفاده می‌کند. برای ارتقای سروری که از قبل نصب شده است، هرگز `install.sh` را اجرا نکن؛ از `update.sh` و راهنمای مهاجرت ربات مستقل استفاده کن.
+
 ## نصب مرحله‌ای (روش جایگزین)
 
 ```bash
