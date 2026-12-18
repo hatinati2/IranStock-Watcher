@@ -370,128 +370,258 @@ class UserMarketCollector:
         ins_code = str(instrument["ins_code"])
         symbol = str(instrument["symbol"])
         state_key = f"codal_seen_{ins_code}"
+        backfill_key = f"codal_backfill_page_{ins_code}"
+        baseline_backfill_key = f"codal_baseline_backfill_{ins_code}"
+
         previous = self.db.get_state(state_key, None)
         seen = set(previous or [])
         baseline = previous is None
+        baseline_backfill = bool(self.db.get_state(baseline_backfill_key, False))
+        pending_page = self.db.get_state(backfill_key, None)
+        try:
+            pending_page = max(1, int(pending_page)) if pending_page else None
+        except (TypeError, ValueError):
+            pending_page = None
 
-        # Codal returns 20 results per page, newest first. In the common case
-        # page one contains a previously seen report, so only one request is
-        # made. We continue through older pages only when the entire page is
-        # new, stopping at a known report, the 72-hour freshness boundary, an
-        # empty/short page, or a hard safety cap.
-        new_reports = []
-        new_report_ids = set()
+        # Codal returns 20 results per page, newest first. The regular scan
+        # starts at page one and stops at the first page containing known IDs.
+        # If a burst exceeds the per-cycle cap, a separate cursor continues the
+        # older pages on later cycles. The cursor is shifted by newly discovered
+        # head records so page-number pagination does not skip rows when newer
+        # reports are inserted between cycles.
         scanned_ids = []
         scanned_set = set()
+        latest_new_reports = []
+        latest_new_ids = set()
+        backfill_new_reports = []
+        backfill_new_ids = set()
         pages_read = 0
-        reached_seen_boundary = False
-        reached_age_boundary = False
-        reached_total_boundary = False
-        last_page_was_full = False
         total_pages = None
         cutoff = time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
+        head_truncated = False
+        backfill_truncated = False
+        reached_total = False
 
-        for page in range(1, CODAL_MAX_PAGES_PER_SYMBOL + 1):
-            if total_pages is not None and page > total_pages:
-                break
+        def fetch_page(page: int) -> list[dict]:
+            nonlocal total_pages, pages_read
             result = self._codal_search(symbol, page=page)
-            if page == 1:
+            if total_pages is None and page == 1:
                 try:
                     total_count = int(digits_ascii(result.get("Total", 0)).replace(",", ""))
-                    if total_count > 0:
-                        total_pages = (total_count + CODAL_PAGE_SIZE - 1) // CODAL_PAGE_SIZE
+                    if total_count >= 0:
+                        total_pages = (
+                            total_count + CODAL_PAGE_SIZE - 1
+                        ) // CODAL_PAGE_SIZE
                 except (TypeError, ValueError):
                     total_pages = None
             reports = result.get("Letters", [])
             if not isinstance(reports, list):
                 raise RuntimeError("Codal report list is invalid.")
             pages_read += 1
-            matching_reports = []
-            page_has_seen_id = False
-            page_epochs = []
+            return reports
 
+        def inspect_page(reports: list, target: list, target_ids: set):
+            page_ids = []
+            page_epochs = []
+            page_has_known = False
             for report in reports:
                 if not isinstance(report, dict):
                     continue
-                report_symbol = str(codal_field(report, "Symbol", "symbol") or "").strip()
+                report_symbol = str(
+                    codal_field(report, "Symbol", "symbol") or ""
+                ).strip()
                 if normalize_symbol(report_symbol) != normalize_symbol(symbol):
                     continue
                 external_id = self._codal_external_id(report)
+                known_before_page = external_id in seen or external_id in scanned_set
+                page_ids.append(external_id)
+                epoch = codal_published_epoch(report)
+                page_epochs.append(epoch)
+                if known_before_page:
+                    page_has_known = True
+                elif external_id not in target_ids:
+                    target_ids.add(external_id)
+                    target.append((external_id, report))
                 if external_id not in scanned_set:
                     scanned_set.add(external_id)
                     scanned_ids.append(external_id)
-                matching_reports.append(report)
-                epoch = codal_published_epoch(report)
-                page_epochs.append(epoch)
-                if external_id in seen:
-                    page_has_seen_id = True
-                elif not baseline and external_id not in new_report_ids:
-                    new_report_ids.add(external_id)
-                    new_reports.append((external_id, report))
-
-            last_page_was_full = len(reports) >= CODAL_PAGE_SIZE
-            if not reports or not matching_reports:
-                break
-            if page_has_seen_id:
-                reached_seen_boundary = True
-                break
-            if page_epochs and all(
+            page_all_known = bool(page_ids) and all(
+                external_id in seen or external_id in page_ids[:0]
+                for external_id in page_ids
+            )
+            # IDs discovered earlier in the current scan are also known when a
+            # later page overlaps because page offsets shifted.
+            if page_ids:
+                page_all_known = all(
+                    external_id in seen or external_id in ids_before_page
+                    for external_id in page_ids
+                )
+            page_all_old = bool(page_epochs) and all(
                 epoch is not None and epoch < cutoff for epoch in page_epochs
-            ):
-                reached_age_boundary = True
+            )
+            return {
+                "page_ids": page_ids,
+                "has_known": page_has_known,
+                "all_known": page_all_known,
+                "all_old": page_all_old,
+            }
+
+        def shift_page_cursor(page: int | None, newly_inserted: int) -> int | None:
+            if page is None:
+                return None
+            offset = (page - 1) * CODAL_PAGE_SIZE + max(0, newly_inserted)
+            return offset // CODAL_PAGE_SIZE + 1
+
+        # Latest/head scan. Keep the IDs known before each page so overlapping
+        # page boundaries do not cause duplicate work.
+        head_next_page = 1
+        for page in range(1, CODAL_MAX_PAGES_PER_SYMBOL + 1):
+            if total_pages is not None and page > total_pages:
+                reached_total = True
+                break
+            reports = fetch_page(page)
+            ids_before_page = set(seen) | set(scanned_set)
+            inspected = inspect_page(reports, latest_new_reports, latest_new_ids)
+            head_next_page = page + 1
+            if not reports or not inspected["page_ids"]:
+                reached_total = True
+                break
+            if inspected["has_known"] or inspected["all_old"]:
                 break
             if total_pages is not None and page >= total_pages:
-                reached_total_boundary = True
+                reached_total = True
                 break
-            if not last_page_was_full:
+            if len(reports) < CODAL_PAGE_SIZE:
+                reached_total = True
                 break
+            if page == CODAL_MAX_PAGES_PER_SYMBOL:
+                head_truncated = True
 
-        pagination_truncated = (
-            pages_read >= CODAL_MAX_PAGES_PER_SYMBOL
-            and last_page_was_full
-            and not reached_seen_boundary
-            and not reached_age_boundary
-            and not reached_total_boundary
+        # Move the continuation cursor by all new IDs observed in the head
+        # pages. If the head itself reached the cap, resume at the earliest
+        # unscanned page rather than skipping the range between old cursors.
+        shifted_pending_page = shift_page_cursor(
+            pending_page, len(latest_new_ids)
+        )
+        if head_truncated:
+            next_page = head_next_page
+            if shifted_pending_page is not None:
+                pending_page = min(next_page, shifted_pending_page)
+            else:
+                pending_page = next_page
+        else:
+            pending_page = shifted_pending_page
+
+        # Continue older pages within the same total per-symbol request budget.
+        # During a multi-cycle initial baseline, these continuation pages are
+        # marked seen but never delivered as historical backlog.
+        if pending_page is not None and pages_read < CODAL_MAX_PAGES_PER_SYMBOL:
+            page = pending_page
+            while pages_read < CODAL_MAX_PAGES_PER_SYMBOL:
+                if total_pages is not None and page > total_pages:
+                    pending_page = None
+                    reached_total = True
+                    break
+                reports = fetch_page(page)
+                ids_before_page = set(seen) | set(scanned_set)
+                inspected = inspect_page(
+                    reports, backfill_new_reports, backfill_new_ids
+                )
+                if not reports or not inspected["page_ids"]:
+                    pending_page = None
+                    reached_total = True
+                    break
+                if inspected["all_known"] or inspected["all_old"]:
+                    pending_page = None
+                    reached_total = True
+                    break
+                if total_pages is not None and page >= total_pages:
+                    pending_page = None
+                    reached_total = True
+                    break
+                if len(reports) < CODAL_PAGE_SIZE:
+                    pending_page = None
+                    reached_total = True
+                    break
+                page += 1
+                pending_page = page
+            if pending_page is not None and pages_read >= CODAL_MAX_PAGES:
+                backfill_truncated = True
+
+        if head_truncated and pending_page is None:
+            pending_page = head_next_page
+        pagination_truncated = bool(head_truncated or backfill_truncated)
+
+        # Only the first successful observation is an unconditional baseline.
+        # If that baseline needed multiple cycles, continuation rows are also
+        # suppressed. Fresh rows arriving meanwhile on page one are still
+        # eligible and can be sent normally on subsequent polls.
+        if baseline and pending_page is not None:
+            baseline_backfill = True
+        elif baseline and pending_page is None:
+            baseline_backfill = False
+        elif baseline_backfill and pending_page is None:
+            baseline_backfill = False
+
+        candidates = []
+        if not baseline:
+            candidates.extend(latest_new_reports)
+            if not baseline_backfill:
+                candidates.extend(backfill_new_reports)
+
+        # De-duplicate and enqueue oldest first, regardless of which cursor
+        # phase found the report.
+        unique_candidates = {}
+        for external_id, report in candidates:
+            unique_candidates.setdefault(external_id, report)
+        ordered_candidates = sorted(
+            unique_candidates.items(),
+            key=lambda item: codal_published_epoch(item[1]) or 0,
         )
 
         queued = 0
-        if not baseline:
-            # Pages arrive newest first; enqueue older new reports before newer
-            # ones to keep personal notification order chronological.
-            for external_id, report in reversed(new_reports):
-                title = str(codal_field(report, "Title", "title") or "اطلاعیه جدید کدال").strip()[:1000]
-                company = str(codal_field(report, "CompanyName", "company") or "").strip()[:500]
-                link = str(codal_field(report, "Url", "url") or "").strip()
-                if link and not link.startswith("http"):
-                    link = "https://www.codal.ir/" + link.lstrip("/")
-                if not link:
-                    link = "https://www.codal.ir/"
-                inserted, deliveries = self.db.enqueue_market_message(
-                    source="codal",
-                    external_id=external_id,
-                    ins_code=ins_code,
-                    symbol=symbol,
-                    title=title,
-                    body=company,
-                    published_at=codal_datetime_text(report),
-                    url=link,
-                    published_epoch=codal_published_epoch(report),
-                )
-                if inserted:
-                    queued += deliveries
+        for external_id, report in ordered_candidates:
+            title = str(
+                codal_field(report, "Title", "title") or "اطلاعیه جدید کدال"
+            ).strip()[:1000]
+            company = str(
+                codal_field(report, "CompanyName", "company") or ""
+            ).strip()[:500]
+            link = str(codal_field(report, "Url", "url") or "").strip()
+            if link and not link.startswith("http"):
+                link = "https://www.codal.ir/" + link.lstrip("/")
+            if not link:
+                link = "https://www.codal.ir/"
+            inserted, deliveries = self.db.enqueue_market_message(
+                source="codal",
+                external_id=external_id,
+                ins_code=ins_code,
+                symbol=symbol,
+                title=title,
+                body=company,
+                published_at=codal_datetime_text(report),
+                url=link,
+                published_epoch=codal_published_epoch(report),
+            )
+            if inserted:
+                queued += deliveries
 
         self.db.set_state(
             state_key,
             list(dict.fromkeys(scanned_ids + list(seen)))[:5000],
         )
+        self.db.set_state(backfill_key, pending_page)
+        self.db.set_state(baseline_backfill_key, baseline_backfill)
         return {
             "symbol": symbol,
             "reports_seen": len(scanned_ids),
-            "new_reports": len(new_reports),
+            "new_reports": len(ordered_candidates),
             "deliveries_queued": queued,
             "baseline": baseline,
             "pages_read": pages_read,
             "pagination_truncated": pagination_truncated,
+            "backfill_pending": pending_page is not None,
+            "baseline_backfill": baseline_backfill,
         }
 
     def poll_tsetmc(self) -> dict:
