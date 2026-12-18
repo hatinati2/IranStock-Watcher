@@ -21,8 +21,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Compile
-        run: python -m py_compile app.py user_bot/*.py
+        run: python -m py_compile app.py full_backup.py user_bot/*.py
       - name: Check installer shell syntax
-        run: bash -n install.sh update.sh install_singbox.sh install_xray.sh uninstall.sh
+        run: bash -n install.sh update.sh install_singbox.sh install_xray.sh uninstall.sh deploy/setup-full-backup-key.sh
       - name: Run regression tests
         run: python -m unittest discover -s tests -v
