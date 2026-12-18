@@ -165,3 +165,33 @@ button:disabled { cursor: not-allowed; opacity: .42; filter: saturate(.35); box-
   .monitor-status-banner { align-items: flex-start; flex-wrap: wrap; padding: 13px; }
   .monitor-status-refresh { width: 100%; margin-right: 26px; }
 }
+
+.topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.nav-link { display: inline-flex; align-items: center; justify-content: center; padding: 10px 13px; border-radius: 9px; white-space: nowrap; }
+.user-bot-stats { margin-bottom: 14px; }
+.user-bot-search-panel { padding: 12px; margin-bottom: 14px; }
+.user-bot-search { align-items: center; }
+.user-bot-user-list { padding-top: 14px; }
+.user-bot-user-card { border: 1px solid var(--border); background: #0c1728; border-radius: 12px; padding: 14px; margin-bottom: 10px; }
+.user-bot-user-card:last-child { margin-bottom: 0; }
+.user-bot-user-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.user-bot-name { display: inline-block; margin-left: 8px; }
+.user-bot-user-id { display: block; direction: ltr; text-align: right; margin-top: 5px; font-size: 11px; }
+.user-bot-state { display: inline-flex; border-radius: 18px; padding: 5px 9px; font-size: 11px; white-space: nowrap; }
+.user-bot-state.member { color: #a7efd7; background: #173c36; }
+.user-bot-state.pending { color: #ffd59a; background: #493a26; }
+.user-bot-meta { display: flex; gap: 10px 18px; flex-wrap: wrap; margin: 12px 0; color: var(--muted); font-size: 11px; }
+.user-bot-meta b { color: var(--text); font-weight: 500; }
+.user-symbols { border-top: 1px solid var(--border); padding-top: 10px; }
+.user-symbols summary { cursor: pointer; color: var(--blue); font-size: 12px; font-weight: 700; }
+.user-symbol-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 7px; margin-top: 10px; }
+.user-symbol-item { display: flex; flex-direction: column; gap: 3px; border: 1px solid var(--border); background: #111f33; border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.user-symbol-item strong { color: var(--accent); }
+.user-symbol-item span { font-size: 12px; overflow-wrap: anywhere; }
+.user-symbol-item small { font-size: 10px; }
+.user-bot-readonly-note { margin-top: 12px; }
+@media (max-width: 560px) {
+  .topbar-actions { justify-content: flex-end; }
+  .user-bot-user-head { flex-direction: column; }
+  .user-bot-search { grid-template-columns: 1fr; }
+}
