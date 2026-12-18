@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -1414,18 +1415,32 @@ def full_backup_restore():
             recovery_dir=FULL_BACKUP_RESTORE_DIR,
             current_environment=full_backup_environment(),
         )
+        install_commands = [
+            ["sudo", "systemctl", "stop", "iranstock-watcher.service"],
+            ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+             result["manager_database_stage_path"], result["manager_database_target_path"]],
+            ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+             result["user_bot_database_stage_path"], result["user_bot_database_target_path"]],
+            ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+             result["user_bot_config_stage_path"], result["user_bot_config_target_path"]],
+            ["sudo", "install", "-o", "root", "-g", "root", "-m", "0600",
+             result["manager_environment_path"], "/etc/iranstock-watcher.env"],
+            ["sudo", "systemctl", "start", "iranstock-watcher.service"],
+        ]
+        root_command = " && \\\n".join(
+            " ".join(shlex.quote(part) for part in command)
+            for command in install_commands
+        )
         flash(
-            "اطلاعات پنل مدیر، تنظیمات ربات‌ها، کاربران، واچ‌لیست‌ها، پیام‌ها و سوابق بازیابی شدند. "
-            "صف‌های قدیمی در انتظار ارسال متوقف شدند؛ پایشگر مدیر و ربات کاربران خودکار شروع نمی‌شوند. "
-            "کاربران ربات برای تأیید عضویت باید دوباره /start را بفرستند. یک نسخه رمزگذاری‌شده از وضعیت مقصد نیز برای بازگشت اضطراری ذخیره شد.",
+            "فایل‌های بازیابی با موفقیت رمزگشایی، اعتبارسنجی و در مسیر staging آماده شدند؛ "
+            "دیتابیس زنده هنوز تغییر نکرده است. پیش از اعمال، یک نسخهٔ رمزگذاری‌شده از وضعیت فعلی مقصد نیز ذخیره شده است. "
+            "برای اعمال نهایی، فرمان root زیر را از SSH اجرا کن. فرمان ابتدا پنل مدیر را متوقف می‌کند، "
+            "فایل‌های دیتابیس و تنظیمات را نصب می‌کند و سپس فقط سرویس مدیر را دوباره راه می‌اندازد. "
+            "سرویس ربات کاربران start یا enable نمی‌شود. پس از اعمال، کاربران ربات باید /start را برای تأیید عضویت بفرستند.",
             "success",
         )
         flash(
-            "برای بازگرداندن نام کاربری، رمز پنل و مسیر ورود قبلی، این فرمان را با root از SSH اجرا کن؛ "
-            "سپس مسیر و اطلاعات ورود قبلی فعال می‌شود:\n"
-            "sudo install -o root -g root -m 0600 "
-            + result["manager_environment_path"]
-            + " /etc/iranstock-watcher.env && sudo systemctl restart iranstock-watcher.service",
+            "فرمان نهایی اعمال بازیابی (با root در SSH):\n" + root_command,
             "warning",
         )
     except FullBackupError as exc:
