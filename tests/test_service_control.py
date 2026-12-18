@@ -58,6 +58,7 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertIn('--branch "$INSTALL_BRANCH" --single-branch', installer)
         self.assertIn('if [[ -e "$APP_DIR/.git" || -e "$ENV_FILE" || -e "$DATA_DIR/iranstock.db" ]]; then', installer)
         self.assertIn('install.sh فقط برای نصب تازه است', installer)
+        self.assertNotIn('git -C "$APP_DIR" pull', installer)
 
     def test_readme_documents_safe_feature_branch_install_command(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
