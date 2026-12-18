@@ -197,7 +197,13 @@ class UserBot:
             )
         return text[:3900]
 
-    def dispatch_pending(self, *, limit: int = 50) -> dict:
+    def dispatch_pending(self, *, limit: int = 10) -> dict:
+        expired = self.db.expire_stale_deliveries()
+        if expired:
+            self._log(
+                "WARNING", "delivery_queue", "stale_deliveries_suppressed",
+                "skipped", details={"count": expired},
+            )
         deliveries = self.db.get_pending_deliveries(limit=limit)
         summary = {"checked": 0, "sent": 0, "skipped": 0, "retrying": 0, "failed": 0}
         for item in deliveries:
@@ -240,6 +246,8 @@ class UserBot:
                     int(item["chat_id"]),
                     self._notification_text(item),
                 )
+                # Prevent a recovered queue from becoming a Telegram burst.
+                time.sleep(0.7)
             except Exception as exc:
                 error_code = exc.error_code if isinstance(exc, TelegramAPIError) else None
                 retry_after = exc.retry_after if isinstance(exc, TelegramAPIError) else None
@@ -317,7 +325,7 @@ class UserBot:
                     )
                 last_codal = time.monotonic()
             try:
-                self.dispatch_pending(limit=50)
+                self.dispatch_pending(limit=10)
             except Exception as exc:
                 self._log(
                     "ERROR", "delivery_queue", "dispatch_cycle_crashed", "error",
