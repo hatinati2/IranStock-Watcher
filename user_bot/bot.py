@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -15,6 +16,7 @@ from urllib.parse import urlparse
 from user_bot.database import UserBotDatabase
 from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.tsetmc import search_symbols as search_tsetmc_symbols
+from user_bot.market_data import UserMarketCollector
 
 LOGGER = logging.getLogger("iranstock_user_bot")
 MEMBERSHIP_CACHE_SECONDS = 300
@@ -28,6 +30,8 @@ class BotConfig:
     join_url: str
     database_path: str
     membership_cache_seconds: int = MEMBERSHIP_CACHE_SECONDS
+    tsetmc_interval_seconds: int = 45
+    codal_interval_seconds: int = 180
 
     @classmethod
     def from_env(cls):
@@ -47,7 +51,16 @@ class BotConfig:
             raise RuntimeError("USER_BOT_JOIN_URL must be an HTTPS t.me link.")
         if not database_path:
             raise RuntimeError("USER_BOT_DB_PATH must not be empty.")
-        return cls(token, channel, join_url, database_path)
+        try:
+            tsetmc_interval = max(20, min(600, int(os.environ.get("USER_BOT_TSETMC_INTERVAL", "45"))))
+            codal_interval = max(120, min(3600, int(os.environ.get("USER_BOT_CODAL_INTERVAL", "180"))))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("User-bot collector intervals must be integers.") from exc
+        return cls(
+            token, channel, join_url, database_path,
+            tsetmc_interval_seconds=tsetmc_interval,
+            codal_interval_seconds=codal_interval,
+        )
 
 
 class UserBot:
@@ -63,6 +76,7 @@ class UserBot:
         self.db = database
         self.api = api
         self.symbol_search = symbol_search or search_tsetmc_symbols
+        self.market_collector = UserMarketCollector(database)
         self._running = False
 
     def _log(self, level, component, event, result, *, user_id=None, correlation_id="", details=None):
@@ -108,7 +122,7 @@ class UserBot:
             self._membership_keyboard(),
         )
 
-    def check_membership(self, user_id: int, chat_id: int, correlation_id: str = "") -> bool:
+    def refresh_membership(self, user_id: int, chat_id: int, correlation_id: str = "") -> bool | None:
         try:
             member = self.api.get_chat_member(self.config.required_channel, user_id)
             if not isinstance(member, dict):
@@ -147,12 +161,163 @@ class UserBot:
                 "ERROR",
                 "membership",
                 "membership_check_failed",
-                "denied",
+                "temporary_error",
                 user_id=user_id,
                 correlation_id=correlation_id,
                 details={"telegram_error_code": error_code, "error_type": type(exc).__name__},
             )
-            return False
+            return None
+
+    def check_membership(self, user_id: int, chat_id: int, correlation_id: str = "") -> bool:
+        return self.refresh_membership(user_id, chat_id, correlation_id) is True
+
+    @staticmethod
+    def _notification_text(message: dict) -> str:
+        if message["source"] == "codal":
+            text = (
+                "📊 اطلاعیه جدید کدال\n"
+                f"نماد: {message['symbol']}\n"
+                f"زمان: {message['published_at']}\n"
+                f"عنوان: {message['title']}\n"
+                f"لینک: {message['url']}"
+            )
+        else:
+            text = (
+                "🔔 پیام جدید ناظر TSETMC\n"
+                f"نماد: {message['symbol']}\n"
+                f"زمان: {message['published_at']}\n"
+                f"عنوان: {message['title']}\n\n"
+                f"{message['body']}"
+            )
+        return text[:3900]
+
+    def dispatch_pending(self, *, limit: int = 50) -> dict:
+        deliveries = self.db.get_pending_deliveries(limit=limit)
+        summary = {"checked": 0, "sent": 0, "skipped": 0, "retrying": 0, "failed": 0}
+        for item in deliveries:
+            summary["checked"] += 1
+            user_id = int(item["telegram_user_id"])
+            correlation_id = f"delivery-{item['delivery_id']}"
+
+            if not self._has_access(user_id):
+                membership = self.refresh_membership(
+                    user_id, int(item["chat_id"]), correlation_id
+                )
+                if membership is None:
+                    delay = 60
+                    status = self.db.retry_delivery(
+                        delivery_id=item["delivery_id"],
+                        error="Membership verification temporarily unavailable.",
+                        delay_seconds=delay,
+                    )
+                    summary["retrying" if status == "pending" else "failed"] += 1
+                    self._log(
+                        "WARNING", "telegram_delivery", "membership_check_deferred",
+                        status, user_id=user_id, correlation_id=correlation_id,
+                        details={"retry_delay_seconds": delay},
+                    )
+                    continue
+                if not membership:
+                    self.db.mark_delivery_skipped(
+                        item["delivery_id"], "Required channel membership not verified."
+                    )
+                    summary["skipped"] += 1
+                    self._log(
+                        "WARNING", "telegram_delivery", "delivery_skipped",
+                        "membership_required", user_id=user_id,
+                        correlation_id=correlation_id,
+                    )
+                    continue
+
+            try:
+                self.api.send_message(
+                    int(item["chat_id"]),
+                    self._notification_text(item),
+                )
+            except Exception as exc:
+                error_code = exc.error_code if isinstance(exc, TelegramAPIError) else None
+                retry_after = exc.retry_after if isinstance(exc, TelegramAPIError) else None
+                transient = (
+                    error_code == 429
+                    or (error_code is not None and 500 <= error_code <= 599)
+                    or error_code is None
+                )
+                attempts = int(item.get("attempts", 0)) + 1
+                delay = max(
+                    1,
+                    int(retry_after or min(900, 2 ** min(attempts, 9))),
+                )
+                status = self.db.retry_delivery(
+                    delivery_id=item["delivery_id"],
+                    error=f"Telegram delivery error ({error_code or type(exc).__name__}).",
+                    delay_seconds=delay,
+                    max_attempts=8 if transient else 1,
+                )
+                key = "retrying" if status == "pending" else "failed"
+                summary[key] += 1
+                self._log(
+                    "ERROR", "telegram_delivery", "delivery_failed",
+                    status, user_id=user_id, correlation_id=correlation_id,
+                    details={
+                        "telegram_error_code": error_code,
+                        "error_type": type(exc).__name__,
+                        "retry_delay_seconds": delay if status == "pending" else 0,
+                        "attempt": attempts,
+                    },
+                )
+            else:
+                self.db.mark_delivery_sent(item["delivery_id"])
+                summary["sent"] += 1
+                self._log(
+                    "INFO", "telegram_delivery", "delivery_sent", "ok",
+                    user_id=user_id, correlation_id=correlation_id,
+                    details={
+                        "source": item["source"],
+                        "symbol": item["symbol"],
+                    },
+                )
+
+        if any(summary.values()):
+            self._log(
+                "INFO" if summary["failed"] == 0 else "WARNING",
+                "delivery_queue", "dispatch_cycle_completed",
+                "partial" if summary["failed"] else "ok",
+                details=summary,
+            )
+        return summary
+
+    def _market_worker_loop(self, stop_event):
+        last_tsetmc = 0.0
+        last_codal = 0.0
+        while not stop_event.is_set():
+            now = time.monotonic()
+            if now - last_tsetmc >= self.config.tsetmc_interval_seconds:
+                try:
+                    self.market_collector.poll_tsetmc()
+                except Exception as exc:
+                    self._log(
+                        "ERROR", "tsetmc_collector", "poll_cycle_crashed", "error",
+                        details={"error_type": type(exc).__name__},
+                    )
+                last_tsetmc = time.monotonic()
+            now = time.monotonic()
+            if now - last_codal >= self.config.codal_interval_seconds:
+                try:
+                    self.market_collector.poll_codal()
+                except Exception as exc:
+                    self._log(
+                        "ERROR", "codal_collector", "poll_cycle_crashed", "error",
+                        details={"error_type": type(exc).__name__},
+                    )
+                last_codal = time.monotonic()
+            try:
+                self.dispatch_pending(limit=50)
+            except Exception as exc:
+                self._log(
+                    "ERROR", "delivery_queue", "dispatch_cycle_crashed", "error",
+                    details={"error_type": type(exc).__name__},
+                )
+            stop_event.wait(3)
 
     def process_update(self, update: dict) -> bool:
         update_id = update.get("update_id")
@@ -432,6 +597,14 @@ class UserBot:
             )
             raise
         self._log("INFO", "worker_health", "bot_started", "ok")
+        market_thread = threading.Thread(
+            target=self._market_worker_loop,
+            args=(stop_event,),
+            name="iranstock-userbot-market-worker",
+            daemon=True,
+        )
+        market_thread.start()
+        self._log("INFO", "worker_health", "market_worker_started", "ok")
         offset = self.db.next_update_offset()
         self._running = True
         try:
@@ -462,6 +635,8 @@ class UserBot:
                     )
                     stop_event.wait(3)
         finally:
+            stop_event.set()
+            market_thread.join(timeout=8)
             self._running = False
             self._log("INFO", "worker_health", "bot_stopped", "ok")
 
