@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/opt/iranstock-watcher/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
+USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-bot.sqlite3")))
 PANEL_PATH = "/" + re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("PANEL_PATH", "iran-stock"))
 PORT = int(os.environ.get("APP_PORT", "8085"))
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "change-this-secret-before-use")
@@ -1429,6 +1430,82 @@ def update_settings():
         app.logger.exception("Failed to save panel settings")
         flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
+
+def user_bot_user_overview(query: str = "") -> dict:
+    """Read-only overview of users and their private bot watchlists."""
+    if not USER_BOT_DB_PATH.is_file():
+        return {"available": False, "users": [], "total_users": 0, "total_symbols": 0}
+
+    encoded_path = urllib.parse.quote(str(USER_BOT_DB_PATH.resolve()), safe="/:")
+    uri = f"file:{encoded_path}?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=5)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        try:
+            users = con.execute(
+                """SELECT u.telegram_user_id,u.username,u.first_name,u.access_state,
+                          u.created_at,u.last_seen_at,m.member_status,m.is_member,m.checked_at,
+                          COUNT(s.ins_code) AS symbol_count
+                   FROM user_bot_users u
+                   LEFT JOIN user_bot_memberships m ON m.telegram_user_id=u.telegram_user_id
+                   LEFT JOIN user_bot_symbols s ON s.telegram_user_id=u.telegram_user_id
+                   GROUP BY u.telegram_user_id
+                   ORDER BY u.last_seen_at DESC LIMIT 1000"""
+            ).fetchall()
+            symbols = con.execute(
+                """SELECT telegram_user_id,ins_code,symbol,name,flow
+                   FROM user_bot_symbols ORDER BY symbol COLLATE NOCASE"""
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        app.logger.exception("Unable to read user-bot overview database")
+        return {"available": False, "users": [], "total_users": 0, "total_symbols": 0}
+
+    symbols_by_user = {}
+    for symbol in symbols:
+        symbols_by_user.setdefault(int(symbol["telegram_user_id"]), []).append(dict(symbol))
+
+    query_norm = normalize_symbol(query)
+    result = []
+    for row in users:
+        user = dict(row)
+        user_id = int(user["telegram_user_id"])
+        user["symbols"] = symbols_by_user.get(user_id, [])
+        searchable = " ".join(
+            [
+                str(user.get("telegram_user_id", "")),
+                str(user.get("username", "")),
+                str(user.get("first_name", "")),
+                " ".join(item["symbol"] + " " + item["name"] for item in user["symbols"]),
+            ]
+        )
+        if query_norm and query_norm not in normalize_symbol(searchable):
+            continue
+        result.append(user)
+
+    return {
+        "available": True,
+        "users": result,
+        "total_users": len(users),
+        "total_symbols": len(symbols),
+    }
+
+
+@bp.route("/user-bot/users")
+@login_required
+def user_bot_users():
+    query = request.args.get("q", "").strip()[:80]
+    overview = user_bot_user_overview(query)
+    return render_template(
+        "user_bot_users.html",
+        csrf=csrf_token(),
+        panel_path=PANEL_PATH,
+        query=query,
+        **overview,
+    )
+
 
 @bp.route("/api/jalali-calendar")
 @login_required
