@@ -10,7 +10,11 @@ SERVICE_NAME="iranstock-watcher"
 USER_BOT_SERVICE_NAME="iranstock-userbot.service"
 systemctl stop "$USER_BOT_SERVICE_NAME" 2>/dev/null || true
 systemctl disable "$USER_BOT_SERVICE_NAME" 2>/dev/null || true
-rm -f "/etc/systemd/system/$USER_BOT_SERVICE_NAME" "/etc/sudoers.d/iranstock-userbot"
+rm -f "/etc/systemd/system/$USER_BOT_SERVICE_NAME" \
+  /etc/systemd/system/iranstock-userbot-enable.service \
+  /etc/systemd/system/iranstock-userbot-disable.service \
+  /etc/sudoers.d/iranstock-userbot \
+  /etc/polkit-1/rules.d/50-iranstock-userbot.rules
 
 systemctl stop "$SERVICE_NAME" 2>/dev/null || true
 systemctl disable "$SERVICE_NAME" 2>/dev/null || true
