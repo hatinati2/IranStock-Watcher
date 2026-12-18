@@ -35,6 +35,22 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertIn("NoNewPrivileges=true", unit)
         self.assertIn("ReadWritePaths=/opt/iranstock-watcher/data", unit)
 
+    def test_installer_uses_polkit_and_keeps_sudoers_for_panel_restart_only(self):
+        installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("polkitd", installer)
+        self.assertIn("50-iranstock-userbot.rules", installer)
+        self.assertIn("iranstock-userbot-enable.service", installer)
+        self.assertIn("iranstock-userbot-disable.service", installer)
+        self.assertIn("restart iranstock-watcher.service", installer)
+        self.assertNotIn("start iranstock-userbot.service", installer)
+        self.assertNotIn("enable iranstock-userbot.service", installer)
+
+    def test_updater_has_safe_legacy_migration_fallback(self):
+        updater = (ROOT / "update.sh").read_text(encoding="utf-8")
+        self.assertIn('USER_BOT_RESTART_MODE="polkit"', updater)
+        self.assertIn('USER_BOT_RESTART_MODE="legacy-sudo"', updater)
+        self.assertIn('--no-ask-password restart "$USER_BOT_SERVICE"', updater)
+
 
 if __name__ == "__main__":
     unittest.main()
