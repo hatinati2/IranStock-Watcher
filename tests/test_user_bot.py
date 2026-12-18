@@ -760,8 +760,14 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertFalse(second["backfill_pending"])
         self.assertEqual(second["new_reports"], 5)
         self.assertEqual(second["deliveries_queued"], 5)
-        pending = self.db.get_pending_deliveries(limit=250)
-        self.assertEqual(len(pending), 205)
+        with self.db.connect() as con:
+            pending_count = con.execute(
+                "SELECT COUNT(*) FROM user_bot_deliveries WHERE status='pending'"
+            ).fetchone()[0]
+        self.assertEqual(pending_count, 205)
+        # Delivery fetch deliberately caps each batch at 200 rows.
+        pending_batch = self.db.get_pending_deliveries(limit=250)
+        self.assertEqual(len(pending_batch), 200)
 
     def test_event_published_before_symbol_subscription_is_never_queued(self):
         self.db.upsert_user(user_id=12121, chat_id=12121)
