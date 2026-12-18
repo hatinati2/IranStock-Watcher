@@ -42,6 +42,7 @@ from user_bot.configuration import (
 )
 from user_bot.telegram_api import TelegramBotAPI
 from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 
 ROOT = Path(__file__).resolve().parent
@@ -94,9 +95,14 @@ app.config.update(
     MAX_CONTENT_LENGTH=10 * 1024 * 1024 + 64 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Strict",
-    SESSION_COOKIE_SECURE=False,
+    SESSION_COOKIE_SECURE=SESSION_COOKIE_SECURE,
     PERMANENT_SESSION_LIFETIME=60 * 60 * 12,
 )
+
+# Trust forwarded headers only when the installer has bound Gunicorn to loopback
+# and configured exactly one local reverse proxy (Nginx).
+if PANEL_BEHIND_PROXY:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 bp = Blueprint("panel", __name__)
 worker_lock = threading.Lock()
 codal_request_lock = threading.Lock()
@@ -112,6 +118,24 @@ xray_process = None
 xray_port = None
 xray_fingerprint = ""
 worker_instance = None
+PANEL_BEHIND_PROXY = os.environ.get("PANEL_BEHIND_PROXY", "false").strip().lower() in {"1", "true", "yes"}
+SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "false").strip().lower() in {"1", "true", "yes"}
+_login_attempts_lock = threading.Lock()
+_login_attempts: dict[str, dict[str, float | int]] = {}
+LOGIN_FAILURE_WINDOW_SECONDS = 15 * 60
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCKOUT_SECONDS = 15 * 60
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.is_secure and SESSION_COOKIE_SECURE:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 
 
 @contextmanager
@@ -983,6 +1007,53 @@ def protect_posts():
             abort(400, "درخواست نامعتبر است؛ صفحه را تازه‌سازی کن.")
 
 
+def login_is_rate_limited(client_ip: str) -> bool:
+    now = time.monotonic()
+    with _login_attempts_lock:
+        entry = _login_attempts.get(client_ip)
+        if not entry:
+            return False
+        blocked_until = float(entry.get("blocked_until", 0))
+        if blocked_until > now:
+            return True
+        window_start = float(entry.get("window_start", now))
+        if now - window_start >= LOGIN_FAILURE_WINDOW_SECONDS:
+            _login_attempts.pop(client_ip, None)
+            return False
+        return False
+
+
+def record_failed_login(client_ip: str) -> None:
+    now = time.monotonic()
+    with _login_attempts_lock:
+        entry = _login_attempts.get(client_ip)
+        if not entry or now - float(entry.get("window_start", now)) >= LOGIN_FAILURE_WINDOW_SECONDS:
+            entry = {"window_start": now, "failures": 0, "blocked_until": 0}
+        entry["failures"] = int(entry.get("failures", 0)) + 1
+        if entry["failures"] >= LOGIN_MAX_FAILURES:
+            entry["blocked_until"] = now + LOGIN_LOCKOUT_SECONDS
+        _login_attempts[client_ip] = entry
+        if len(_login_attempts) > 2048:
+            expired = [
+                key for key, value in _login_attempts.items()
+                if now - float(value.get("window_start", now)) >= LOGIN_FAILURE_WINDOW_SECONDS
+                and float(value.get("blocked_until", 0)) <= now
+            ]
+            for key in expired:
+                _login_attempts.pop(key, None)
+            while len(_login_attempts) > 2048:
+                oldest = min(
+                    _login_attempts,
+                    key=lambda key: float(_login_attempts[key].get("window_start", now)),
+                )
+                _login_attempts.pop(oldest, None)
+
+
+def clear_login_failures(client_ip: str) -> None:
+    with _login_attempts_lock:
+        _login_attempts.pop(client_ip, None)
+
+
 def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
@@ -995,15 +1066,21 @@ def login_required(view):
 @bp.route("/login", methods=["GET", "POST"])
 def login():
     csrf_token()
+    client_ip = request.remote_addr or "unknown"
     if request.method == "POST":
+        if login_is_rate_limited(client_ip):
+            flash("تعداد تلاش‌های ورود بیش از حد مجاز است؛ ۱۵ دقیقه بعد دوباره تلاش کن.", "error")
+            return render_template("login.html", csrf=session["csrf"], panel_path=PANEL_PATH), 429
         username = request.form.get("username", "")
         password = request.form.get("password", "")
         if username == ADMIN_USER and ADMIN_PASSWORD_HASH and check_password_hash(ADMIN_PASSWORD_HASH, password):
+            clear_login_failures(client_ip)
             session.clear()
             session["authenticated"] = True
             session["csrf"] = hashlib.sha256(os.urandom(32)).hexdigest()
             session.permanent = True
             return redirect(url_for("panel.dashboard"))
+        record_failed_login(client_ip)
         flash("نام کاربری یا رمز عبور صحیح نیست.", "error")
     return render_template("login.html", csrf=session["csrf"], panel_path=PANEL_PATH)
 
