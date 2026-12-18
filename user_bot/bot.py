@@ -133,14 +133,15 @@ class UserBot:
                 details={"status": status},
             )
             return is_member
-        except TelegramAPIError as exc:
+        except Exception as exc:
+            error_code = exc.error_code if isinstance(exc, TelegramAPIError) else None
             self.db.record_membership(
                 user_id=user_id,
                 channel_id=self.config.required_channel,
                 member_status="error",
                 is_member=False,
                 valid_until=0,
-                error_code=exc.error_code,
+                error_code=error_code,
             )
             self._log(
                 "ERROR",
@@ -149,7 +150,7 @@ class UserBot:
                 "denied",
                 user_id=user_id,
                 correlation_id=correlation_id,
-                details={"telegram_error_code": exc.error_code},
+                details={"telegram_error_code": error_code, "error_type": type(exc).__name__},
             )
             return False
 
@@ -300,6 +301,7 @@ class UserBot:
         text = str(message.get("text") or "").strip()
 
         if text.startswith("/start"):
+            self.db.clear_user_state(user_id, "pending_action")
             self._log("INFO", "bot_updates", "start_received", "accepted", user_id=user_id, correlation_id=correlation_id)
             if self._has_access(user_id):
                 self._send_main_menu(chat_id)
@@ -312,6 +314,7 @@ class UserBot:
             return
 
         if text in {"/menu", "/symbols"}:
+            self.db.clear_user_state(user_id, "pending_action")
             self._send_main_menu(chat_id)
             return
         if text == "/search":
@@ -334,11 +337,14 @@ class UserBot:
         if callback_id:
             try:
                 self.api.answer_callback_query(callback_id)
-            except TelegramAPIError as exc:
+            except Exception as exc:
                 self._log(
                     "WARNING", "bot_updates", "callback_answer_failed", "ignored",
                     user_id=user_id, correlation_id=correlation_id,
-                    details={"telegram_error_code": exc.error_code},
+                    details={
+                        "telegram_error_code": exc.error_code if isinstance(exc, TelegramAPIError) else None,
+                        "error_type": type(exc).__name__,
+                    },
                 )
         if (not user_id or not chat_id or chat.get("type") != "private"
                 or int(chat_id) != int(user_id)):
@@ -359,6 +365,7 @@ class UserBot:
             return
 
         if data == "menu:main":
+            self.db.clear_user_state(user_id, "pending_action")
             self._send_main_menu(chat_id)
             return
         if data == "symbols:search":
@@ -413,7 +420,17 @@ class UserBot:
     def run(self, stop_event=None):
         stop_event = stop_event or _STOP_EVENT
         self.db.initialize()
-        self.api.get_me()
+        try:
+            self.api.get_me()
+        except Exception as exc:
+            self._log(
+                "CRITICAL", "worker_health", "bot_startup_failed", "error",
+                details={
+                    "telegram_error_code": exc.error_code if isinstance(exc, TelegramAPIError) else None,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise
         self._log("INFO", "worker_health", "bot_started", "ok")
         offset = self.db.next_update_offset()
         self._running = True
