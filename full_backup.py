@@ -83,7 +83,7 @@ def _load_key(key_path: str | Path) -> bytes:
         if mode & 0o027:
             raise FullBackupError("مجوز فایل کلید بک‌آپ ناامن است؛ مجوز 0640 یا 0600 لازم است.")
         raw = path.read_bytes()
-        if len(raw) == 65 and raw.endswith(b"\\n"):
+        if len(raw) == 65 and raw.endswith(b"\n"):
             raw = raw[:-1]
     except OSError as exc:
         raise FullBackupError("خواندن کلید بک‌آپ ممکن نیست؛ مالکیت و مجوز فایل را بررسی کن.") from exc
