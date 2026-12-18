@@ -13,7 +13,7 @@
       <div>
         <div class="eyebrow">IRAN STOCK WATCHER · DISASTER RECOVERY</div>
         <h1>بک‌آپ کامل و بازیابی سرور</h1>
-        <p class="muted">نسخهٔ رمزگذاری‌شده از دیتابیس‌ها، تنظیمات، ربات‌ها و سوابق پنل</p>
+        <p class="muted">نسخهٔ کامل ZIP از دیتابیس‌ها، تنظیمات، ربات‌ها و سوابق پنل</p>
       </div>
       <div class="topbar-actions">
         <a class="ghost nav-link" href="{{ url_for('panel.dashboard') }}">داشبورد اصلی</a>
@@ -34,7 +34,7 @@
         <p class="flash warning">فایل‌های بازیابی اعتبارسنجی شده و آماده‌اند؛ دیتابیس زنده هنوز تغییر نکرده است. فقط پس از بررسی مسیرها، این فرمان را در SSH و با root اجرا کن.</p>
         <pre class="code-block" dir="ltr" style="white-space:pre-wrap;overflow-wrap:anywhere">{{ apply_command }}</pre>
         {% if pre_restore_path %}
-          <p class="note">نسخهٔ رمزگذاری‌شدهٔ وضعیت قبلی مقصد:</p>
+          <p class="note">نسخهٔ ZIP وضعیت قبلی مقصد (بدون رمزگذاری):</p>
           <code dir="ltr">{{ pre_restore_path }}</code>
         {% endif %}
         <p class="note">این فرمان فقط پنل مدیر را متوقف و دوباره راه‌اندازی می‌کند. ربات کاربران start یا enable نمی‌شود. پس از اجرای موفق، فایل‌های staging پاک می‌شوند و این فرمان از صفحه حذف خواهد شد.</p>
@@ -42,52 +42,32 @@
     </section>
     {% endif %}
 
-    <section class="panel">
-      <div class="config-panel-heading"><h2>وضعیت کلید رمزگذاری</h2></div>
-      <div class="panel-body">
-        {% if key_status.configured %}
-          <p class="flash success">کلید مستقل بک‌آپ موجود و برای سرویس پنل قابل خواندن است.</p>
-        {% else %}
-          <p class="flash error">کلید بک‌آپ هنوز ساخته نشده یا مجوز خواندن آن صحیح نیست.</p>
-          <p>یک بار این فرمان را در SSH و با root اجرا کن:</p>
-          <pre class="code-block" dir="ltr">sudo bash /opt/iranstock-watcher/app/deploy/setup-full-backup-key.sh</pre>
-          <p class="note">این فرمان یک کلید تصادفی ۳۲ بایتی در مسیر زیر می‌سازد و فایل را فقط برای root و گروه سرویس قابل خواندن می‌کند:</p>
-          <code dir="ltr">{{ key_path }}</code>
-          <p>پس از ساخت، کلید را جداگانه با SCP به کامپیوتر امن خود منتقل و نگهداری کن. کلید داخل بک‌آپ نیست؛ بدون آن امکان رمزگشایی هیچ نسخه‌ای وجود ندارد.</p>
-        {% endif %}
-      </div>
-    </section>
-
     <div class="user-bot-config-layout">
       <main class="main-column">
         <section class="panel">
           <div class="config-panel-heading"><h2>ساخت بک‌آپ کامل</h2></div>
           <div class="panel-body">
-            <p>فایل خروجی رمزگذاری‌شده است و شامل این اطلاعات می‌شود:</p>
+            <p>فایل خروجی یک ZIP معمولی و بدون رمزگذاری است و شامل این اطلاعات می‌شود:</p>
             <ul>
               <li>دیتابیس مدیر: توکن ربات مدیر، چت شخصی، شناسه و آدرس کانال‌ها، تنظیمات و پراکسی.</li>
               <li>دیتابیس ربات کاربران: تمام کاربران، واچ‌لیست‌های مستقل، تاریخچهٔ پیام‌ها، صف و وضعیت تحویل‌ها و لاگ‌ها.</li>
               <li>فایل تنظیمات ربات کاربران: توکن مستقل، کانال اجباری، لینک عضویت و تنظیمات اجرایی.</li>
-              <li>اطلاعات ورود مدیر، مسیر پنل و کلید نشست برای بازیابی تنظیمات ورود قبلی.</li>
+              <li>نام کاربری مدیر، هش رمز ورود، کلید نشست و مسیر پنل برای بازیابی ورود قبلی.</li>
             </ul>
-            <p class="note">کلید رمزگذاری در سرور و خارج از پوشهٔ داده‌ها قرار دارد؛ کلید یا رمز محرمانه از طریق این صفحه ارسال نمی‌شود. فایل بک‌آپ به‌تنهایی قابل بازگشایی نیست.</p>
-            {% if key_status.configured %}
-              <a class="primary full" href="{{ url_for('panel.full_backup_download') }}">دانلود بک‌آپ کامل رمزگذاری‌شده</a>
-            {% else %}
-              <button class="primary full" type="button" disabled>ابتدا کلید بک‌آپ را بساز</button>
-            {% endif %}
+            <p class="flash warning">این ZIP رمزگذاری نشده و شامل توکن‌های تلگرام و تنظیمات ورود است. هر کسی به فایل دسترسی داشته باشد می‌تواند این اطلاعات را بخواند؛ آن را فقط در محل شخصی و امن نگه دار و در اختیار دیگران قرار نده.</p>
+            <a class="primary full" href="{{ url_for('panel.full_backup_download') }}">دانلود بک‌آپ کامل ZIP</a>
           </div>
         </section>
 
         <section class="panel">
           <div class="config-panel-heading"><h2>بازیابی کامل روی همین سرور یا سرور جدید</h2></div>
           <div class="panel-body">
-            <p>فقط فایل با پسوند <code>.iransbackup</code> که با همین کلید ساخته شده باشد پذیرفته می‌شود.</p>
+            <p>فایل ZIP بک‌آپ کامل با پسوند <code>.zip</code> را انتخاب کن؛ هیچ کلید یا رمز جداگانه‌ای لازم نیست.</p>
             <form method="post" action="{{ url_for('panel.full_backup_restore') }}" enctype="multipart/form-data" class="settings-form">
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <label for="full-backup-file">انتخاب فایل بک‌آپ کامل</label>
-              <input id="full-backup-file" name="backup_file" type="file" accept=".iransbackup,application/octet-stream" required>
-              <button class="danger full" type="submit" {% if not key_status.configured %}disabled{% endif %}>آماده‌سازی بازیابی کامل از فایل</button>
+              <input id="full-backup-file" name="backup_file" type="file" accept=".zip,application/zip" required>
+              <button class="danger full" type="submit">آماده‌سازی بازیابی کامل از فایل</button>
             </form>
             <p class="note config-security-note">
               آماده‌سازی بازیابی فقط وقتی مجاز است که پایشگر مدیر متوقف و سرویس ربات کاربران دقیقاً inactive و disabled باشد.
@@ -104,10 +84,10 @@
           <div class="config-panel-heading"><h2>انتقال به سرور تازه</h2></div>
           <div class="panel-body">
             <ol>
-              <li>فایل <code>.iransbackup</code> و کلید <code>iranstock-watcher-backup.key</code> را جدا از VPS نگهداری کن.</li>
+              <li>فایل <code>.zip</code> را روی کامپیوتر خودت نگهداری کن؛ کلید یا رمز جداگانه‌ای وجود ندارد.</li>
               <li>روی سرور جدید نسخهٔ سازگار برنامه را نصب کن و مطمئن شو سرویس ربات کاربران خاموش و غیرفعال است.</li>
-              <li>کلید را فقط با SSH/SCP به سرور جدید منتقل و در همان مسیر نصب کن؛ از آپلود کلید در پنل استفاده نکن.</li>
-              <li>وارد پنل سرور جدید شو و فایل بک‌آپ رمزگذاری‌شده را در همین صفحه آپلود کن.</li>
+              
+              <li>وارد پنل سرور جدید شو و فایل ZIP بک‌آپ را در همین صفحه آپلود کن.</li>
               <li>پس از آماده‌سازی، فرمان root نمایش‌داده‌شده در پیام نتیجه را از SSH اجرا کن تا دیتابیس‌ها، تنظیمات ربات و نام کاربری، رمز و مسیر ورود پنل قبلی نصب شوند. فرمان فقط سرویس مدیر را start می‌کند؛ سرویس ربات کاربران همچنان inactive و disabled می‌ماند.</li>
             </ol>
             <p class="note">مسیر دیتابیس‌ها با مسیرهای نصب جدید تنظیم می‌شود؛ تنظیمات پراکسی، توکن‌ها، شناسه و لینک کانال‌ها از نسخه پشتیبان برمی‌گردند.</p>
@@ -118,16 +98,16 @@
           <div class="config-panel-heading"><h2>نگهداری امن</h2></div>
           <div class="panel-body">
             <ul>
-              <li>کلید را در مکانی جدا از VPS و بک‌آپ نگهداری کن؛ گم‌شدن کلید به معنی غیرقابل‌بازیابی شدن نسخه‌هاست.</li>
-              <li>فایل بک‌آپ حاوی اطلاعات حساس است؛ آن را عمومی یا در GitHub قرار نده.</li>
-              <li>پنل همچنان HTTP است؛ کلید به پنل ارسال نمی‌شود، اما ورود به پنل فقط از شبکه‌ای انجام شود که به آن اعتماد داری.</li>
+              
+              <li>فایل بک‌آپ رمزگذاری نشده و حاوی توکن‌ها، هش رمز پنل و اطلاعات خصوصی است؛ آن را عمومی یا در GitHub قرار نده.</li>
+              <li>پنل همچنان HTTP است و هیچ HTTPS یا گواهی اضافه نشده است؛ فایل بک‌آپ را فقط روی شبکهٔ مورداعتماد جابه‌جا کن.</li>
               <li>پس از بازیابی، کاربران ربات باید با <code>/start</code> عضویت خود را دوباره بررسی کنند.</li>
             </ul>
           </div>
         </section>
       </aside>
     </div>
-    <footer>IranStock Watcher · بک‌آپ کامل رمزگذاری‌شده · پنل HTTP</footer>
+    <footer>IranStock Watcher · بک‌آپ کامل ZIP بدون رمزگذاری · پنل HTTP</footer>
   </div>
 </body>
 </html>
