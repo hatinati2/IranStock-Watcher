@@ -1015,6 +1015,12 @@ class WatcherWebTests(unittest.TestCase):
                 1,
             )
         self.assertTrue((stage / "pre-restore.iransbackup").is_file())
+        restore_page = self.client.get(watcher.PANEL_PATH + "/full-backup")
+        self.assertEqual(restore_page.status_code, 200)
+        restore_html = restore_page.get_data(as_text=True)
+        self.assertIn("sudo systemctl stop", restore_html)
+        self.assertIn("restore-manager.sqlite3", restore_html)
+        self.assertIn("sudo systemctl start", restore_html)
 
     def test_full_backup_restore_refuses_enabled_user_bot(self):
         from types import SimpleNamespace
