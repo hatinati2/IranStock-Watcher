@@ -19,7 +19,7 @@ _SENSITIVE_LOG_KEYS = re.compile(r"(token|secret|password|api[_-]?hash|authoriza
 
 def _normalized_symbol_key(value) -> str:
     translation = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "‌": "", "‍": ""})
-    return re.sub(r"\\s+", "", str(value or "").translate(translation)).lower()
+    return re.sub(r"\s+", "", str(value or "").translate(translation)).lower()
 
 
 def _redact_log_value(value):
