@@ -34,7 +34,7 @@ from user_bot.configuration import (
     save_user_bot_configuration,
 )
 from user_bot.telegram_api import TelegramBotAPI
-from user_bot.proxy import TelegramProxyManager, parse_telegram_proxy
+from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
 from werkzeug.security import check_password_hash
 
 ROOT = Path(__file__).resolve().parent
@@ -1450,7 +1450,7 @@ def user_bot_test():
             if api is not None:
                 api.close()
             proxy_manager.close()
-    except UserBotConfigurationError as exc:
+    except (UserBotConfigurationError, TelegramProxyError) as exc:
         flash(str(exc), "error")
     except Exception as exc:
         app.logger.warning("User-bot API verification failed (%s)", type(exc).__name__)

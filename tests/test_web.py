@@ -620,6 +620,33 @@ class WatcherWebTests(unittest.TestCase):
         )
 
 
+    def test_user_bot_api_check_reports_incompatible_mtproxy(self):
+        self.login()
+        self._save_user_bot_config()
+        watcher.save_settings({
+            "telegram_proxy": "https://t.me/proxy?server=proxy.example.com&port=443&secret=abcdef"
+        })
+        csrf = self._user_bot_csrf()
+
+        class MTProxyManager:
+            def __init__(self, raw):
+                self.raw = raw
+            def start(self):
+                raise watcher.TelegramProxyError(
+                    "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست."
+                )
+            def close(self):
+                return None
+
+        with patch.object(watcher, "TelegramProxyManager", MTProxyManager):
+            response = self.client.post(
+                watcher.PANEL_PATH + "/user-bot/test",
+                data={"csrf": csrf},
+            )
+        self.assertEqual(response.status_code, 302)
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        self.assertIn("MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست", page.get_data(as_text=True))
+
     def test_user_bot_api_check_uses_shared_panel_proxy(self):
         self.login()
         self._save_user_bot_config()
