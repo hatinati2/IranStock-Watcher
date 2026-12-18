@@ -82,7 +82,9 @@ def _load_key(key_path: str | Path) -> bytes:
         # Group read is needed by the iranstock service account (root:iranstock 0640).
         if mode & 0o027:
             raise FullBackupError("مجوز فایل کلید بک‌آپ ناامن است؛ مجوز 0640 یا 0600 لازم است.")
-        raw = path.read_bytes().strip()
+        raw = path.read_bytes()
+        if len(raw) == 65 and raw.endswith(b"\\n"):
+            raw = raw[:-1]
     except OSError as exc:
         raise FullBackupError("خواندن کلید بک‌آپ ممکن نیست؛ مالکیت و مجوز فایل را بررسی کن.") from exc
 
