@@ -11,7 +11,9 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import date
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
+
+TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 import jdatetime
 import requests
@@ -45,6 +47,48 @@ def parse_tsetmc_date(message: dict) -> date | None:
     try:
         return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
     except ValueError:
+        return None
+
+
+def tsetmc_published_epoch(message: dict) -> float | None:
+    """Parse TSETMC's Gregorian date + HHMMSS clock as Tehran local time."""
+    published = parse_tsetmc_date(message)
+    raw_clock = re.sub(
+        r"\\D", "", digits_ascii(message.get("hEven") or message.get("time") or "")
+    )
+    if published is None or len(raw_clock) < 6:
+        return None
+    raw_clock = raw_clock[-6:]
+    try:
+        hour, minute, second = int(raw_clock[:2]), int(raw_clock[2:4]), int(raw_clock[4:6])
+        value = datetime.combine(
+            published, datetime_time(hour, minute, second), tzinfo=TEHRAN_TZ
+        )
+        return value.timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def codal_published_epoch(report: dict) -> float | None:
+    """Parse Codal Jalali/Gregorian publication date and optional time."""
+    published = codal_date(report)
+    if published is None:
+        return None
+    raw = digits_ascii(
+        codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent")
+    )
+    match = re.search(
+        r"\\d{4}[/.-]\\d{1,2}[/.-]\\d{1,2}(?:[ T]+(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2}))?)?",
+        raw,
+    )
+    hour = int(match.group(1)) if match and match.group(1) else 0
+    minute = int(match.group(2)) if match and match.group(2) else 0
+    second = int(match.group(3) or 0) if match and match.group(3) else 0
+    try:
+        return datetime.combine(
+            published, datetime_time(hour, minute, second), tzinfo=TEHRAN_TZ
+        ).timestamp()
+    except (ValueError, OverflowError):
         return None
 
 
@@ -233,6 +277,7 @@ class UserMarketCollector:
                 title=title,
                 body=body,
                 published_at=jalali_datetime_text(published, clock),
+                published_epoch=tsetmc_published_epoch(item),
             )
             if inserted:
                 queued += deliveries
@@ -343,6 +388,7 @@ class UserMarketCollector:
                 body=company,
                 published_at=codal_datetime_text(report),
                 url=link,
+                published_epoch=codal_published_epoch(report),
             )
             if inserted:
                 queued += deliveries
