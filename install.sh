@@ -83,7 +83,7 @@ fi
 
 mkdir -p "$ROOT_DIR" "$DATA_DIR"
 if [[ -d "$APP_DIR/.git" ]]; then
-  git -C "$APP_DIR" pull --ff-only
+  runuser -u iranstock -- git -C "$APP_DIR" pull --ff-only
 else
   if [[ -e "$APP_DIR" ]]; then
     mv "$APP_DIR" "${APP_DIR}.backup.$(date +%Y%m%d%H%M%S)"
@@ -92,8 +92,9 @@ else
 fi
 
 python3 -m venv "$ROOT_DIR/venv"
-"$ROOT_DIR/venv/bin/pip" install --upgrade pip wheel
-"$ROOT_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+chown -R iranstock:iranstock "$ROOT_DIR/venv"
+runuser -u iranstock -- "$ROOT_DIR/venv/bin/pip" install --upgrade pip wheel
+runuser -u iranstock -- "$ROOT_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt"
 
 export APP_PORT PANEL_PATH ADMIN_USER ADMIN_PASSWORD DATA_DIR
 "$ROOT_DIR/venv/bin/python" - "$ENV_FILE" <<'PY'
@@ -118,6 +119,69 @@ with open(out, "w", encoding="utf-8") as f:
 PY
 unset ADMIN_PASSWORD
 
+# Install the isolated user-bot unit and narrowly scoped sudo permissions.
+# Do this while the application checkout is still root-owned; never source a
+# helper script from the service-writable application directory as root.
+SYSTEMCTL_BIN="$(command -v systemctl)"
+VISUDO_BIN="$(command -v visudo)"
+USER_BOT_UNIT_TARGET="/etc/systemd/system/$USER_BOT_SERVICE_NAME"
+USER_BOT_SUDOERS_TARGET="/etc/sudoers.d/iranstock-userbot"
+cat > "$USER_BOT_UNIT_TARGET" <<'UNIT'
+[Unit]
+Description=IranStock Watcher User Telegram Bot
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=iranstock
+Group=iranstock
+WorkingDirectory=/opt/iranstock-watcher/app
+EnvironmentFile=/opt/iranstock-watcher/data/user-bot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/iranstock-watcher/venv/bin/python -m user_bot.bot
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/iranstock-watcher/data
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chown root:root "$USER_BOT_UNIT_TARGET"
+chmod 0644 "$USER_BOT_UNIT_TARGET"
+install -d -o root -g root -m 0750 /etc/sudoers.d
+USER_BOT_SUDOERS_TMP="$(mktemp /etc/sudoers.d/.iranstock-userbot.XXXXXX)"
+printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service, %s start iranstock-userbot.service, %s stop iranstock-userbot.service, %s restart iranstock-userbot.service, %s enable iranstock-userbot.service, %s disable iranstock-userbot.service\\n' \\
+  "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" \\
+  > "$USER_BOT_SUDOERS_TMP"
+chmod 0440 "$USER_BOT_SUDOERS_TMP"
+if ! "$VISUDO_BIN" -cf "$USER_BOT_SUDOERS_TMP"; then
+  rm -f "$USER_BOT_SUDOERS_TMP"
+  echo "اعتبارسنجی فایل sudoers ناموفق بود."
+  exit 1
+fi
+install -o root -g root -m 0440 "$USER_BOT_SUDOERS_TMP" "$USER_BOT_SUDOERS_TARGET"
+rm -f "$USER_BOT_SUDOERS_TMP"
+
+# Copy legacy credentials forward without deleting the original file.
+if [[ ! -e "$DATA_DIR/user-bot.env" && -f /etc/iranstock-userbot.env ]]; then
+  install -o iranstock -g iranstock -m 0600 /etc/iranstock-userbot.env "$DATA_DIR/user-bot.env"
+fi
+if [[ -e "$DATA_DIR/user-bot.env" ]]; then
+  if [[ -L "$DATA_DIR/user-bot.env" ]]; then
+    echo "فایل تنظیمات ربات نباید پیوند نمادین باشد."
+    exit 1
+  fi
+  chown iranstock:iranstock "$DATA_DIR/user-bot.env"
+  chmod 0600 "$DATA_DIR/user-bot.env"
+fi
+systemctl daemon-reload
+
 install -m 0644 "$APP_DIR/deploy/iranstock-watcher.service" "$SERVICE_FILE"
 chown -R iranstock:iranstock "$ROOT_DIR"
 chmod 0750 "$ROOT_DIR" "$APP_DIR" "$DATA_DIR"
@@ -126,13 +190,6 @@ chmod 0600 "$ENV_FILE"
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
-
-# Register the isolated bot unit without enabling or starting it on first install.
-source "$APP_DIR/deploy/userbot-service-management.sh"
-install_user_bot_service_support "$APP_DIR" "$DATA_DIR"
-if [[ "$USER_BOT_WAS_ACTIVE" -eq 1 && -f "$DATA_DIR/user-bot.env" ]]; then
-  systemctl restart "$USER_BOT_SERVICE_NAME"
-fi
 
 echo
 echo "آیا موتور sing-box برای لینک‌های VLESS و Hysteria2 نصب شود؟ [Y/n]"

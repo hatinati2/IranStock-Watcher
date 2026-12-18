@@ -23,6 +23,6 @@ jobs:
       - name: Compile
         run: python -m py_compile app.py user_bot/*.py
       - name: Check installer shell syntax
-        run: bash -n install.sh update.sh install_singbox.sh install_xray.sh uninstall.sh deploy/userbot-service-management.sh
+        run: bash -n install.sh update.sh install_singbox.sh install_xray.sh uninstall.sh
       - name: Run regression tests
         run: python -m unittest discover -s tests -v
