@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from user_bot.bot import BotConfig, UserBot
 from user_bot.database import UserBotDatabase
-from user_bot.telegram_api import TelegramAPIError
+from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.market_data import (
     CodalRateLimitError,
     UserMarketCollector,
@@ -78,6 +78,17 @@ class FakeResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class FakeTelegramSession:
+    def __init__(self, payload):
+        self.payload = payload
+        self.trust_env = True
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return FakeResponse(self.payload, status_code=400)
 
 
 class FakeMarketSession:
@@ -288,6 +299,54 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(membership["member_status"], "error")
         self.assertEqual(membership["is_member"], 0)
         self.assertEqual(membership["last_error_code"], 400)
+
+    def test_membership_failure_logs_telegram_description_method_and_retry_after_safely(self):
+        secret_token = self.config.token
+        description = f"Bad Request: invalid bot token {secret_token}"
+        self.api.member_error = TelegramAPIError(
+            400,
+            description,
+            retry_after=17,
+            method="getChatMember",
+        )
+
+        with self.assertLogs("iranstock_user_bot", level="ERROR") as captured:
+            result = self.bot.refresh_membership(31313, 31313, "membership-test")
+
+        self.assertIsNone(result)
+        journal_text = "\n".join(captured.output)
+        self.assertIn("telegram_error_code=400", journal_text)
+        self.assertIn("telegram_method=getChatMember", journal_text)
+        self.assertIn("Bad Request", journal_text)
+        self.assertNotIn(secret_token, journal_text)
+        self.assertIn("telegram_retry_after_seconds=17", journal_text)
+
+        with self.db.connect() as con:
+            row = con.execute(
+                """SELECT details_json FROM user_bot_logs
+                   WHERE component='membership'
+                     AND event='membership_check_failed'
+                     AND correlation_id='membership-test'"""
+            ).fetchone()
+        import json
+        details = json.loads(row["details_json"])
+        self.assertEqual(details["telegram_error_code"], 400)
+        self.assertEqual(details["telegram_method"], "getChatMember")
+        self.assertEqual(details["telegram_retry_after_seconds"], 17)
+        self.assertIn("[REDACTED]", details["telegram_error_description"])
+        self.assertNotIn(secret_token, details["telegram_error_description"])
+
+    def test_telegram_api_error_records_the_bot_api_method(self):
+        session = FakeTelegramSession({
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: chat not found",
+        })
+        api = TelegramBotAPI("123456:TEST_TOKEN", session=session)
+        with self.assertRaises(TelegramAPIError) as raised:
+            api.get_chat_member("@required_channel", 41414)
+        self.assertEqual(raised.exception.method, "getChatMember")
+        self.assertEqual(raised.exception.description, "Bad Request: chat not found")
 
     def test_logs_mask_user_id_and_do_not_store_token(self):
         self.db.log(
