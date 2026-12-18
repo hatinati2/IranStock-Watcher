@@ -534,20 +534,36 @@ class UserMarketCollector:
         for instrument in instruments:
             unique_by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
         instruments = list(unique_by_symbol.values())
-        summary = {"symbols": len(instruments), "new_reports": 0, "deliveries_queued": 0, "errors": 0}
+        summary = {
+            "symbols": len(instruments),
+            "new_reports": 0,
+            "deliveries_queued": 0,
+            "errors": 0,
+            "pagination_truncated_symbols": 0,
+        }
         for instrument in instruments:
             try:
                 result = self.poll_codal_symbol(instrument)
                 summary["new_reports"] += result["new_reports"]
                 summary["deliveries_queued"] += result["deliveries_queued"]
+                if result["pagination_truncated"]:
+                    summary["pagination_truncated_symbols"] += 1
+                partial_symbol = result["pagination_truncated"]
                 self._log(
-                    "INFO", "codal_collector",
+                    "WARNING" if partial_symbol else "INFO",
+                    "codal_collector",
                     "symbol_poll_completed",
-                    "baseline" if result["baseline"] else "ok",
+                    (
+                        "baseline" if result["baseline"]
+                        else "partial" if partial_symbol
+                        else "ok"
+                    ),
                     symbol=result["symbol"],
                     reports_seen=result["reports_seen"],
                     new_reports=result["new_reports"],
                     deliveries_queued=result["deliveries_queued"],
+                    pages_read=result["pages_read"],
+                    pagination_truncated=partial_symbol,
                 )
             except Exception as exc:
                 summary["errors"] += 1
@@ -556,10 +572,14 @@ class UserMarketCollector:
                     symbol=str(instrument.get("symbol", "")),
                     error_type=type(exc).__name__,
                 )
+        partial = (
+            summary["errors"] > 0
+            or summary["pagination_truncated_symbols"] > 0
+        )
         self._log(
-            "INFO" if summary["errors"] == 0 else "WARNING",
+            "WARNING" if partial else "INFO",
             "codal_collector", "poll_cycle_completed",
-            "ok" if summary["errors"] == 0 else "partial",
+            "partial" if partial else "ok",
             **summary,
         )
         return summary
