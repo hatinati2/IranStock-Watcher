@@ -18,9 +18,7 @@
 curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/feature/user-telegram-bot/install.sh | sudo env INSTALL_BRANCH=feature/user-telegram-bot bash
 ~~~
 
-این دستور فقط برای سرور تازه و نصب اولیه است. پس از ادغام PR در `main`، نصب عادی بدون `INSTALL_BRANCH` کافی خواهد بود. برای سروری که از قبل نصب شده است، `install.sh` را اجرا نکن؛ نصب‌کننده اکنون وجود مخزن/فایل تنظیمات/دیتابیس را تشخیص می‌دهد و برای جلوگیری از بازنویسی تنظیمات متوقف می‌شود. از روند مهاجرت و `update.sh` در بخش بعد استفاده کن.
-
-نصب‌کننده اگر پوشه برنامه از قبل مخزن Git باشد و شاخه انتخاب‌شده با شاخه فعلی متفاوت باشد، متوقف می‌شود تا به‌روزرسانی یک نصب موجود باعث تعویض ناخواسته شاخه یا بازنویسی تنظیمات نشود.
+این دستور فقط برای سرور تازه و نصب اولیه است. پس از ادغام PR در `main`، نصب عادی بدون `INSTALL_BRANCH` کافی خواهد بود. برای سروری که از قبل نصب شده است، `install.sh` را اجرا نکن؛ نصب‌کننده وجود مخزن، فایل تنظیمات پنل یا دیتابیس مدیر را تشخیص می‌دهد و برای جلوگیری از بازنویسی تنظیمات متوقف می‌شود. از روند مهاجرت و `update.sh` در بخش بعد استفاده کن.
 
 
 ## ۲-الف. آماده‌سازی نصب موجود برای آزمون (بدون نصب مجدد)
@@ -30,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/hatinati2/IranStock-Watcher/feature
 ابتدا از داده‌های پنل و تنظیمات محیطی نسخه پشتیبان خصوصی تهیه کن:
 
 ~~~bash
-sudo bash -c 'umask 077; d=/root/iranstock-backup-$(date +%Y%m%d-%H%M%S); mkdir -p "$d"; cp -a /opt/iranstock-watcher/data "$d/"; cp -a /etc/iranstock-watcher.env "$d/" 2>/dev/null || true; echo "Backup: $d"'
+sudo bash -c 'umask 077; d=/root/iranstock-backup-$(date +%Y%m%d-%H%M%S); mkdir -p "$d"; cp -a /opt/iranstock-watcher/data "$d/"; cp -a /etc/iranstock-watcher.env "$d/" 2>/dev/null || true; cp -a /etc/sudoers.d/iranstock-userbot "$d/" 2>/dev/null || true; cp -a /etc/systemd/system/iranstock-userbot.service "$d/" 2>/dev/null || true; cp -a /etc/systemd/system/iranstock-userbot-enable.service "$d/" 2>/dev/null || true; cp -a /etc/systemd/system/iranstock-userbot-disable.service "$d/" 2>/dev/null || true; cp -a /etc/polkit-1/rules.d/50-iranstock-userbot.rules "$d/" 2>/dev/null || true; echo "Backup: $d"'
 ~~~
 
 وضعیت پوشه کد را بررسی کن. اگر دستور status تغییری نشان داد، ادامه نده و ابتدا علت تغییرات محلی را بررسی کن:
