@@ -566,6 +566,63 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(result["deliveries_queued"], 1)
         self.assertEqual(self.db.get_pending_deliveries()[0]["title"], "پیام جدید")
 
+    def test_codal_rate_limit_stops_the_cycle_and_records_cooldown(self):
+        for user_id, symbol in ((77101, "نماد۱"), (77102, "نماد۲"), (77103, "نماد۳")):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+            self.db.add_symbol(
+                user_id=user_id,
+                ins_code=f"ins-{user_id}",
+                symbol=symbol,
+            )
+
+        class RateLimitedSession:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, url, **kwargs):
+                self.calls += 1
+                response = FakeResponse({"message": "rate limited"}, status_code=429)
+                response.headers["Retry-After"] = "300"
+                return response
+
+        session = RateLimitedSession()
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        result = collector.poll_codal()
+        self.assertTrue(result["rate_limited"])
+        self.assertEqual(result["cooldown_seconds"], 300)
+        self.assertEqual(result["symbols_skipped_rate_limit"], 3)
+        self.assertEqual(result["errors"], 0)
+        self.assertEqual(session.calls, 1)
+
+        # A following cycle must honor the in-memory cooldown without another
+        # HTTP request, and the logs must distinguish it from a new HTTP 429.
+        second = collector.poll_codal()
+        self.assertTrue(second["rate_limited"])
+        self.assertTrue(second["cooldown_seconds"] > 0)
+        self.assertEqual(session.calls, 1)
+
+        with self.db.connect() as con:
+            events = con.execute(
+                """SELECT result,details_json FROM user_bot_logs
+                   WHERE component='codal_collector'
+                     AND event='rate_limit_cooldown'
+                   ORDER BY id"""
+            ).fetchall()
+        self.assertEqual(len(events), 2)
+        import json
+        first_details = json.loads(events[0]["details_json"])
+        second_details = json.loads(events[1]["details_json"])
+        self.assertEqual(first_details["http_status"], 429)
+        self.assertFalse(first_details["cooldown_already_active"])
+        self.assertIsNone(second_details["http_status"])
+        self.assertTrue(second_details["cooldown_already_active"])
+
     def test_codal_collector_baselines_then_enqueues_new_report(self):
         self.db.upsert_user(user_id=77777, chat_id=77777)
         self.db.add_symbol(user_id=77777, ins_code="ins-codal", symbol="فولاد")
