@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
-import secrets
 import sqlite3
 import tempfile
+import zipfile
 import unittest
 from pathlib import Path
 
@@ -29,10 +30,6 @@ class FullBackupTests(unittest.TestCase):
         self.manager_source = self.source / "iranstock.sqlite3"
         self.user_source = self.source / "user-bot.sqlite3"
         self.config_source = self.source / "user-bot.env"
-        self.key_source = self.source / "backup.key"
-        self.key_source.write_text(secrets.token_hex(32) + "\n", encoding="ascii")
-        self.key_source.chmod(0o600)
-
         with sqlite3.connect(self.manager_source) as con:
             con.executescript("""
                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -132,22 +129,19 @@ class FullBackupTests(unittest.TestCase):
             manager_db_path=self.manager_source,
             user_bot_db_path=self.user_source,
             user_bot_config_path=self.config_source,
-            key_path=self.key_source,
             environment=self.environment,
             app_version="test-commit",
         )
 
-    def test_backup_encrypts_all_sensitive_parts_and_restore_keeps_history(self):
-        encrypted = self.make_backup()
-        self.assertTrue(encrypted.startswith(b"IRANSTOCK-FULL-BACKUP\x00"))
-        for secret in (
-            b"MANAGER_SECRET_TOKEN",
-            b"USERBOT_SECRET_TOKEN",
-            b"backup-password",
-            b"secret-session-value",
-            b"private_required_channel",
-        ):
-            self.assertNotIn(secret, encrypted)
+    def test_plain_zip_backup_contains_sensitive_data_and_restore_keeps_history(self):
+        backup = self.make_backup()
+        self.assertTrue(backup.startswith(b"PK"))
+        with zipfile.ZipFile(io.BytesIO(backup), "r") as archive:
+            contents = {name: archive.read(name) for name in archive.namelist()}
+        self.assertIn(b"MANAGER_SECRET_TOKEN", contents["databases/manager.sqlite3"])
+        self.assertIn(b"USERBOT_SECRET_TOKEN", contents["configuration/user-bot.env"])
+        self.assertIn(b"secret-session-value", contents["system/panel-environment.json"])
+        self.assertIn(b"private_required_channel", contents["configuration/user-bot.env"])
 
         manager_target = self.target / "iranstock.sqlite3"
         user_target = self.target / "user-bot.sqlite3"
@@ -155,11 +149,10 @@ class FullBackupTests(unittest.TestCase):
         recovery_dir = self.target / "full-backup-restore"
 
         result = restore_full_backup(
-            encrypted,
+            backup,
             manager_db_path=manager_target,
             user_bot_db_path=user_target,
             user_bot_config_path=config_target,
-            key_path=self.key_source,
             recovery_dir=recovery_dir,
             current_environment={"APP_PORT": "8085", "PANEL_PATH": "/new-panel-path"},
         )
@@ -234,21 +227,9 @@ class FullBackupTests(unittest.TestCase):
         self.assertIn(f'DATA_DIR="{self.target}"', staged_env)
         self.assertNotIn("MANAGER_SECRET_TOKEN", staged_env)
 
-    def test_wrong_key_and_tampered_backup_are_rejected_without_writing(self):
-        encrypted = self.make_backup()
-        wrong_key = self.target / "wrong.key"
-        wrong_key.write_text(secrets.token_hex(32) + "\n", encoding="ascii")
-        wrong_key.chmod(0o600)
-        with self.assertRaises(FullBackupError):
-            restore_full_backup(
-                encrypted,
-                manager_db_path=self.target / "iranstock.sqlite3",
-                user_bot_db_path=self.target / "user-bot.sqlite3",
-                user_bot_config_path=self.target / "user-bot.env",
-                key_path=wrong_key,
-                recovery_dir=self.target / "restore",
-            )
-        tampered = bytearray(encrypted)
+    def test_tampered_zip_backup_is_rejected_without_writing(self):
+        backup = self.make_backup()
+        tampered = bytearray(backup)
         tampered[-1] ^= 0x01
         with self.assertRaises(FullBackupError):
             restore_full_backup(
@@ -256,31 +237,20 @@ class FullBackupTests(unittest.TestCase):
                 manager_db_path=self.target / "iranstock.sqlite3",
                 user_bot_db_path=self.target / "user-bot.sqlite3",
                 user_bot_config_path=self.target / "user-bot.env",
-                key_path=self.key_source,
                 recovery_dir=self.target / "restore",
             )
         self.assertFalse((self.target / "iranstock.sqlite3").exists())
 
-    def test_missing_or_unsafe_key_is_rejected(self):
-        missing = self.target / "missing.key"
+    def test_non_zip_file_is_rejected_without_writing(self):
         with self.assertRaises(FullBackupError):
-            create_full_backup(
-                manager_db_path=self.manager_source,
-                user_bot_db_path=self.user_source,
-                user_bot_config_path=self.config_source,
-                key_path=missing,
+            restore_full_backup(
+                b"not a zip file",
+                manager_db_path=self.target / "iranstock.sqlite3",
+                user_bot_db_path=self.target / "user-bot.sqlite3",
+                user_bot_config_path=self.target / "user-bot.env",
+                recovery_dir=self.target / "restore",
             )
-
-        unsafe = self.target / "unsafe.key"
-        unsafe.write_text(secrets.token_hex(32), encoding="ascii")
-        unsafe.chmod(0o644)
-        with self.assertRaises(FullBackupError):
-            create_full_backup(
-                manager_db_path=self.manager_source,
-                user_bot_db_path=self.user_source,
-                user_bot_config_path=self.config_source,
-                key_path=unsafe,
-            )
+        self.assertFalse((self.target / "iranstock.sqlite3").exists())
 
     def test_missing_manager_database_prevents_a_partial_backup(self):
         with self.assertRaises(FullBackupError):
@@ -288,7 +258,6 @@ class FullBackupTests(unittest.TestCase):
                 manager_db_path=self.target / "missing.sqlite3",
                 user_bot_db_path=self.user_source,
                 user_bot_config_path=self.config_source,
-                key_path=self.key_source,
             )
 
 
