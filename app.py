@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -26,7 +27,13 @@ from pathlib import Path
 
 import jdatetime
 import requests
-from flask import Flask, Blueprint, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Blueprint, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
+from user_bot.backup import (
+    UserBotBackupError,
+    export_user_bot_backup,
+    restore_user_bot_backup,
+)
+from user_bot.database import UserBotDatabase
 from user_bot.configuration import (
     UserBotConfigurationError,
     public_user_bot_configuration,
@@ -84,6 +91,7 @@ DEFAULTS = {
 app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"), static_url_path=PANEL_PATH + "/static")
 app.secret_key = SESSION_SECRET
 app.config.update(
+    MAX_CONTENT_LENGTH=10 * 1024 * 1024 + 64 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Strict",
     SESSION_COOKIE_SECURE=False,
@@ -1291,6 +1299,56 @@ def user_bot_user_overview(query: str = "") -> dict:
         "total_users": len(users),
         "total_symbols": len(symbols),
     }
+
+
+@bp.route("/user-bot/backup")
+@login_required
+def user_bot_backup_download():
+    try:
+        payload = export_user_bot_backup(USER_BOT_DB_PATH)
+    except UserBotBackupError as exc:
+        abort(404, str(exc))
+    filename = "iranstock-userbot-members-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
+    response = send_file(
+        io.BytesIO(payload),
+        mimetype="application/json",
+        as_attachment=True,
+        download_name=filename,
+        max_age=0,
+    )
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@bp.route("/user-bot/restore", methods=["POST"])
+@login_required
+def user_bot_restore():
+    uploaded = request.files.get("backup_file")
+    if uploaded is None or not uploaded.filename:
+        flash("ابتدا فایل پشتیبان JSON را انتخاب کن.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+    if not uploaded.filename.lower().endswith(".json"):
+        flash("فقط فایل پشتیبان با پسوند JSON پذیرفته می‌شود.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+    raw_backup = uploaded.stream.read(10 * 1024 * 1024 + 1)
+    try:
+        if len(raw_backup) > 10 * 1024 * 1024:
+            raise UserBotBackupError("حجم فایل پشتیبان از حد مجاز ۱۰ مگابایت بیشتر است.")
+        UserBotDatabase(USER_BOT_DB_PATH).initialize()
+        result = restore_user_bot_backup(USER_BOT_DB_PATH, raw_backup)
+        flash(
+            f"بازیابی انجام شد: {result['users']} کاربر و {result['symbols']} انتخاب نماد. "
+            "کاربران برای تأیید دوباره عضویت کانال باید /start را در ربات بفرستند؛ "
+            "نمادهای انتخابی آن‌ها حفظ شده‌اند.",
+            "success",
+        )
+    except UserBotBackupError as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning("User-bot restore failed (%s)", type(exc).__name__)
+        flash("بازیابی اطلاعات کاربران ناموفق بود؛ فایل و دیتابیس مقصد را بررسی کن.", "error")
+    return redirect(url_for("panel.user_bot_settings"))
 
 
 @bp.route("/user-bot/users")
