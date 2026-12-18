@@ -90,7 +90,7 @@ def codal_published_epoch(report: dict) -> float | None:
     if published is None:
         return None
     raw = digits_ascii(
-        codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent")
+        codal_field(report, "PublishDateTime", "SentDateTime", "publishDateTime_Gregorian", "sentDateTime_Gregorian", "published", "sent")
     )
     match = re.search(
         r"\d{4}[/.-]\d{1,2}[/.-]\d{1,2}(?:[ T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?",
@@ -130,7 +130,7 @@ def codal_field(obj: dict, *names, default=""):
 
 
 def codal_date(report: dict) -> date | None:
-    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent"))
+    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "publishDateTime_Gregorian", "sentDateTime_Gregorian", "published", "sent"))
     match = re.search(r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})", raw)
     if not match:
         compact = re.sub(r"\D", "", raw)
@@ -149,7 +149,7 @@ def codal_date(report: dict) -> date | None:
 
 
 def codal_datetime_text(report: dict) -> str:
-    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent"))
+    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "publishDateTime_Gregorian", "sentDateTime_Gregorian", "published", "sent"))
     match = re.search(
         r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})(?:[ T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?",
         raw,
@@ -420,12 +420,15 @@ class UserMarketCollector:
 
     @staticmethod
     def _codal_external_id(report: dict) -> str:
-        value = codal_field(report, "TracingNo", "tracing_no")
+        value = codal_field(report, "TracingNo", "tracing_no", "tracingNo")
         if value:
             return str(value)
         material = "|".join(
             str(codal_field(report, name))
-            for name in ("Symbol", "Title", "PublishDateTime", "SentDateTime", "Url")
+            for name in (
+                "Symbol", "symbol", "Title", "title", "PublishDateTime",
+                "SentDateTime", "publishDateTime_Gregorian", "Url", "id",
+            )
         )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -722,6 +725,7 @@ class UserMarketCollector:
             "rate_limited": False,
             "cooldown_seconds": 0,
             "symbols_skipped_rate_limit": 0,
+            "failed_symbols": [],
         }
         for index, instrument in enumerate(instruments):
             try:
@@ -751,6 +755,7 @@ class UserMarketCollector:
                 summary["rate_limited"] = True
                 summary["cooldown_seconds"] = exc.cooldown_seconds
                 summary["symbols_skipped_rate_limit"] = len(instruments) - index - (0 if exc.already_active else 1)
+                summary["failed_symbols"] = [item["symbol"] for item in instruments]
                 self._log(
                     "WARNING", "codal_collector", "rate_limit_cooldown",
                     "cooldown", symbol=str(instrument.get("symbol", "")),
@@ -766,6 +771,7 @@ class UserMarketCollector:
                 break
             except Exception as exc:
                 summary["errors"] += 1
+                summary["failed_symbols"].append(str(instrument.get("symbol", "")))
                 response = getattr(exc, "response", None)
                 self._log(
                     "ERROR", "codal_collector", "symbol_poll_failed", "error",
@@ -790,3 +796,247 @@ class UserMarketCollector:
             **summary,
         )
         return summary
+
+    def _consume_prepared_codal_reports(
+        self, instrument: dict, reports: list[dict]
+    ) -> dict:
+        """Consume TSETMC's Codal prepared-data rows with the same safe-start gate."""
+        ins_code = str(instrument["ins_code"])
+        symbol = str(instrument["symbol"])
+        normalized_symbol = normalize_symbol(symbol)
+        state_key = f"codal_seen_{ins_code}"
+        previous = self.db.get_state(state_key, None)
+        seen = set(str(value) for value in (previous or []))
+        baseline = previous is None
+
+        unique_reports = {}
+        for report in reports:
+            if not isinstance(report, dict):
+                continue
+            report_symbol = str(codal_field(report, "symbol", "Symbol") or "")
+            if normalize_symbol(report_symbol) != normalized_symbol:
+                continue
+            external_id = self._codal_external_id(report)
+            unique_reports.setdefault(external_id, report)
+
+        current_ids = list(unique_reports)
+        new_reports = [
+            (external_id, report)
+            for external_id, report in unique_reports.items()
+            if not baseline and external_id not in seen
+        ]
+        new_reports.sort(key=lambda pair: codal_published_epoch(pair[1]) or 0)
+
+        queued = 0
+        for external_id, report in new_reports:
+            title = str(
+                codal_field(report, "title", "Title") or "اطلاعیه جدید کدال"
+            ).strip()[:1000]
+            company = str(
+                codal_field(report, "name", "CompanyName", "company") or ""
+            ).strip()[:500]
+            epoch = codal_published_epoch(report)
+            tracing_no = codal_field(report, "tracingNo", "TracingNo", "tracing_no")
+            link = "https://www.codal.ir/"
+            if tracing_no:
+                link = (
+                    "https://www.codal.ir/ReportList.aspx?search&TracingNo="
+                    + urllib.parse.quote(str(tracing_no), safe="")
+                )
+            inserted, deliveries = self.db.enqueue_market_message(
+                source="codal",
+                external_id=external_id,
+                ins_code=ins_code,
+                symbol=symbol,
+                title=title,
+                body=company,
+                published_at=codal_datetime_text(report),
+                url=link,
+                published_epoch=epoch,
+            )
+            if inserted:
+                queued += deliveries
+
+        self.db.set_state(
+            state_key,
+            list(dict.fromkeys(current_ids + list(seen)))[:5000],
+        )
+        return {
+            "symbol": symbol,
+            "reports_seen": len(unique_reports),
+            "new_reports": len(new_reports),
+            "deliveries_queued": queued,
+            "baseline": baseline,
+        }
+
+    def _poll_codal_prepared_symbol(self, instrument: dict) -> dict:
+        """Second-choice source: the TSETMC CDN feed for a single instrument."""
+        ins_code = urllib.parse.quote(str(instrument["ins_code"]), safe="")
+        url = f"{TSETMC_API_ROOT}/Codal/GetPreparedDataByInsCode/20/{ins_code}"
+        payload = self._get_json(url)
+        reports = payload.get("preparedData")
+        if not isinstance(reports, list):
+            raise RuntimeError("TSETMC Codal prepared-data list is invalid.")
+        return self._consume_prepared_codal_reports(instrument, reports)
+
+    def _poll_codal_prepared_global(
+        self, instruments: list[dict]
+    ) -> dict:
+        """Last-choice source: one global TSETMC feed, filtered to failed symbols."""
+        payload = self._get_json(f"{TSETMC_API_ROOT}/Codal/GetPreparedData/100")
+        reports = payload.get("preparedData")
+        if not isinstance(reports, list):
+            raise RuntimeError("TSETMC global Codal prepared-data list is invalid.")
+
+        by_symbol = {}
+        for instrument in instruments:
+            by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
+        grouped = {str(item["ins_code"]): [] for item in instruments}
+        for report in reports:
+            if not isinstance(report, dict):
+                continue
+            key = normalize_symbol(codal_field(report, "symbol", "Symbol"))
+            instrument = by_symbol.get(key)
+            if instrument is not None:
+                grouped[str(instrument["ins_code"])].append(report)
+
+        summary = {
+            "symbols": len(instruments),
+            "reports_seen": 0,
+            "new_reports": 0,
+            "deliveries_queued": 0,
+            "errors": 0,
+        }
+        for instrument in instruments:
+            try:
+                result = self._consume_prepared_codal_reports(
+                    instrument, grouped[str(instrument["ins_code"])]
+                )
+                summary["reports_seen"] += result["reports_seen"]
+                summary["new_reports"] += result["new_reports"]
+                summary["deliveries_queued"] += result["deliveries_queued"]
+                self._log(
+                    "INFO", "codal_fallback", "global_symbol_poll_completed",
+                    "baseline" if result["baseline"] else "ok",
+                    symbol=result["symbol"],
+                    reports_seen=result["reports_seen"],
+                    new_reports=result["new_reports"],
+                    deliveries_queued=result["deliveries_queued"],
+                )
+            except Exception as exc:
+                summary["errors"] += 1
+                self._log(
+                    "ERROR", "codal_fallback", "global_symbol_poll_failed", "error",
+                    symbol=str(instrument.get("symbol", "")),
+                    error_type=type(exc).__name__,
+                )
+        return summary
+
+    def poll_codal_with_fallback(self) -> dict:
+        """Try Codal search, then per-instrument TSETMC, then global TSETMC."""
+        primary = self.poll_codal()
+        failed_keys = {
+            normalize_symbol(value)
+            for value in primary.get("failed_symbols", [])
+            if value
+        }
+        if not failed_keys:
+            primary.update({
+                "fallback_used": False,
+                "fallback_source": "codal_search",
+                "fallback_new_reports": 0,
+                "fallback_deliveries_queued": 0,
+                "fallback_errors": 0,
+            })
+            return primary
+
+        all_instruments = self.db.get_subscribed_symbols()
+        unique_by_symbol = {}
+        for instrument in all_instruments:
+            unique_by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
+        fallback_instruments = [
+            item for key, item in unique_by_symbol.items() if key in failed_keys
+        ]
+        per_symbol_failed = []
+        fallback_summary = {
+            "symbols": len(fallback_instruments),
+            "new_reports": 0,
+            "deliveries_queued": 0,
+            "errors": 0,
+        }
+
+        for instrument in fallback_instruments:
+            try:
+                result = self._poll_codal_prepared_symbol(instrument)
+                fallback_summary["new_reports"] += result["new_reports"]
+                fallback_summary["deliveries_queued"] += result["deliveries_queued"]
+                self._log(
+                    "INFO", "codal_fallback", "prepared_symbol_poll_completed",
+                    "baseline" if result["baseline"] else "ok",
+                    symbol=result["symbol"],
+                    reports_seen=result["reports_seen"],
+                    new_reports=result["new_reports"],
+                    deliveries_queued=result["deliveries_queued"],
+                )
+            except Exception as exc:
+                fallback_summary["errors"] += 1
+                per_symbol_failed.append(instrument)
+                self._log(
+                    "WARNING", "codal_fallback", "prepared_symbol_poll_failed", "fallback",
+                    symbol=str(instrument.get("symbol", "")),
+                    error_type=type(exc).__name__,
+                    http_status=getattr(getattr(exc, "response", None), "status_code", None),
+                )
+            if self.tsetmc_pause_seconds:
+                time.sleep(self.tsetmc_pause_seconds)
+
+        global_summary = {
+            "symbols": 0,
+            "reports_seen": 0,
+            "new_reports": 0,
+            "deliveries_queued": 0,
+            "errors": 0,
+        }
+        global_used = False
+        if per_symbol_failed:
+            try:
+                global_summary = self._poll_codal_prepared_global(per_symbol_failed)
+                global_used = True
+            except Exception as exc:
+                global_summary["errors"] = len(per_symbol_failed)
+                self._log(
+                    "ERROR", "codal_fallback", "global_feed_failed", "error",
+                    error_type=type(exc).__name__,
+                    http_status=getattr(getattr(exc, "response", None), "status_code", None),
+                )
+
+        primary.update({
+            "fallback_used": True,
+            "fallback_source": (
+                "tsetmc_by_inscode+global" if global_used
+                else "tsetmc_by_inscode"
+            ),
+            "fallback_new_reports": (
+                fallback_summary["new_reports"] + global_summary["new_reports"]
+            ),
+            "fallback_deliveries_queued": (
+                fallback_summary["deliveries_queued"] + global_summary["deliveries_queued"]
+            ),
+            "fallback_errors": global_summary["errors"] if global_used else fallback_summary["errors"],
+            "fallback_by_inscode_errors": fallback_summary["errors"],
+            "fallback_symbols": fallback_summary["symbols"],
+            "global_fallback_errors": global_summary["errors"],
+        })
+        self._log(
+            "WARNING" if primary.get("rate_limited") or primary.get("fallback_errors") else "INFO",
+            "codal_fallback",
+            "provider_chain_completed",
+            "partial" if primary.get("fallback_errors") else primary["fallback_source"],
+            primary_source_failed_symbols=sorted(failed_keys),
+            fallback_source=primary["fallback_source"],
+            fallback_new_reports=primary["fallback_new_reports"],
+            fallback_deliveries_queued=primary["fallback_deliveries_queued"],
+            fallback_errors=primary["fallback_errors"],
+        )
+        return primary
+

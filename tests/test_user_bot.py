@@ -84,12 +84,24 @@ class FakeMarketSession:
     def __init__(self):
         self.tsetmc_messages = []
         self.codal_reports = []
+        self.prepared_by_ins_code = {}
+        self.prepared_global_reports = []
+        self.prepared_fail_ins_codes = set()
         self.calls = []
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
         if "/Msg/GetMsgByInsCode/" in url:
             return FakeResponse({"msg": list(self.tsetmc_messages)})
+        if "GetPreparedDataByInsCode/" in url:
+            ins_code = url.rstrip("/").split("/")[-1]
+            if ins_code in self.prepared_fail_ins_codes:
+                return FakeResponse({"error": "unavailable"}, status_code=503)
+            return FakeResponse({
+                "preparedData": list(self.prepared_by_ins_code.get(ins_code, []))
+            })
+        if "GetPreparedData/" in url:
+            return FakeResponse({"preparedData": list(self.prepared_global_reports)})
         if "search.codal.ir" in url:
             params = kwargs.get("params", {})
             page = int(params.get("PageNumber", 1))
@@ -672,6 +684,103 @@ class UserBotIsolationTests(unittest.TestCase):
         state = self.db.get_state("codal_rate_limit_state", {})
         self.assertEqual(state["retry_after_seconds"], 3600)
         self.assertGreater(state["cooldown_until_epoch"], time.time())
+
+
+    def test_codal_fallback_uses_tsetmc_by_ins_code_after_persisted_codal_cooldown(self):
+        self.db.upsert_user(user_id=18181, chat_id=18181)
+        self.db.add_symbol(user_id=18181, ins_code="ins-prepared", symbol="فولاد")
+
+        self.db.set_state(
+            "codal_rate_limit_state",
+            {"cooldown_until_epoch": time.time() + 3600,
+             "retry_after_header": None, "retry_after_seconds": 3600},
+        )
+        session = FakeMarketSession()
+        session.prepared_by_ins_code["ins-prepared"] = [{
+            "tracingNo": "prepared-old",
+            "symbol": "فولاد",
+            "title": "گزارش مبنا",
+            "name": "شرکت آزمایشی",
+            "publishDateTime_Gregorian": future_market_time(60).replace(
+                tzinfo=None
+            ).isoformat(timespec="seconds"),
+        }]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+
+        baseline = collector.poll_codal_with_fallback()
+        self.assertTrue(baseline["rate_limited"])
+        self.assertTrue(baseline["fallback_used"])
+        self.assertEqual(baseline["fallback_source"], "tsetmc_by_inscode")
+        self.assertEqual(baseline["fallback_errors"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        session.prepared_by_ins_code["ins-prepared"].insert(0, {
+            "tracingNo": "prepared-new",
+            "symbol": "فولاد",
+            "title": "گزارش تازه",
+            "name": "شرکت آزمایشی",
+            "publishDateTime_Gregorian": future_market_time(90).replace(
+                tzinfo=None
+            ).isoformat(timespec="seconds"),
+        })
+        result = collector.poll_codal_with_fallback()
+        self.assertTrue(result["fallback_used"])
+        self.assertEqual(result["fallback_new_reports"], 1)
+        self.assertEqual(result["fallback_deliveries_queued"], 1)
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["title"], "گزارش تازه")
+        self.assertEqual(pending[0]["source"], "codal")
+        self.assertIn("TracingNo=prepared-new", pending[0]["url"])
+
+    def test_codal_fallback_uses_global_tsetmc_feed_when_by_ins_code_fails(self):
+        self.db.upsert_user(user_id=19191, chat_id=19191)
+        self.db.add_symbol(user_id=19191, ins_code="ins-global", symbol="خودرو")
+        self.db.set_state(
+            "codal_rate_limit_state",
+            {"cooldown_until_epoch": time.time() + 3600,
+             "retry_after_header": None, "retry_after_seconds": 3600},
+        )
+        session = FakeMarketSession()
+        session.prepared_fail_ins_codes.add("ins-global")
+        session.prepared_global_reports = [{
+            "tracingNo": "global-old",
+            "symbol": "خودرو",
+            "title": "گزارش مبنا",
+            "name": "ایران خودرو",
+            "publishDateTime_Gregorian": future_market_time(60).replace(
+                tzinfo=None
+            ).isoformat(timespec="seconds"),
+        }]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+
+        baseline = collector.poll_codal_with_fallback()
+        self.assertEqual(
+            baseline["fallback_source"], "tsetmc_by_inscode+global"
+        )
+        self.assertEqual(baseline["fallback_by_inscode_errors"], 1)
+        self.assertEqual(baseline["fallback_errors"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        session.prepared_global_reports.insert(0, {
+            "tracingNo": "global-new",
+            "symbol": "خودرو",
+            "title": "گزارش تازه از فهرست عمومی",
+            "name": "ایران خودرو",
+            "publishDateTime_Gregorian": future_market_time(90).replace(
+                tzinfo=None
+            ).isoformat(timespec="seconds"),
+        })
+        result = collector.poll_codal_with_fallback()
+        self.assertEqual(result["fallback_new_reports"], 1)
+        self.assertEqual(result["fallback_deliveries_queued"], 1)
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["title"], "گزارش تازه از فهرست عمومی")
 
     def test_codal_collector_baselines_then_enqueues_new_report(self):
         self.db.upsert_user(user_id=77777, chat_id=77777)
