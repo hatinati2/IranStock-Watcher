@@ -522,7 +522,11 @@ def restore_full_backup(
     recovery_dir: str | Path,
     current_environment: Mapping[str, object] | None = None,
 ) -> dict[str, str | int]:
-    """Restore persistent data atomically per file; runtime services stay untouched."""
+    """Validate and stage recovery files; never replace live DBs in the web process.
+
+    A root operator applies the staged files via explicit install commands and
+    restarts the manager service after reviewing the success page.
+    """
     key = _load_key(key_path)
     members = _decrypt_archive(raw_backup, key)
 
@@ -533,8 +537,22 @@ def restore_full_backup(
     if any(path.is_symlink() for path in (manager_path, user_bot_path, config_path, recovery_path)):
         raise FullBackupError("مسیر یکی از فایل‌های مقصد پیوند نمادین است.")
 
-    # Keep one encrypted rollback point for any existing destination before replacement.
+    manager_data = _prepare_manager_database(members[ARCHIVE_DB_MANAGER], manager_path)
+    user_bot_data = _prepare_user_bot_database(members[ARCHIVE_DB_USER_BOT])
+    recovered_environment = _render_recovery_environment(
+        members[ARCHIVE_PANEL_ENV],
+        manager_db_path=manager_path,
+        user_bot_db_path=user_bot_path,
+        current_environment=current_environment,
+    )
+    config_data = members.get(ARCHIVE_USER_BOT_CONFIG, b"")
+    config_data = _repoint_user_bot_database_config(config_data, user_bot_path)
+
     recovery_path.mkdir(parents=True, exist_ok=True)
+    if recovery_path.is_symlink() or not recovery_path.is_dir():
+        raise FullBackupError("مسیر staging بازیابی امن نیست.")
+
+    # Capture an encrypted rollback point before preparing any root-applied files.
     pre_restore_path = recovery_path / "pre-restore.iransbackup"
     if manager_path.is_file() and user_bot_path.is_file():
         safety_backup = create_full_backup(
@@ -546,82 +564,29 @@ def restore_full_backup(
         )
         _write_bytes_atomic(pre_restore_path, safety_backup, mode=0o600)
 
-    manager_data = _prepare_manager_database(members[ARCHIVE_DB_MANAGER], manager_path)
-    user_bot_data = _prepare_user_bot_database(members[ARCHIVE_DB_USER_BOT])
-    recovered_environment = _render_recovery_environment(
-        members[ARCHIVE_PANEL_ENV],
-        manager_db_path=manager_path,
-        user_bot_db_path=user_bot_path,
-        current_environment=current_environment,
-    )
-    config_data = members.get(ARCHIVE_USER_BOT_CONFIG)
-    if config_data is not None:
-        config_data = _repoint_user_bot_database_config(config_data, user_bot_path)
+    staged_manager = recovery_path / "restore-manager.sqlite3"
+    staged_user_bot = recovery_path / "restore-user-bot.sqlite3"
+    staged_config = recovery_path / "restore-user-bot.env"
+    staged_environment = recovery_path / "iranstock-watcher.env"
 
-    # Stage every destination before replacing any live file.
-    manager_path.parent.mkdir(parents=True, exist_ok=True)
-    user_bot_path.parent.mkdir(parents=True, exist_ok=True)
-    recovery_path.mkdir(parents=True, exist_ok=True)
-    staged_files: list[tuple[Path, Path]] = []
-    try:
-        for destination, data in (
-            (manager_path, manager_data),
-            (user_bot_path, user_bot_data),
-            (recovery_path / "iranstock-watcher.env", recovered_environment),
-        ):
-            fd, temp_name = tempfile.mkstemp(prefix=".iranstock-full-", dir=str(destination.parent))
-            temp_path = Path(temp_name)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(temp_path, 0o600)
-            staged_files.append((temp_path, destination))
-
-        config_temp = None
-        if config_data is not None:
-            fd, temp_name = tempfile.mkstemp(prefix=".iranstock-full-", dir=str(config_path.parent))
-            config_temp = Path(temp_name)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(config_data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(config_temp, 0o600)
-
-        # Remove stale SQLite sidecars only after all replacement files are ready.
-        for database_path in (manager_path, user_bot_path):
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(database_path) + suffix)
-                if sidecar.is_symlink():
-                    raise FullBackupError("فایل جانبی SQLite نباید پیوند نمادین باشد.")
-                sidecar.unlink(missing_ok=True)
-
-        for temp_path, destination in staged_files:
-            os.replace(temp_path, destination)
-        if config_temp is not None:
-            os.replace(config_temp, config_path)
-        else:
-            config_path.unlink(missing_ok=True)
-        os.chmod(manager_path, 0o600)
-        os.chmod(user_bot_path, 0o600)
-        if config_path.exists():
-            os.chmod(config_path, 0o600)
-        os.chmod(recovery_path / "iranstock-watcher.env", 0o600)
-    except Exception as exc:
-        for temp_path, _ in staged_files:
-            temp_path.unlink(missing_ok=True)
-        if "config_temp" in locals() and config_temp is not None:
-            config_temp.unlink(missing_ok=True)
-        if isinstance(exc, FullBackupError):
-            raise
-        raise FullBackupError("بازیابی کامل در مرحله جایگزینی فایل‌ها ناموفق بود.") from exc
+    # Validate all bytes before publishing the staging set. Active files are untouched.
+    _write_bytes_atomic(staged_manager, manager_data, mode=0o600)
+    _write_bytes_atomic(staged_user_bot, user_bot_data, mode=0o600)
+    _write_bytes_atomic(staged_config, config_data, mode=0o600)
+    _write_bytes_atomic(staged_environment, recovered_environment, mode=0o600)
 
     try:
         manifest = json.loads(members[ARCHIVE_MANIFEST].decode("utf-8"))
     except Exception:
         manifest = {}
     return {
-        "manager_environment_path": str(recovery_path / "iranstock-watcher.env"),
+        "manager_environment_path": str(staged_environment),
+        "manager_database_stage_path": str(staged_manager),
+        "user_bot_database_stage_path": str(staged_user_bot),
+        "user_bot_config_stage_path": str(staged_config),
+        "manager_database_target_path": str(manager_path),
+        "user_bot_database_target_path": str(user_bot_path),
+        "user_bot_config_target_path": str(config_path),
         "app_version": str(manifest.get("app_version", "")),
         "created_at": str(manifest.get("created_at", "")),
         "pre_restore_path": str(pre_restore_path) if pre_restore_path.exists() else "",
