@@ -65,6 +65,14 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertIn("INSTALL_BRANCH=feature/user-telegram-bot", readme)
         self.assertIn("/feature/user-telegram-bot/install.sh", readme)
 
+    def test_existing_install_migration_docs_back_up_service_policy_and_keep_install_separate(self):
+        docs = (ROOT / "docs/fa/USER-BOT-ADMIN.md").read_text(encoding="utf-8")
+        self.assertIn("/etc/sudoers.d/iranstock-userbot", docs)
+        self.assertIn("/etc/systemd/system/iranstock-userbot.service", docs)
+        self.assertIn("50-iranstock-userbot.rules", docs)
+        self.assertIn("نصب‌کننده وجود مخزن", docs)
+        self.assertIn("از روند مهاجرت و `update.sh`", docs)
+
 
 if __name__ == "__main__":
     unittest.main()
