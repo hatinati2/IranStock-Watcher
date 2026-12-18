@@ -235,6 +235,20 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertFalse(self.db.record_update(100))
         self.assertEqual(self.db.next_update_offset(), 101)
 
+    def test_duplicate_start_update_is_not_processed_twice(self):
+        update = {
+            "update_id": 14,
+            "message": {
+                "text": "/start",
+                "chat": {"id": 40404, "type": "private"},
+                "from": {"id": 40404, "username": "fourth", "first_name": "Fourth"},
+            },
+        }
+        self.assertTrue(self.bot.process_update(update))
+        self.assertTrue(self.bot.process_update(update))
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertTrue(self.db.is_update_processed(14))
+
     def test_environment_configuration_requires_https_tme_join_url(self):
         with patch.dict("os.environ", {
             "USER_BOT_TOKEN": "123456:TEST_TOKEN",
