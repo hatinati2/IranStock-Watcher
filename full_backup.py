@@ -488,12 +488,12 @@ def _render_recovery_environment(
     for required in ("ADMIN_USER", "ADMIN_PASSWORD_HASH", "SESSION_SECRET"):
         if not normalized.get(required):
             raise FullBackupError(f"بک‌آپ مقدار ضروری {required} را ندارد.")
-    # Keep the new host's data paths; never redirect a restore to an old host path.
-    normalized["DATA_DIR"] = str(manager_db_path.parent)
+    # Keep the new host's data root and DB paths; never redirect to the source host.
+    current = current_environment or {}
+    normalized["DATA_DIR"] = str(current.get("DATA_DIR") or manager_db_path.parent)
     normalized["DB_PATH"] = str(manager_db_path)
     if "USER_BOT_DB_PATH" in normalized:
         normalized["USER_BOT_DB_PATH"] = str(user_bot_db_path)
-    current = current_environment or {}
     if "APP_PORT" not in normalized and current.get("APP_PORT") is not None:
         normalized["APP_PORT"] = str(current["APP_PORT"])
     if "PANEL_PATH" not in normalized and current.get("PANEL_PATH") is not None:
