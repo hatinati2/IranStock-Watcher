@@ -239,6 +239,15 @@ def restore_user_bot_backup(database_path: str | Path, raw_backup: bytes) -> dic
                     user["created_at"], now,
                 ),
             )
+            # Never carry a pending historical notification across a restore.
+            con.execute(
+                """UPDATE user_bot_deliveries
+                   SET status='skipped',
+                       attempts=attempts+1,
+                       last_error='Pending delivery suppressed during user-bot restore.'
+                   WHERE telegram_user_id=? AND status='pending'""",
+                (user_id,),
+            )
             # Never import a cached channel-membership decision from another host.
             con.execute(
                 "DELETE FROM user_bot_memberships WHERE telegram_user_id=?",
