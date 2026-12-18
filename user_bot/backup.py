@@ -150,6 +150,8 @@ def _validate_backup(payload: Any) -> list[dict[str, Any]]:
             raise UserBotBackupError("رکورد کاربر در فایل پشتیبان معتبر نیست.")
         user_id = _valid_id(raw_user.get("telegram_user_id"), name="کاربر")
         chat_id = _valid_id(raw_user.get("chat_id"), name="گفت‌وگو")
+        if chat_id != user_id:
+            raise UserBotBackupError("در ربات خصوصی، شناسه گفت‌وگو باید با شناسه کاربر یکسان باشد.")
         if user_id in seen_users:
             raise UserBotBackupError("شناسه کاربر تکراری در فایل پشتیبان وجود دارد.")
         seen_users.add(user_id)
