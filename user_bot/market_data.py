@@ -380,6 +380,7 @@ class UserMarketCollector:
         # new, stopping at a known report, the 72-hour freshness boundary, an
         # empty/short page, or a hard safety cap.
         new_reports = []
+        new_report_ids = set()
         scanned_ids = []
         scanned_set = set()
         pages_read = 0
@@ -424,7 +425,8 @@ class UserMarketCollector:
                 page_epochs.append(epoch)
                 if external_id in seen:
                     page_has_seen_id = True
-                elif not baseline and external_id not in {item[0] for item in new_reports}:
+                elif not baseline and external_id not in new_report_ids:
+                    new_report_ids.add(external_id)
                     new_reports.append((external_id, report))
 
             last_page_was_full = len(reports) >= CODAL_PAGE_SIZE
