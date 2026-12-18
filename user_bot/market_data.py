@@ -377,6 +377,7 @@ class UserMarketCollector:
         seen = set(previous or [])
         baseline = previous is None
         baseline_backfill = bool(self.db.get_state(baseline_backfill_key, False))
+        suppress_backfill_delivery = baseline_backfill
         pending_page = self.db.get_state(backfill_key, None)
         try:
             pending_page = max(1, int(pending_page)) if pending_page else None
@@ -551,7 +552,7 @@ class UserMarketCollector:
         candidates = []
         if not baseline:
             candidates.extend(latest_new_reports)
-            if not baseline_backfill:
+            if not suppress_backfill_delivery:
                 candidates.extend(backfill_new_reports)
 
         # De-duplicate and enqueue oldest first, regardless of which cursor
