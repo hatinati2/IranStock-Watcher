@@ -1,5 +1,7 @@
 import tempfile
 import unittest
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,6 +9,17 @@ from user_bot.bot import BotConfig, UserBot
 from user_bot.database import UserBotDatabase
 from user_bot.telegram_api import TelegramAPIError
 from user_bot.market_data import UserMarketCollector
+
+TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+
+def future_market_time(seconds=90):
+    return datetime.now(TEHRAN_TZ) + timedelta(seconds=seconds)
+
+
+def jalali_market_time(value):
+    import jdatetime
+    return jdatetime.datetime.fromgregorian(datetime=value).strftime("%Y/%m/%d %H:%M:%S")
 
 
 class FakeTelegramAPI:
@@ -390,6 +403,7 @@ class UserBotIsolationTests(unittest.TestCase):
             title="پیام ناظر آزمایشی",
             body="متن پیام",
             published_at="۱۴۰۵/۱۰/۰۱",
+            published_epoch=time.time() + 10,
         )
         self.assertTrue(inserted)
         self.assertEqual(queued, 2)
@@ -419,6 +433,7 @@ class UserBotIsolationTests(unittest.TestCase):
             ins_code="ins-codal-a",
             symbol="وسكاب",
             title="اطلاعیه نماد مشترک",
+            published_epoch=time.time() + 10,
         )
         self.assertTrue(inserted)
         self.assertEqual(queued, 2)
@@ -450,6 +465,7 @@ class UserBotIsolationTests(unittest.TestCase):
             title="اطلاعیه آزمایشی",
             published_at="۱۴۰۵/۱۰/۰۱",
             url="https://www.codal.ir/example",
+            published_epoch=time.time() + 10,
         )
 
         summary = self.bot.dispatch_pending()
@@ -471,6 +487,7 @@ class UserBotIsolationTests(unittest.TestCase):
             ins_code="ins-c",
             symbol="شستا",
             title="پیام برای عضو خارج‌شده",
+            published_epoch=time.time() + 10,
         )
         summary = self.bot.dispatch_pending()
         self.assertEqual(summary["skipped"], 1)
@@ -495,6 +512,7 @@ class UserBotIsolationTests(unittest.TestCase):
             ins_code="ins-d",
             symbol="نماد",
             title="تست محدودیت نرخ",
+            published_epoch=time.time() + 10,
         )
         self.api.send_error = TelegramAPIError(429, "Too Many Requests", retry_after=15)
         summary = self.bot.dispatch_pending()
@@ -509,10 +527,12 @@ class UserBotIsolationTests(unittest.TestCase):
         self.db.upsert_user(user_id=66666, chat_id=66666)
         self.db.add_symbol(user_id=66666, ins_code="ins-tse", symbol="فولاد")
         session = FakeMarketSession()
+        first_time = future_market_time(90)
+        second_time = first_time + timedelta(seconds=10)
         session.tsetmc_messages = [{
             "tseMsgIdn": "tse-1",
-            "dEven": "20261218",
-            "hEven": "101500",
+            "dEven": first_time.strftime("%Y%m%d"),
+            "hEven": first_time.strftime("%H%M%S"),
             "tseTitle": "پیام قبلی",
             "tseDesc": "متن",
         }]
@@ -523,8 +543,8 @@ class UserBotIsolationTests(unittest.TestCase):
 
         session.tsetmc_messages.append({
             "tseMsgIdn": "tse-2",
-            "dEven": "20261218",
-            "hEven": "111500",
+            "dEven": second_time.strftime("%Y%m%d"),
+            "hEven": second_time.strftime("%H%M%S"),
             "tseTitle": "پیام جدید",
             "tseDesc": "متن جدید",
         })
@@ -537,11 +557,13 @@ class UserBotIsolationTests(unittest.TestCase):
         self.db.upsert_user(user_id=77777, chat_id=77777)
         self.db.add_symbol(user_id=77777, ins_code="ins-codal", symbol="فولاد")
         session = FakeMarketSession()
+        first_time = future_market_time(90)
+        second_time = first_time + timedelta(seconds=10)
         session.codal_reports = [{
             "TracingNo": "codal-old",
             "Symbol": "فولاد",
             "Title": "گزارش قبلی",
-            "PublishDateTime": "1405/10/01 10:00:00",
+            "PublishDateTime": jalali_market_time(first_time),
             "CompanyName": "شرکت آزمایشی",
             "Url": "/Reports/old",
         }]
@@ -556,7 +578,7 @@ class UserBotIsolationTests(unittest.TestCase):
             "TracingNo": "codal-new",
             "Symbol": "فولاد",
             "Title": "گزارش جدید",
-            "PublishDateTime": "1405/10/02 10:00:00",
+            "PublishDateTime": jalali_market_time(second_time),
             "CompanyName": "شرکت آزمایشی",
             "Url": "/Reports/new",
         })
@@ -566,6 +588,47 @@ class UserBotIsolationTests(unittest.TestCase):
         pending = self.db.get_pending_deliveries()
         self.assertEqual(pending[0]["title"], "گزارش جدید")
         self.assertTrue(pending[0]["url"].startswith("https://www.codal.ir/"))
+
+    def test_event_published_before_symbol_subscription_is_never_queued(self):
+        self.db.upsert_user(user_id=12121, chat_id=12121)
+        self.db.add_symbol(user_id=12121, ins_code="ins-late", symbol="فولاد")
+        inserted, queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="old-before-subscription",
+            ins_code="ins-late",
+            symbol="فولاد",
+            title="گزارش قدیمی",
+            published_epoch=time.time() - 60,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+    def test_old_pending_delivery_is_suppressed_during_expiry_sweep(self):
+        self.db.upsert_user(user_id=13131, chat_id=13131)
+        self.db.add_symbol(user_id=13131, ins_code="ins-old", symbol="نماد")
+        now = time.time()
+        with self.db.connect() as con:
+            cur = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,published_at,url,published_epoch,created_at)
+                   VALUES('tsetmc','old-queued','ins-old','نماد','قدیمی','','',?,?)""",
+                (now - 4 * 24 * 3600, datetime.now(timezone.utc).isoformat()),
+            )
+            con.execute(
+                """INSERT INTO user_bot_deliveries
+                   (message_id,telegram_user_id,status,eligible_after)
+                   VALUES(?,13131,'pending',?)""",
+                (cur.lastrowid, now - 5 * 24 * 3600),
+            )
+        suppressed = self.db.expire_stale_deliveries(now=now)
+        self.assertEqual(suppressed, 1)
+        with self.db.connect() as con:
+            status = con.execute(
+                "SELECT status FROM user_bot_deliveries"
+            ).fetchone()["status"]
+        self.assertEqual(status, "skipped")
+        self.assertEqual(self.db.get_pending_deliveries(now=now), [])
 
     def test_environment_configuration_requires_https_tme_join_url(self):
         with patch.dict("os.environ", {
