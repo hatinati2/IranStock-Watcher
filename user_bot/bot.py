@@ -214,7 +214,8 @@ class UserBot:
         data = str(callback.get("data") or "")
         if callback_id:
             self.api.answer_callback_query(callback_id)
-        if (data != "membership:check" or not user_id or not chat_id\n                or chat.get("type") != "private" or int(chat_id) != int(user_id)):
+        if (data != "membership:check" or not user_id or not chat_id
+                or chat.get("type") != "private" or int(chat_id) != int(user_id)):
             return
         user_id = int(user_id)
         chat_id = int(chat_id)
