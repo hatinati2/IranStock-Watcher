@@ -52,12 +52,12 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertIn('USER_BOT_RESTART_MODE="legacy-sudo"', updater)
         self.assertIn('--no-ask-password restart "$USER_BOT_SERVICE"', updater)
 
-    def test_fresh_installer_supports_explicit_feature_branch_without_switching_existing_checkout(self):
+    def test_fresh_installer_supports_feature_branch_and_refuses_existing_installations(self):
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
         self.assertIn('INSTALL_BRANCH="${INSTALL_BRANCH:-main}"', installer)
         self.assertIn('--branch "$INSTALL_BRANCH" --single-branch', installer)
-        self.assertIn('CURRENT_INSTALL_BRANCH="$(git -C "$APP_DIR" branch --show-current)"', installer)
-        self.assertIn('if [[ "$CURRENT_INSTALL_BRANCH" != "$INSTALL_BRANCH" ]]; then', installer)
+        self.assertIn('if [[ -e "$APP_DIR/.git" || -e "$ENV_FILE" || -e "$DATA_DIR/iranstock.db" ]]; then', installer)
+        self.assertIn('install.sh فقط برای نصب تازه است', installer)
 
     def test_readme_documents_safe_feature_branch_install_command(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
