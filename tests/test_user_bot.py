@@ -676,8 +676,92 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertTrue(result["baseline"])
         self.assertEqual(result["pages_read"], 10)
         self.assertTrue(result["pagination_truncated"])
+        self.assertTrue(result["backfill_pending"])
+        self.assertTrue(result["baseline_backfill"])
         self.assertEqual(result["deliveries_queued"], 0)
         self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        # The next cycle resumes page 11, marks the remaining initial records
+        # as baseline, and must not emit the unscanned archive as new alerts.
+        resumed = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-cap", "symbol": "فولاد"}
+        )
+        self.assertFalse(resumed["baseline"])
+        self.assertFalse(resumed["backfill_pending"])
+        self.assertFalse(resumed["baseline_backfill"])
+        self.assertEqual(resumed["deliveries_queued"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        # A genuinely new publication after baseline completion is delivered.
+        session.codal_reports.insert(0, {
+            "TracingNo": "codal-cap-after-baseline",
+            "Symbol": "فولاد",
+            "Title": "اطلاعیه تازه پس از baseline",
+            "PublishDateTime": jalali_market_time(future_market_time(60)),
+            "Url": "/Reports/cap-after-baseline",
+        })
+        fresh = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-cap", "symbol": "فولاد"}
+        )
+        self.assertEqual(fresh["new_reports"], 1)
+        self.assertEqual(fresh["deliveries_queued"], 1)
+        self.assertEqual(
+            self.db.get_pending_deliveries()[0]["title"],
+            "اطلاعیه تازه پس از baseline",
+        )
+
+    def test_codal_collector_resumes_truncated_burst_on_next_cycle_without_skipping(self):
+        self.db.upsert_user(user_id=81818, chat_id=81818)
+        self.db.add_symbol(user_id=81818, ins_code="ins-codal-resume", symbol="فولاد")
+        session = FakeMarketSession()
+        baseline_time = future_market_time(20)
+        baseline_reports = [
+            {
+                "TracingNo": f"codal-resume-old-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش پایه {index}",
+                "PublishDateTime": jalali_market_time(baseline_time),
+                "Url": f"/Reports/resume-old-{index}",
+            }
+            for index in 20
+        ]
+        session.codal_reports = baseline_reports
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-resume", "symbol": "فولاد"}
+        )
+
+        burst_time = future_market_time(45)
+        burst_reports = [
+            {
+                "TracingNo": f"codal-resume-new-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش تازه {index}",
+                "PublishDateTime": jalali_market_time(burst_time),
+                "Url": f"/Reports/resume-new-{index}",
+            }
+            for index in range(205)
+        ]
+        session.codal_reports = burst_reports + baseline_reports
+        first = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-resume", "symbol": "فولاد"}
+        )
+        self.assertEqual(first["pages_read"], 10)
+        self.assertTrue(first["pagination_truncated"])
+        self.assertEqual(first["new_reports"], 200)
+        self.assertEqual(first["deliveries_queued"], 200)
+
+        second = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-resume", "symbol": "فولاد"}
+        )
+        self.assertEqual(second["pages_read"], 3)
+        self.assertFalse(second["backfill_pending"])
+        self.assertEqual(second["new_reports"], 5)
+        self.assertEqual(second["deliveries_queued"], 5)
+        pending = self.db.get_pending_deliveries(limit=250)
+        self.assertEqual(len(pending), 205)
 
     def test_event_published_before_symbol_subscription_is_never_queued(self):
         self.db.upsert_user(user_id=12121, chat_id=12121)
