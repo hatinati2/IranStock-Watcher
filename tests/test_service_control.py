@@ -59,6 +59,11 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertIn('CURRENT_INSTALL_BRANCH="$(git -C "$APP_DIR" branch --show-current)"', installer)
         self.assertIn('if [[ "$CURRENT_INSTALL_BRANCH" != "$INSTALL_BRANCH" ]]; then', installer)
 
+    def test_readme_documents_safe_feature_branch_install_command(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("INSTALL_BRANCH=feature/user-telegram-bot", readme)
+        self.assertIn("/feature/user-telegram-bot/install.sh", readme)
+
 
 if __name__ == "__main__":
     unittest.main()
