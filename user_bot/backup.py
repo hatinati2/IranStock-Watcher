@@ -138,11 +138,9 @@ def _validate_backup(payload: Any) -> list[dict[str, Any]]:
     ).encode("utf-8")
     expected = hashlib.sha256(canonical).hexdigest()
     supplied = payload.get("users_sha256")
-    if not isinstance(supplied, str) or not hashlib.compare_digest(expected, supplied):
-        # hashlib.compare_digest is not present on all supported Python builds.
-        import hmac
-        if not isinstance(supplied, str) or not hmac.compare_digest(expected, supplied):
-            raise UserBotBackupError("صحت فایل پشتیبان تأیید نشد.")
+    import hmac
+    if not isinstance(supplied, str) or not hmac.compare_digest(expected, supplied):
+        raise UserBotBackupError("صحت فایل پشتیبان تأیید نشد.")
 
     normalized: list[dict[str, Any]] = []
     seen_users: set[int] = set()
