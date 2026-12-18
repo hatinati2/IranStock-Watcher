@@ -156,8 +156,8 @@ chown root:root "$USER_BOT_UNIT_TARGET"
 chmod 0644 "$USER_BOT_UNIT_TARGET"
 install -d -o root -g root -m 0750 /etc/sudoers.d
 USER_BOT_SUDOERS_TMP="$(mktemp /etc/sudoers.d/.iranstock-userbot.XXXXXX)"
-printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service, %s start iranstock-userbot.service, %s stop iranstock-userbot.service, %s restart iranstock-userbot.service, %s enable iranstock-userbot.service, %s disable iranstock-userbot.service\\n' \\
-  "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" \\
+printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service, %s start iranstock-userbot.service, %s stop iranstock-userbot.service, %s restart iranstock-userbot.service, %s enable iranstock-userbot.service, %s disable iranstock-userbot.service\n' \
+  "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" \
   > "$USER_BOT_SUDOERS_TMP"
 chmod 0440 "$USER_BOT_SUDOERS_TMP"
 if ! "$VISUDO_BIN" -cf "$USER_BOT_SUDOERS_TMP"; then
