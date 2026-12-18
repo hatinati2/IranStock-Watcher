@@ -723,7 +723,7 @@ class UserBotIsolationTests(unittest.TestCase):
                 "PublishDateTime": jalali_market_time(baseline_time),
                 "Url": f"/Reports/resume-old-{index}",
             }
-            for index in 20
+            for index in range(20)
         ]
         session.codal_reports = baseline_reports
         collector = UserMarketCollector(
