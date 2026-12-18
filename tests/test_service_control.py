@@ -46,6 +46,20 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertNotIn("start iranstock-userbot.service", installer)
         self.assertNotIn("enable iranstock-userbot.service", installer)
 
+    def test_installer_keeps_plain_http_and_does_not_add_proxy_tls_or_firewall(self):
+        installer = (ROOT / "install.sh").read_text(encoding="utf-8").lower()
+        panel_unit = (DEPLOY / "iranstock-watcher.service").read_text(encoding="utf-8")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+        for forbidden in ("nginx", "certbot", "caddy", "apache2"):
+            self.assertNotIn(forbidden, installer)
+        for forbidden in ("ufw", "iptables", "nftables", "firewalld"):
+            self.assertNotIn(forbidden, installer)
+
+        self.assertIn("--bind 0.0.0.0:${APP_PORT}", panel_unit)
+        self.assertIn("پنل فقط با HTTP اجرا می‌شود", readme)
+        self.assertIn("HTTP رمزنگاری ندارد", readme)
+
     def test_updater_has_safe_legacy_migration_fallback(self):
         updater = (ROOT / "update.sh").read_text(encoding="utf-8")
         self.assertIn('USER_BOT_RESTART_MODE="polkit"', updater)
