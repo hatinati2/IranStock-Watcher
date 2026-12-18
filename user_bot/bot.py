@@ -133,12 +133,12 @@ class UserBot:
         # Defend against a token echoed in a URL or error body even if it is
         # not exactly the token currently configured on this bot instance.
         description = re.sub(
-            r"(?i)(https?://api\\.telegram\\.org/bot)[^/\\s]+",
-            r"\\1[REDACTED]",
+            r"(?i)(https?://api\.telegram\.org/bot)[^/\s]+",
+            r"\1[REDACTED]",
             description,
         )
         description = re.sub(
-            r"\\b[0-9]{5,}:[A-Za-z0-9_-]{6,}\\b",
+            r"\b[0-9]{5,}:[A-Za-z0-9_-]{6,}\b",
             "[REDACTED]",
             description,
         )
