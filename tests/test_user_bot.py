@@ -738,7 +738,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(parse_tsetmc_date(gregorian_message), gregorian)
         self.assertEqual(
             jalali_datetime_text(parse_tsetmc_date(gregorian_message), "12:34:56"),
-            "۱۴۰۴/۰۱/۰۱ 12:34:56",
+            "۱۴۰۴/۰۱/۰۱ ۱۲:۳۴:۵۶",
         )
 
         # Also accept Persian/Jalali dEven values from any Persian-facing feed.
