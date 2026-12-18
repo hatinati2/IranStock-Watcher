@@ -596,7 +596,7 @@ class UserBotIsolationTests(unittest.TestCase):
         result = collector.poll_codal()
         self.assertTrue(result["rate_limited"])
         self.assertEqual(result["cooldown_seconds"], 300)
-        self.assertEqual(result["symbols_skipped_rate_limit"], 3)
+        self.assertEqual(result["symbols_skipped_rate_limit"], 2)
         self.assertEqual(result["errors"], 0)
         self.assertEqual(session.calls, 1)
 
@@ -604,6 +604,7 @@ class UserBotIsolationTests(unittest.TestCase):
         # HTTP request, and the logs must distinguish it from a new HTTP 429.
         second = collector.poll_codal()
         self.assertTrue(second["rate_limited"])
+        self.assertEqual(second["symbols_skipped_rate_limit"], 3)
         self.assertTrue(second["cooldown_seconds"] > 0)
         self.assertEqual(session.calls, 1)
 
