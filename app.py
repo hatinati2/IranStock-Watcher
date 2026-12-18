@@ -1329,6 +1329,35 @@ def full_backup_environment() -> dict[str, str]:
     return values
 
 
+def full_backup_apply_command() -> str:
+    """Return a root command only when every validated staging file is present."""
+    stage_manager = FULL_BACKUP_RESTORE_DIR / "restore-manager.sqlite3"
+    stage_user_bot = FULL_BACKUP_RESTORE_DIR / "restore-user-bot.sqlite3"
+    stage_config = FULL_BACKUP_RESTORE_DIR / "restore-user-bot.env"
+    stage_environment = FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"
+    staged = (stage_manager, stage_user_bot, stage_config, stage_environment)
+    if any(path.is_symlink() or not path.is_file() for path in staged):
+        return ""
+    commands = [
+        ["sudo", "systemctl", "stop", "iranstock-watcher.service"],
+        ["sudo", "rm", "-f", "--", str(DB_PATH) + "-wal", str(DB_PATH) + "-shm",
+         str(USER_BOT_DB_PATH) + "-wal", str(USER_BOT_DB_PATH) + "-shm"],
+        ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+         str(stage_manager), str(DB_PATH)],
+        ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+         str(stage_user_bot), str(USER_BOT_DB_PATH)],
+        ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
+         str(stage_config), str(USER_BOT_CONFIG_PATH)],
+        ["sudo", "install", "-o", "root", "-g", "root", "-m", "0600",
+         str(stage_environment), "/etc/iranstock-watcher.env"],
+        ["sudo", "systemctl", "start", "iranstock-watcher.service"],
+    ]
+    return " && \\\n".join(
+        " ".join(shlex.quote(part) for part in command)
+        for command in commands
+    )
+
+
 @bp.route("/full-backup")
 @login_required
 def full_backup_page():
@@ -1339,6 +1368,8 @@ def full_backup_page():
         key_status=backup_key_status(FULL_BACKUP_KEY_PATH),
         key_path=str(FULL_BACKUP_KEY_PATH),
         recovery_env_path=str(FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"),
+        apply_command=full_backup_apply_command(),
+        pre_restore_path=str(FULL_BACKUP_RESTORE_DIR / "pre-restore.iransbackup"),
     )
 
 
@@ -1421,24 +1452,6 @@ def full_backup_restore():
             recovery_dir=FULL_BACKUP_RESTORE_DIR,
             current_environment=full_backup_environment(),
         )
-        install_commands = [
-            ["sudo", "systemctl", "stop", "iranstock-watcher.service"],
-            ["sudo", "rm", "-f", "--", str(DB_PATH) + "-wal", str(DB_PATH) + "-shm",
-             str(USER_BOT_DB_PATH) + "-wal", str(USER_BOT_DB_PATH) + "-shm"],
-            ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
-             result["manager_database_stage_path"], result["manager_database_target_path"]],
-            ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
-             result["user_bot_database_stage_path"], result["user_bot_database_target_path"]],
-            ["sudo", "install", "-o", "iranstock", "-g", "iranstock", "-m", "0600",
-             result["user_bot_config_stage_path"], result["user_bot_config_target_path"]],
-            ["sudo", "install", "-o", "root", "-g", "root", "-m", "0600",
-             result["manager_environment_path"], "/etc/iranstock-watcher.env"],
-            ["sudo", "systemctl", "start", "iranstock-watcher.service"],
-        ]
-        root_command = " && \\\n".join(
-            " ".join(shlex.quote(part) for part in command)
-            for command in install_commands
-        )
         flash(
             "فایل‌های بازیابی با موفقیت رمزگشایی، اعتبارسنجی و در مسیر staging آماده شدند؛ "
             "دیتابیس زنده هنوز تغییر نکرده است. پیش از اعمال، یک نسخهٔ رمزگذاری‌شده از وضعیت فعلی مقصد نیز ذخیره شده است. "
@@ -1446,10 +1459,6 @@ def full_backup_restore():
             "فایل‌های دیتابیس و تنظیمات را نصب می‌کند و سپس فقط سرویس مدیر را دوباره راه می‌اندازد. "
             "سرویس ربات کاربران start یا enable نمی‌شود. پس از اعمال، کاربران ربات باید /start را برای تأیید عضویت بفرستند.",
             "success",
-        )
-        flash(
-            "فرمان نهایی اعمال بازیابی (با root در SSH):\n" + root_command,
-            "warning",
         )
     except FullBackupError as exc:
         flash(str(exc), "error")
