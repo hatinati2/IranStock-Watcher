@@ -5,11 +5,28 @@ This database is deliberately separate from the manager's existing iranstock.db.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+
+
+_SENSITIVE_LOG_KEYS = re.compile(r"(token|secret|password|api[_-]?hash|authorization|cookie|credential)", re.IGNORECASE)
+
+
+def _redact_log_value(value):
+    if isinstance(value, dict):
+        return {
+            str(key): "[REDACTED]" if _SENSITIVE_LOG_KEYS.search(str(key)) else _redact_log_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_log_value(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)[:500]
 
 
 class UserBotDatabase:
@@ -172,7 +189,8 @@ class UserBotDatabase:
         user_id: int | str | None = None,
         details: dict | None = None,
     ) -> None:
-        details_json = json.dumps(details or {}, ensure_ascii=False, sort_keys=True)
+        safe_details = _redact_log_value(details or {})
+        details_json = json.dumps(safe_details, ensure_ascii=False, sort_keys=True)
         with self.connect() as con:
             con.execute(
                 """INSERT INTO user_bot_logs
