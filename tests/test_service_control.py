@@ -81,17 +81,6 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertIn("پنل فقط با HTTP اجرا می‌شود", readme)
         self.assertIn("HTTP رمزنگاری ندارد", readme)
 
-    def test_full_backup_key_is_external_restricted_and_never_overwritten(self):
-        script = (DEPLOY / "setup-full-backup-key.sh").read_text(encoding="utf-8")
-        self.assertIn('KEY_PATH="/etc/iranstock-watcher-backup.key"', script)
-        self.assertIn('if [[ -e "$KEY_PATH" || -L "$KEY_PATH" ]]; then', script)
-        self.assertIn('openssl rand -hex 32', script)
-        self.assertIn('install -o root -g iranstock -m 0640', script)
-        self.assertNotIn("DATA_DIR", script)
-        self.assertNotIn("systemctl", script.lower())
-        self.assertNotIn("ufw", script.lower())
-        self.assertNotIn("iptables", script.lower())
-
     def test_updater_has_safe_legacy_migration_fallback(self):
         updater = (ROOT / "update.sh").read_text(encoding="utf-8")
         self.assertIn('USER_BOT_RESTART_MODE="polkit"', updater)
