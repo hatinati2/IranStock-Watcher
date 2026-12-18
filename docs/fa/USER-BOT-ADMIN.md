@@ -34,20 +34,30 @@ sudo -u iranstock git -C /opt/iranstock-watcher/app fetch origin feature/user-te
 sudo -u iranstock git -C /opt/iranstock-watcher/app checkout -B feature/user-telegram-bot --track origin/feature/user-telegram-bot
 ~~~
 
-واحد ربات را نصب کن؛ این دستور آن را start یا enable نمی‌کند:
+بسته systemd و Polkit را روی نصب موجود آماده کن. این دستورها ربات را start یا enable نمی‌کنند:
 
 ~~~bash
+sudo apt-get update
+sudo apt-get install -y polkitd
 sudo install -o root -g root -m 0644 /opt/iranstock-watcher/app/deploy/iranstock-userbot.service /etc/systemd/system/iranstock-userbot.service
+sudo install -o root -g root -m 0644 /opt/iranstock-watcher/app/deploy/iranstock-userbot-enable.service /etc/systemd/system/iranstock-userbot-enable.service
+sudo install -o root -g root -m 0644 /opt/iranstock-watcher/app/deploy/iranstock-userbot-disable.service /etc/systemd/system/iranstock-userbot-disable.service
+sudo install -d -o root -g root -m 0755 /etc/polkit-1/rules.d
+sudo install -o root -g root -m 0644 /opt/iranstock-watcher/app/deploy/50-iranstock-userbot.rules /etc/polkit-1/rules.d/50-iranstock-userbot.rules
 ~~~
 
-مجوز sudo محدود برای restart پنل و فقط عملیات مشخص ربات را ایجاد و اعتبارسنجی کن:
+قانون Polkit فقط به کاربر iranstock اجازه start/stop/restart واحد ربات و start کردن دو واحد کمکی ثابت را می‌دهد. آن واحدهای کمکی فقط فرمان ثابت systemctl enable یا disable iranstock-userbot.service را با مالک root اجرا می‌کنند؛ هیچ اجازه عمومی برای مدیریت سایر سرویس‌ها یا تغییر دلخواه unit fileها داده نمی‌شود.
+
+مجوز sudo را فقط برای restart سرویس پنل در زمان اجرای updater نگه دار و مجوزهای قدیمی ربات را با این فایل جایگزین کن:
 
 ~~~bash
 SYSTEMCTL_BIN="$(command -v systemctl)"
-printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service, %s start iranstock-userbot.service, %s stop iranstock-userbot.service, %s restart iranstock-userbot.service, %s enable iranstock-userbot.service, %s disable iranstock-userbot.service\n' "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" | sudo tee /etc/sudoers.d/iranstock-userbot >/dev/null
+printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service\n' "$SYSTEMCTL_BIN" | sudo tee /etc/sudoers.d/iranstock-userbot >/dev/null
 sudo chown root:root /etc/sudoers.d/iranstock-userbot
 sudo chmod 0440 /etc/sudoers.d/iranstock-userbot
-sudo visudo -cf /etc/sudoers.d/iranstock-userbot || { sudo rm -f /etc/sudoers.d/iranstock-userbot; echo "sudoers validation failed"; exit 1; }
+sudo visudo -cf /etc/sudoers.d/iranstock-userbot
+sudo visudo -c
+sudo systemctl daemon-reload
 ~~~
 
 اگر فایل تنظیمات قدیمی وجود دارد، آن را بدون حذف نسخه قبلی به مسیر جدید منتقل کن:
@@ -112,7 +122,7 @@ sudo -u iranstock env UPDATE_BRANCH=feature/user-telegram-bot bash /opt/iranstoc
 
 نصب‌کننده واحد systemd را ثبت می‌کند، اما سرویس جدید را خودکار فعال یا شروع نمی‌کند. عملیات پنل فقط واحد `iranstock-userbot.service` را هدف می‌گیرد و به سرویس `iranstock-watcher.service`، MonitorWorker، واچ‌لیست مدیر، تنظیمات ربات فعلی یا صف اعلان مدیر دست نمی‌زند.
 
-برای هر عملیات، مجوز sudo فقط برای فرمان‌های مشخص همان واحد systemd تعریف می‌شود؛ پنل دسترسی عمومی به systemd یا اجرای فرمان دلخواه ندارد.
+پنل با درخواست مستقیم systemd و مجوز محدود Polkit کار می‌کند؛ برای همین محدودیت NoNewPrivileges سرویس پنل حذف نمی‌شود. مجوز start/stop/restart فقط به واحد ربات و دو واحد کمکی ثابت محدود است و هیچ دسترسی عمومی به systemd یا اجرای فرمان دلخواه وجود ندارد.
 
 ## ۵. به‌روزرسانی و حفظ داده‌ها
 
