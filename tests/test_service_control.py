@@ -15,8 +15,9 @@ class UserBotSystemdPolicyTests(unittest.TestCase):
         self.assertIn('unit === "iranstock-userbot-enable.service"', rule)
         self.assertIn('unit === "iranstock-userbot-disable.service"', rule)
         self.assertIn('["start", "stop", "restart"]', rule)
-        self.assertNotIn("manage-unit-files", rule)
-        self.assertNotIn("reload-daemon", rule)
+        self.assertIn("org.freedesktop.systemd1.manage-unit-files", rule)
+        self.assertIn("org.freedesktop.systemd1.reload-daemon", rule)
+        self.assertIn("return polkit.Result.NO;", rule)
 
     def test_auto_start_helpers_execute_only_fixed_commands(self):
         enable = (DEPLOY / "iranstock-userbot-enable.service").read_text(encoding="utf-8")
