@@ -631,6 +631,79 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(status, "skipped")
         self.assertEqual(self.db.get_pending_deliveries(now=now), [])
 
+    def test_legacy_pending_queue_is_marked_skipped_during_schema_migration(self):
+        import sqlite3
+        legacy_path = self.root / "legacy-user-bot.sqlite3"
+        with sqlite3.connect(legacy_path) as con:
+            con.execute(
+                """CREATE TABLE user_bot_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    ins_code TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    published_at TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(source, external_id)
+                )"""
+            )
+            con.execute(
+                """CREATE TABLE user_bot_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id INTEGER NOT NULL,
+                    telegram_user_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    sent_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE(message_id, telegram_user_id)
+                )"""
+            )
+            cur = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','legacy-1','ins-legacy','نماد','گزارش قدیمی',?)""",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+            con.execute(
+                """INSERT INTO user_bot_deliveries(message_id,telegram_user_id,status)
+                   VALUES(900,99999,'pending')"""
+            )
+            con.execute(
+                """UPDATE user_bot_deliveries SET message_id=? WHERE telegram_user_id=99999""",
+                (cur.lastrowid,),
+            )
+
+        legacy_db = UserBotDatabase(legacy_path)
+        legacy_db.initialize()
+        with legacy_db.connect() as con:
+            row = con.execute(
+                """SELECT d.status,d.eligible_after,m.published_epoch
+                   FROM user_bot_deliveries d
+                   JOIN user_bot_messages m ON m.id=d.message_id"""
+            ).fetchone()
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["eligible_after"], 0)
+        self.assertIsNone(row["published_epoch"])
+
+    def test_enqueue_without_a_trustworthy_publication_time_fails_closed(self):
+        self.db.upsert_user(user_id=14141, chat_id=14141)
+        self.db.add_symbol(user_id=14141, ins_code="ins-untimed", symbol="نماد")
+        inserted, queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="untimed-event",
+            ins_code="ins-untimed",
+            symbol="نماد",
+            title="زمان نامشخص",
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
     def test_environment_configuration_requires_https_tme_join_url(self):
         with patch.dict("os.environ", {
             "USER_BOT_TOKEN": "123456:TEST_TOKEN",
