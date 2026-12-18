@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import tempfile
@@ -177,7 +176,6 @@ def create_full_backup(
         "version": BACKUP_VERSION,
         "created_at": _utc_now(),
         "app_version": str(app_version or "")[:128],
-        "encrypted": False,
         "contains": {
             "manager_database": True,
             "user_bot_database": True,
