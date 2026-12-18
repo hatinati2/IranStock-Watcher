@@ -1406,6 +1406,8 @@ def full_backup_restore():
         return redirect(url_for("panel.full_backup_page"))
 
     try:
+        if not USER_BOT_DB_PATH.is_file():
+            UserBotDatabase(USER_BOT_DB_PATH).initialize()
         result = restore_full_backup(
             raw_backup,
             manager_db_path=DB_PATH,
