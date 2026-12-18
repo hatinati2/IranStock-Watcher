@@ -100,6 +100,40 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIn("فقط برای مشاهده", html)
         self.assertEqual(watcher.get_watchlist(), manager_before)
 
+    def test_admin_can_filter_user_bot_logs_without_exposing_secrets(self):
+        user_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        user_db.initialize()
+        user_db.upsert_user(user_id=876543210, chat_id=876543210, username="log_user")
+        user_db.log(
+            level="ERROR",
+            component="membership",
+            event="membership_check_failed",
+            result="temporary_error",
+            user_id=876543210,
+            correlation_id="update-55",
+            details={"telegram_error_code": 400, "bot_token": "123456:DO_NOT_SHOW"},
+        )
+        user_db.log(
+            level="INFO",
+            component="tsetmc_collector",
+            event="poll_cycle_completed",
+            result="ok",
+            details={"symbols": 2, "new_messages": 1},
+        )
+
+        self.login()
+        response = self.client.get(
+            watcher.PANEL_PATH + "/user-bot/logs?level=ERROR&component=membership"
+        )
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("membership_check_failed", html)
+        self.assertIn("***3210", html)
+        self.assertNotIn("876543210", html)
+        self.assertNotIn("123456:DO_NOT_SHOW", html)
+        self.assertIn("[REDACTED]", html)
+        self.assertNotIn("poll_cycle_completed", html)
+
     def test_db_connect_closes_connection_after_success(self):
         with watcher.db_connect() as con:
             con.execute("SELECT 1").fetchone()
