@@ -155,6 +155,8 @@ class WatcherWebTests(unittest.TestCase):
             flow="بورس",
         )
         payload = export_user_bot_backup(source_path)
+        target_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        target_db.initialize()
 
         self.login()
         download = self.client.get(watcher.PANEL_PATH + "/user-bot/backup")
