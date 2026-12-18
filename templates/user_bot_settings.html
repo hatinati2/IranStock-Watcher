@@ -51,7 +51,7 @@
             <span class="user-bot-state {{ 'member' if config.token_configured else 'pending' }}">{{ 'توکن ذخیره شده' if config.token_configured else 'توکن ثبت نشده' }}</span>
           </div>
           <div class="panel-body">
-            {% if not config.available %}
+            {% if config.error %}
               <p class="flash error">{{ config.error }}</p>
             {% endif %}
             <form method="post" action="{{ url_for('panel.user_bot_settings') }}" class="settings-form">

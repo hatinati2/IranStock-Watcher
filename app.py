@@ -1435,6 +1435,14 @@ def update_settings():
                 "include_keywords": request.form.get("include_keywords", "").strip(),
                 "exclude_keywords": request.form.get("exclude_keywords", "").strip(),
             }
+        if "telegram_token" in values and values["telegram_token"]:
+            user_bot_token = read_user_bot_configuration(USER_BOT_CONFIG_PATH)["token"]
+            if user_bot_token and hmac.compare_digest(
+                values["telegram_token"], user_bot_token
+            ):
+                raise ValueError(
+                    "توکن ربات مدیر و ربات کاربران باید مستقل و متفاوت باشند."
+                )
         save_settings(values)
         flash("تنظیمات ذخیره شد.", "success")
     except Exception as exc:
@@ -1442,14 +1450,28 @@ def update_settings():
         flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
 
+def user_bot_token_conflicts_with_manager(token: str) -> bool:
+    """Prevent reusing the manager bot token for the isolated user bot."""
+    candidate = str(token or "")
+    manager_token = str(get_settings().get("telegram_token", "") or "")
+    return bool(candidate and manager_token and hmac.compare_digest(candidate, manager_token))
+
+
 def user_bot_configuration_summary() -> dict:
     """Return display-safe bot settings; never pass the token to a template."""
     try:
         values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        public = public_user_bot_configuration(values)
+        conflict = user_bot_token_conflicts_with_manager(values["token"])
         return {
             "available": True,
-            **public_user_bot_configuration(values),
-            "error": "",
+            **public,
+            "ready": public["ready"] and not conflict,
+            "conflict": conflict,
+            "error": (
+                "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+                if conflict else ""
+            ),
         }
     except UserBotConfigurationError as exc:
         return {
@@ -1461,6 +1483,7 @@ def user_bot_configuration_summary() -> dict:
             "tsetmc_interval": "45",
             "codal_interval": "180",
             "ready": False,
+            "conflict": False,
             "error": str(exc),
         }
 
@@ -1501,6 +1524,10 @@ def run_user_bot_service_action(action: str) -> None:
 
     if action in {"start", "restart", "enable"}:
         values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        if user_bot_token_conflicts_with_manager(values["token"]):
+            raise UserBotConfigurationError(
+                "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+            )
         if not public_user_bot_configuration(values)["ready"]:
             raise UserBotConfigurationError(
                 "ابتدا توکن، کانال اجباری و لینک عضویت را کامل و ذخیره کن."
@@ -1665,14 +1692,26 @@ def user_bot_logs():
 def user_bot_settings():
     if request.method == "POST":
         try:
+            submitted_token = request.form.get("token", "").strip()
+            clear_token = request.form.get("clear_token") == "on"
+            if clear_token:
+                effective_token = ""
+            elif submitted_token:
+                effective_token = submitted_token
+            else:
+                effective_token = read_user_bot_configuration(USER_BOT_CONFIG_PATH)["token"]
+            if user_bot_token_conflicts_with_manager(effective_token):
+                raise UserBotConfigurationError(
+                    "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+                )
             save_user_bot_configuration(
                 USER_BOT_CONFIG_PATH,
-                token=request.form.get("token", ""),
+                token=submitted_token,
                 required_channel=request.form.get("required_channel", ""),
                 join_url=request.form.get("join_url", ""),
                 tsetmc_interval=request.form.get("tsetmc_interval", "45"),
                 codal_interval=request.form.get("codal_interval", "180"),
-                clear_token=request.form.get("clear_token") == "on",
+                clear_token=clear_token,
             )
             flash(
                 "تنظیمات ربات در فایل مستقل و با دسترسی محدود ذخیره شد. برای اعمال تغییرات، سرویس را جداگانه راه‌اندازی مجدد کن.",
@@ -1699,6 +1738,10 @@ def user_bot_settings():
 def user_bot_test():
     try:
         values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        if user_bot_token_conflicts_with_manager(values["token"]):
+            raise UserBotConfigurationError(
+                "توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد."
+            )
         if not public_user_bot_configuration(values)["ready"]:
             raise UserBotConfigurationError(
                 "ابتدا تنظیمات ربات را کامل و ذخیره کن."

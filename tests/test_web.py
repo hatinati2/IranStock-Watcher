@@ -695,3 +695,63 @@ class WatcherWebTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_user_bot_rejects_reuse_of_manager_bot_token(self):
+        self.login()
+        manager_token = "654321:ManagerToken_0123456789-abcdefghijk"
+        watcher.save_settings({"telegram_token": manager_token})
+
+        csrf = self._user_bot_csrf()
+        response = self.client.post(watcher.PANEL_PATH + "/user-bot/settings", data={
+            "csrf": csrf,
+            "token": manager_token,
+            "required_channel": "@required_channel",
+            "join_url": "https://t.me/required_channel",
+            "tsetmc_interval": "45",
+            "codal_interval": "180",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(watcher.USER_BOT_CONFIG_PATH.exists())
+        page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+        self.assertIn("توکن ربات کاربران باید با توکن ربات مدیر متفاوت باشد", page.get_data(as_text=True))
+
+        watcher.USER_BOT_CONFIG_PATH.write_text(
+            "\n".join([
+                "USER_BOT_TOKEN=" + manager_token,
+                "USER_BOT_REQUIRED_CHANNEL=@required_channel",
+                "USER_BOT_JOIN_URL=https://t.me/required_channel",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        watcher.USER_BOT_CONFIG_PATH.chmod(0o600)
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher.subprocess, "run") as run_mock:
+            self.client.post(
+                watcher.PANEL_PATH + "/user-bot/service/start",
+                data={"csrf": csrf},
+            )
+        run_mock.assert_not_called()
+
+
+    def test_manager_settings_cannot_reuse_configured_user_bot_token(self):
+        self.login()
+        user_token = "654321:UserBotToken_0123456789-abcdefghijk"
+        self._save_user_bot_config(user_token)
+
+        csrf = self._user_bot_csrf()
+        response = self.client.post(watcher.PANEL_PATH + "/settings", data={
+            "csrf": csrf,
+            "telegram_token": user_token,
+            "telegram_chat_id": "",
+            "telegram_tsetmc_channel_id": "",
+            "telegram_codal_channel_id": "",
+            "telegram_proxy": "",
+            "telegram_api_id": "",
+            "telegram_api_hash": "",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(watcher.get_settings().get("telegram_token", ""), "")
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        self.assertIn("توکن ربات مدیر و ربات کاربران باید مستقل و متفاوت باشند", page.get_data(as_text=True))
