@@ -164,12 +164,18 @@ class FullBackupTests(unittest.TestCase):
             current_environment={"APP_PORT": "8085", "PANEL_PATH": "/new-panel-path"},
         )
         self.assertEqual(result["app_version"], "test-commit")
-        restored_config = config_target.read_text(encoding="utf-8")
+        self.assertFalse(manager_target.exists())
+        self.assertFalse(user_target.exists())
+        self.assertFalse(config_target.exists())
+        staged_manager = recovery_dir / "restore-manager.sqlite3"
+        staged_user = recovery_dir / "restore-user-bot.sqlite3"
+        staged_config = recovery_dir / "restore-user-bot.env"
+        restored_config = staged_config.read_text(encoding="utf-8")
         self.assertIn("USER_BOT_TOKEN=654321:USERBOT_SECRET_TOKEN", restored_config)
         self.assertIn("USER_BOT_DB_PATH=" + str(user_target), restored_config)
-        self.assertEqual(stat_mode(config_target), 0o600)
+        self.assertEqual(stat_mode(staged_config), 0o600)
 
-        with sqlite3.connect(manager_target) as con:
+        with sqlite3.connect(staged_manager) as con:
             settings = dict(con.execute("SELECT key,value FROM settings"))
             self.assertEqual(settings["telegram_token"], "123456:MANAGER_SECRET_TOKEN")
             self.assertEqual(settings["telegram_tsetmc_channel_id"], "@observer_secret")
@@ -191,7 +197,7 @@ class FullBackupTests(unittest.TestCase):
                 "false",
             )
 
-        with sqlite3.connect(user_target) as con:
+        with sqlite3.connect(staged_user) as con:
             self.assertEqual(
                 con.execute(
                     "SELECT symbol FROM user_bot_symbols WHERE telegram_user_id=998877665"
