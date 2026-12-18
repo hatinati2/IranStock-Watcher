@@ -954,6 +954,7 @@ class WatcherWebTests(unittest.TestCase):
             encoding="utf-8",
         )
         watcher.USER_BOT_CONFIG_PATH.chmod(0o600)
+        config_before = watcher.USER_BOT_CONFIG_PATH.read_bytes()
         key_path = watcher.DATA_DIR / "test-full-backup.key"
         key_path.write_text("11" * 32, encoding="ascii")
         key_path.chmod(0o600)
@@ -990,12 +991,13 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(restored.status_code, 302)
         self.assertEqual(watcher.get_settings()["telegram_token"], "654321:CHANGED_TOKEN")
         self.assertTrue(watcher.USER_BOT_CONFIG_PATH.exists())
-        self.assertNotIn("PRIVATE_USER_BOT_TOKEN", watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(watcher.USER_BOT_CONFIG_PATH.read_bytes(), config_before)
         stage = watcher.FULL_BACKUP_RESTORE_DIR
         self.assertTrue((stage / "iranstock-watcher.env").is_file())
         self.assertTrue((stage / "restore-manager.sqlite3").is_file())
         self.assertTrue((stage / "restore-user-bot.sqlite3").is_file())
         self.assertTrue((stage / "restore-user-bot.env").is_file())
+        self.assertIn("PRIVATE_USER_BOT_TOKEN", (stage / "restore-user-bot.env").read_text(encoding="utf-8"))
         with sqlite3.connect(stage / "restore-manager.sqlite3") as restored_db:
             self.assertEqual(
                 dict(restored_db.execute("SELECT key,value FROM settings"))["telegram_token"],
