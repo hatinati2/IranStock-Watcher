@@ -8,7 +8,7 @@ Type=simple
 User=iranstock
 Group=iranstock
 WorkingDirectory=/opt/iranstock-watcher/app
-EnvironmentFile=/etc/iranstock-userbot.env
+EnvironmentFile=/opt/iranstock-watcher/data/user-bot.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/iranstock-watcher/venv/bin/python -m user_bot.bot
 Restart=always

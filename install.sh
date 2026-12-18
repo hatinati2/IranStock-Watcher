@@ -6,6 +6,8 @@ ROOT_DIR="/opt/iranstock-watcher"
 APP_DIR="$ROOT_DIR/app"
 DATA_DIR="$ROOT_DIR/data"
 SERVICE_NAME="iranstock-watcher"
+USER_BOT_SERVICE_NAME="iranstock-userbot.service"
+USER_BOT_WAS_ACTIVE=0
 SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME.service"
 ENV_FILE="/etc/iranstock-watcher.env"
 
@@ -22,6 +24,10 @@ if [[ ! -r /dev/tty ]]; then
   exit 1
 fi
 exec 3<>/dev/tty
+
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$USER_BOT_SERVICE_NAME"; then
+  USER_BOT_WAS_ACTIVE=1
+fi
 
 echo
 echo "=========================================="
@@ -69,7 +75,7 @@ echo
 echo "نصب پیش‌نیازهای سیستم..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y python3 python3-venv python3-pip git curl ca-certificates tar
+apt-get install -y python3 python3-venv python3-pip git curl ca-certificates tar sudo
 
 if ! id iranstock >/dev/null 2>&1; then
   useradd --system --home "$ROOT_DIR" --shell /usr/sbin/nologin iranstock
@@ -120,6 +126,13 @@ chmod 0600 "$ENV_FILE"
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
+
+# Register the isolated bot unit without enabling or starting it on first install.
+source "$APP_DIR/deploy/userbot-service-management.sh"
+install_user_bot_service_support "$APP_DIR" "$DATA_DIR"
+if [[ "$USER_BOT_WAS_ACTIVE" -eq 1 && -f "$DATA_DIR/user-bot.env" ]]; then
+  systemctl restart "$USER_BOT_SERVICE_NAME"
+fi
 
 echo
 echo "آیا موتور sing-box برای لینک‌های VLESS و Hysteria2 نصب شود؟ [Y/n]"

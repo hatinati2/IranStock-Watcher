@@ -27,6 +27,13 @@ from pathlib import Path
 import jdatetime
 import requests
 from flask import Flask, Blueprint, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from user_bot.configuration import (
+    UserBotConfigurationError,
+    public_user_bot_configuration,
+    read_user_bot_configuration,
+    save_user_bot_configuration,
+)
+from user_bot.telegram_api import TelegramBotAPI
 from werkzeug.security import check_password_hash
 
 ROOT = Path(__file__).resolve().parent
@@ -34,6 +41,10 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/opt/iranstock-watcher/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
 USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-bot.sqlite3")))
+USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
+USER_BOT_SERVICE_NAME = "iranstock-userbot.service"
+SYSTEMCTL_BIN = shutil.which("systemctl") or "/usr/bin/systemctl"
+SUDO_BIN = shutil.which("sudo") or "/usr/bin/sudo"
 PANEL_PATH = "/" + re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("PANEL_PATH", "iran-stock"))
 PORT = int(os.environ.get("APP_PORT", "8085"))
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "change-this-secret-before-use")
@@ -1431,6 +1442,83 @@ def update_settings():
         flash("ذخیره تنظیمات ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
 
+def user_bot_configuration_summary() -> dict:
+    """Return display-safe bot settings; never pass the token to a template."""
+    try:
+        values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        return {
+            "available": True,
+            **public_user_bot_configuration(values),
+            "error": "",
+        }
+    except UserBotConfigurationError as exc:
+        return {
+            "available": False,
+            "token_configured": False,
+            "token_masked": "",
+            "required_channel": "",
+            "join_url": "",
+            "tsetmc_interval": "45",
+            "codal_interval": "180",
+            "ready": False,
+            "error": str(exc),
+        }
+
+
+def user_bot_service_status() -> dict:
+    """Read the isolated systemd unit's state without elevating privileges."""
+    def query_state(argument: str) -> str:
+        try:
+            result = subprocess.run(
+                [SYSTEMCTL_BIN, argument, USER_BOT_SERVICE_NAME],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            value = (result.stdout or "").strip()
+            return value.splitlines()[0] if value else "unknown"
+        except Exception:
+            return "unavailable"
+
+    active_state = query_state("is-active")
+    enabled_state = query_state("is-enabled")
+    return {
+        "available": active_state != "unavailable" and enabled_state != "unavailable",
+        "active_state": active_state,
+        "enabled_state": enabled_state,
+        "active": active_state == "active",
+        "enabled": enabled_state == "enabled",
+        "installed": enabled_state not in {"not-found", "unavailable"},
+    }
+
+
+def run_user_bot_service_action(action: str) -> None:
+    """Run only explicitly allow-listed commands against the user-bot unit."""
+    allowed_actions = {"start", "stop", "restart", "enable", "disable"}
+    if action not in allowed_actions:
+        raise ValueError("عملیات سرویس نامعتبر است.")
+
+    if action in {"start", "restart", "enable"}:
+        values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        if not public_user_bot_configuration(values)["ready"]:
+            raise UserBotConfigurationError(
+                "ابتدا توکن، کانال اجباری و لینک عضویت را کامل و ذخیره کن."
+            )
+
+    result = subprocess.run(
+        [SUDO_BIN, "-n", SYSTEMCTL_BIN, action, USER_BOT_SERVICE_NAME],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "فرمان سرویس اجرا نشد؛ نصب‌کننده و مجوز محدود systemd را بررسی کن."
+        )
+
+
 def user_bot_user_overview(query: str = "") -> dict:
     """Read-only overview of users and their private bot watchlists."""
     if not USER_BOT_DB_PATH.is_file():
@@ -1570,6 +1658,107 @@ def user_bot_logs():
         query=query,
         **overview,
     )
+
+
+@bp.route("/user-bot/settings", methods=["GET", "POST"])
+@login_required
+def user_bot_settings():
+    if request.method == "POST":
+        try:
+            save_user_bot_configuration(
+                USER_BOT_CONFIG_PATH,
+                token=request.form.get("token", ""),
+                required_channel=request.form.get("required_channel", ""),
+                join_url=request.form.get("join_url", ""),
+                tsetmc_interval=request.form.get("tsetmc_interval", "45"),
+                codal_interval=request.form.get("codal_interval", "180"),
+                clear_token=request.form.get("clear_token") == "on",
+            )
+            flash(
+                "تنظیمات ربات در فایل مستقل و با دسترسی محدود ذخیره شد. برای اعمال تغییرات، سرویس را جداگانه راه‌اندازی مجدد کن.",
+                "success",
+            )
+        except UserBotConfigurationError as exc:
+            flash(str(exc), "error")
+        except Exception as exc:
+            app.logger.warning("User-bot config save failed (%s)", type(exc).__name__)
+            flash("ذخیره تنظیمات ربات ناموفق بود.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+
+    return render_template(
+        "user_bot_settings.html",
+        csrf=csrf_token(),
+        panel_path=PANEL_PATH,
+        config=user_bot_configuration_summary(),
+        service=user_bot_service_status(),
+    )
+
+
+@bp.route("/user-bot/test", methods=["POST"])
+@login_required
+def user_bot_test():
+    try:
+        values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
+        if not public_user_bot_configuration(values)["ready"]:
+            raise UserBotConfigurationError(
+                "ابتدا تنظیمات ربات را کامل و ذخیره کن."
+            )
+        api = TelegramBotAPI(values["token"])
+        me = api.get_me()
+        if not isinstance(me, dict) or not me.get("id") or not me.get("is_bot"):
+            raise RuntimeError("Invalid bot identity.")
+        membership = api.get_chat_member(
+            values["required_channel"], int(me["id"])
+        )
+        status = str((membership or {}).get("status", "")).lower()
+        if status not in {"creator", "administrator"}:
+            flash(
+                "توکن معتبر است، اما ربات مدیر کانال اجباری نیست. دسترسی Administrator به ربات بده.",
+                "error",
+            )
+        else:
+            username = str(me.get("username") or "").strip()
+            suffix = f" (@{username})" if username else ""
+            flash(
+                "اتصال Bot API برقرار است و دسترسی Administrator کانال تأیید شد." + suffix,
+                "success",
+            )
+    except UserBotConfigurationError as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning("User-bot API verification failed (%s)", type(exc).__name__)
+        flash(
+            "بررسی اتصال ناموفق بود؛ توکن ربات، دسترسی شبکه و مدیر بودن ربات در کانال را بررسی کن.",
+            "error",
+        )
+    return redirect(url_for("panel.user_bot_settings"))
+
+
+@bp.route("/user-bot/service/<action>", methods=["POST"])
+@login_required
+def user_bot_service(action):
+    if action not in {"start", "stop", "restart", "enable", "disable"}:
+        abort(404)
+    try:
+        run_user_bot_service_action(action)
+        labels = {
+            "start": "شروع",
+            "stop": "توقف",
+            "restart": "راه‌اندازی مجدد",
+            "enable": "فعال‌سازی شروع خودکار",
+            "disable": "غیرفعال‌سازی شروع خودکار",
+        }
+        flash(f"درخواست «{labels[action]}» برای سرویس مستقل ربات اجرا شد.", "success")
+    except (UserBotConfigurationError, ValueError) as exc:
+        flash(str(exc), "error")
+    except Exception as exc:
+        app.logger.warning(
+            "User-bot service action failed (action=%s, type=%s)",
+            action,
+            type(exc).__name__,
+        )
+        flash("عملیات سرویس انجام نشد؛ وضعیت systemd و مجوزهای نصب را بررسی کن.", "error")
+    return redirect(url_for("panel.user_bot_settings"))
 
 
 @bp.route("/api/jalali-calendar")
