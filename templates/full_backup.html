@@ -27,6 +27,21 @@
       {% endfor %}
     {% endwith %}
 
+    {% if apply_command %}
+    <section class="panel">
+      <div class="config-panel-heading"><h2>فرمان نهایی اعمال بازیابی</h2></div>
+      <div class="panel-body">
+        <p class="flash warning">فایل‌های بازیابی اعتبارسنجی شده و آماده‌اند؛ دیتابیس زنده هنوز تغییر نکرده است. فقط پس از بررسی مسیرها، این فرمان را در SSH و با root اجرا کن.</p>
+        <pre class="code-block" dir="ltr" style="white-space:pre-wrap;overflow-wrap:anywhere">{{ apply_command }}</pre>
+        {% if pre_restore_path %}
+          <p class="note">نسخهٔ رمزگذاری‌شدهٔ وضعیت قبلی مقصد:</p>
+          <code dir="ltr">{{ pre_restore_path }}</code>
+        {% endif %}
+        <p class="note">این فرمان فقط پنل مدیر را متوقف و دوباره راه‌اندازی می‌کند. ربات کاربران start یا enable نمی‌شود. پس از اجرای موفق، فایل‌های staging پاک می‌شوند و این فرمان از صفحه حذف خواهد شد.</p>
+      </div>
+    </section>
+    {% endif %}
+
     <section class="panel">
       <div class="config-panel-heading"><h2>وضعیت کلید رمزگذاری</h2></div>
       <div class="panel-body">
