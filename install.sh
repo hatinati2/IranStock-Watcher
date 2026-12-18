@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 REPO_URL="https://github.com/hatinati2/IranStock-Watcher.git"
+INSTALL_BRANCH="${INSTALL_BRANCH:-main}"
 ROOT_DIR="/opt/iranstock-watcher"
 APP_DIR="$ROOT_DIR/app"
 DATA_DIR="$ROOT_DIR/data"
@@ -83,12 +84,18 @@ fi
 
 mkdir -p "$ROOT_DIR" "$DATA_DIR"
 if [[ -d "$APP_DIR/.git" ]]; then
-  runuser -u iranstock -- git -C "$APP_DIR" pull --ff-only
+  CURRENT_INSTALL_BRANCH="$(git -C "$APP_DIR" branch --show-current)"
+  if [[ "$CURRENT_INSTALL_BRANCH" != "$INSTALL_BRANCH" ]]; then
+    echo "شاخه نصب فعلی $CURRENT_INSTALL_BRANCH است؛ برای جلوگیری از تعویض ناخواسته شاخه، install.sh متوقف شد."
+    echo "برای ارتقای نصب موجود از update.sh استفاده کن."
+    exit 1
+  fi
+  runuser -u iranstock -- git -C "$APP_DIR" pull --ff-only origin "$INSTALL_BRANCH"
 else
   if [[ -e "$APP_DIR" ]]; then
     mv "$APP_DIR" "${APP_DIR}.backup.$(date +%Y%m%d%H%M%S)"
   fi
-  git clone --depth 1 "$REPO_URL" "$APP_DIR"
+  git clone --depth 1 --branch "$INSTALL_BRANCH" --single-branch "$REPO_URL" "$APP_DIR"
 fi
 
 python3 -m venv "$ROOT_DIR/venv"
