@@ -136,7 +136,7 @@
                 <button class="ghost full" type="submit" {% if not service.enabled %}disabled{% endif %}>غیرفعال‌سازی شروع خودکار</button>
               </form>
             </div>
-            <p class="note config-security-note">این دکمه‌ها فقط واحد iranstock-userbot.service را هدف می‌گیرند. هیچ‌کدام سرویس اصلی، MonitorWorker، واچ‌لیست مدیر یا صف اعلان فعلی را تغییر نمی‌دهند. ذخیره تنظیمات نیز سرویس را خودکار restart یا فعال نمی‌کند.</p>
+            <p class="note config-security-note">این دکمه‌ها فقط واحد iranstock-userbot.service و دو واحد کمکی ثابت برای فعال‌سازی یا غیرفعال‌سازی شروع خودکار را هدف می‌گیرند. مجوز Polkit فقط برای کاربر iranstock و همین واحدها صادر می‌شود؛ محدودیت امنیتی NoNewPrivileges سرویس پنل و ربات حفظ می‌شود. هیچ‌کدام سرویس اصلی، MonitorWorker، واچ‌لیست مدیر یا صف اعلان فعلی را تغییر نمی‌دهند. ذخیره تنظیمات نیز سرویس را خودکار restart یا فعال نمی‌کند.</p>
           </div>
         </section>
 
