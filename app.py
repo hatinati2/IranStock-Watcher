@@ -1351,6 +1351,8 @@ def full_backup_apply_command() -> str:
         ["sudo", "install", "-o", "root", "-g", "root", "-m", "0600",
          str(stage_environment), "/etc/iranstock-watcher.env"],
         ["sudo", "systemctl", "start", "iranstock-watcher.service"],
+        ["sudo", "rm", "-f", "--", str(stage_manager), str(stage_user_bot),
+         str(stage_config), str(stage_environment)],
     ]
     return " && \\\n".join(
         " ".join(shlex.quote(part) for part in command)
