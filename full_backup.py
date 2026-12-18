@@ -110,9 +110,11 @@ def backup_key_status(key_path: str | Path) -> dict[str, bool]:
 
 def _safe_file_bytes(path: str | Path, *, label: str, max_size: int = 1024 * 1024) -> bytes | None:
     file_path = Path(path)
+    if file_path.is_symlink():
+        raise FullBackupError(f"فایل {label} نباید پیوند نمادین باشد.")
     if not file_path.exists():
         return None
-    if file_path.is_symlink() or not file_path.is_file():
+    if not file_path.is_file():
         raise FullBackupError(f"فایل {label} باید فایل معمولی باشد و پیوند نمادین نباشد.")
     try:
         if file_path.stat().st_size > max_size:
@@ -302,7 +304,7 @@ def _decrypt_archive(raw_backup: bytes, key: bytes) -> dict[str, bytes]:
                     raise FullBackupError("اندازه یا نوع یکی از اجزای فایل بک‌آپ معتبر نیست.")
                 # Reject Unix symlinks and other non-regular file types.
                 mode = (info.external_attr >> 16) & 0xFFFF
-                if mode and not stat.S_ISREG(mode):
+                if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
                     raise FullBackupError("فایل بک‌آپ نباید شامل پیوند نمادین یا فایل ویژه باشد.")
                 total += info.file_size
                 if total > MAX_BACKUP_BYTES:
