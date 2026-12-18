@@ -400,7 +400,6 @@ class UserMarketCollector:
         cutoff = time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
         head_truncated = False
         backfill_truncated = False
-        reached_total = False
 
         def fetch_page(page: int) -> list[dict]:
             nonlocal total_pages, pages_read
@@ -445,17 +444,12 @@ class UserMarketCollector:
                 if external_id not in scanned_set:
                     scanned_set.add(external_id)
                     scanned_ids.append(external_id)
+            # IDs discovered earlier in the current scan are also known
+            # when a later page overlaps because page offsets shifted.
             page_all_known = bool(page_ids) and all(
-                external_id in seen or external_id in page_ids[:0]
+                external_id in seen or external_id in ids_before_page
                 for external_id in page_ids
             )
-            # IDs discovered earlier in the current scan are also known when a
-            # later page overlaps because page offsets shifted.
-            if page_ids:
-                page_all_known = all(
-                    external_id in seen or external_id in ids_before_page
-                    for external_id in page_ids
-                )
             page_all_old = bool(page_epochs) and all(
                 epoch is not None and epoch < cutoff for epoch in page_epochs
             )
@@ -477,22 +471,18 @@ class UserMarketCollector:
         head_next_page = 1
         for page in range(1, CODAL_MAX_PAGES_PER_SYMBOL + 1):
             if total_pages is not None and page > total_pages:
-                reached_total = True
                 break
             reports = fetch_page(page)
             ids_before_page = set(seen) | set(scanned_set)
             inspected = inspect_page(reports, latest_new_reports, latest_new_ids)
             head_next_page = page + 1
             if not reports or not inspected["page_ids"]:
-                reached_total = True
                 break
             if inspected["has_known"] or inspected["all_old"]:
                 break
             if total_pages is not None and page >= total_pages:
-                reached_total = True
                 break
             if len(reports) < CODAL_PAGE_SIZE:
-                reached_total = True
                 break
             if page == CODAL_MAX_PAGES_PER_SYMBOL:
                 head_truncated = True
@@ -520,7 +510,6 @@ class UserMarketCollector:
             while pages_read < CODAL_MAX_PAGES_PER_SYMBOL:
                 if total_pages is not None and page > total_pages:
                     pending_page = None
-                    reached_total = True
                     break
                 reports = fetch_page(page)
                 ids_before_page = set(seen) | set(scanned_set)
@@ -529,19 +518,15 @@ class UserMarketCollector:
                 )
                 if not reports or not inspected["page_ids"]:
                     pending_page = None
-                    reached_total = True
                     break
                 if inspected["all_known"] or inspected["all_old"]:
                     pending_page = None
-                    reached_total = True
                     break
                 if total_pages is not None and page >= total_pages:
                     pending_page = None
-                    reached_total = True
                     break
                 if len(reports) < CODAL_PAGE_SIZE:
                     pending_page = None
-                    reached_total = True
                     break
                 page += 1
                 pending_page = page
