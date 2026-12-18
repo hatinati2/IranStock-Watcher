@@ -148,6 +148,30 @@
             <a href="{{ url_for('panel.dashboard') }}">بازگشت به پایشگر اصلی</a>
           </div>
         </section>
+
+        <section class="panel">
+          <div class="config-panel-heading"><h2>پشتیبان‌گیری و بازیابی اعضا</h2></div>
+          <div class="panel-body">
+            <p class="note">
+              فایل پشتیبان شامل شناسه تلگرام کاربران و نمادهای انتخابی آن‌هاست؛
+              توکن ربات، پراکسی، گزارش‌ها و صف ارسال در آن قرار نمی‌گیرد.
+              فایل را خصوصی نگه دار.
+            </p>
+            <a class="secondary full" href="{{ url_for('panel.user_bot_backup_download') }}">دانلود پشتیبان اعضا و نمادها</a>
+            <form method="post" action="{{ url_for('panel.user_bot_restore') }}" enctype="multipart/form-data" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label for="user-bot-backup-file">بازیابی فایل پشتیبان JSON</label>
+              <input id="user-bot-backup-file" name="backup_file" type="file" accept=".json,application/json" required>
+              <button class="primary full" type="submit">بازیابی و ادغام کاربران و نمادها</button>
+            </form>
+            <p class="note config-security-note">
+              بازیابی به‌صورت ادغام انجام می‌شود و کاربران فعلی مقصد حذف نمی‌شوند.
+              برای امنیت، وضعیت عضویت کانال دوباره بررسی می‌شود؛ کاربران فقط کافی است
+              /start را به ربات بفرستند و نیازی به انتخاب مجدد نمادها ندارند.
+              زمان شروع اعلان نمادهای بازیابی‌شده از زمان بازیابی محاسبه می‌شود تا گزارش‌های قدیمی ارسال نشوند.
+            </p>
+          </div>
+        </section>
       </aside>
     </div>
   </div>
