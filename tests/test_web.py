@@ -7,6 +7,7 @@ from unittest.mock import patch
 TEST_DATA = tempfile.mkdtemp(prefix="iranstock-test-")
 os.environ["DATA_DIR"] = TEST_DATA
 os.environ["DB_PATH"] = os.path.join(TEST_DATA, "test.db")
+os.environ["USER_BOT_DB_PATH"] = os.path.join(TEST_DATA, "user-bot.sqlite3")
 os.environ["APP_PORT"] = "19085"
 os.environ["PANEL_PATH"] = "test-panel-path"
 os.environ["ADMIN_USER"] = "testadmin"
@@ -14,6 +15,7 @@ from werkzeug.security import generate_password_hash
 os.environ["ADMIN_PASSWORD_HASH"] = generate_password_hash("test-password-123")
 
 import app as watcher
+from user_bot.database import UserBotDatabase
 
 
 class WatcherWebTests(unittest.TestCase):
@@ -46,6 +48,57 @@ class WatcherWebTests(unittest.TestCase):
             "csrf": csrf, "username": "testadmin", "password": "test-password-123"
         })
         self.assertEqual(response.status_code, 302)
+
+    def test_admin_can_view_each_user_watchlist_without_changing_manager_watchlist(self):
+        user_db = UserBotDatabase(watcher.USER_BOT_DB_PATH)
+        user_db.initialize()
+        user_db.upsert_user(
+            user_id=987654321,
+            chat_id=987654321,
+            username="market_user",
+            first_name="کاربر آزمایشی",
+        )
+        user_db.record_membership(
+            user_id=987654321,
+            channel_id="@required_channel",
+            member_status="member",
+            is_member=True,
+            valid_until=9999999999,
+        )
+        user_db.add_symbol(
+            user_id=987654321,
+            ins_code="ins-987",
+            symbol="فولاد",
+            name="فولاد مبارکه",
+            flow="بورس",
+        )
+        user_db.add_symbol(
+            user_id=987654321,
+            ins_code="ins-988",
+            symbol="فملی",
+            name="ملی صنایع مس ایران",
+            flow="بورس",
+        )
+
+        with watcher.db_connect() as con:
+            con.execute(
+                "INSERT INTO watchlist(ins_code,symbol,name,flow,added_at) VALUES(?,?,?,?,?)",
+                ("manager-only", "مدیر-نماد", "", "", "2026-12-18"),
+            )
+        manager_before = watcher.get_watchlist()
+
+        self.login()
+        response = self.client.get(
+            watcher.PANEL_PATH + "/user-bot/users?q=فولاد"
+        )
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("@market_user", html)
+        self.assertIn("987654321", html)
+        self.assertIn("فولاد", html)
+        self.assertIn("فملی", html)
+        self.assertIn("فقط برای مشاهده", html)
+        self.assertEqual(watcher.get_watchlist(), manager_before)
 
     def test_db_connect_closes_connection_after_success(self):
         with watcher.db_connect() as con:
