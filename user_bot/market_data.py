@@ -63,7 +63,7 @@ def parse_tsetmc_date(message: dict) -> date | None:
 
 
 def tsetmc_published_epoch(message: dict) -> float | None:
-    """Parse TSETMC's Gregorian date + HHMMSS clock as Tehran local time."""
+    """Parse the source date + HHMMSS clock as Tehran local time."""
     published = parse_tsetmc_date(message)
     raw_clock = re.sub(
         r"\D", "", digits_ascii(message.get("hEven") or message.get("time") or "")
