@@ -229,11 +229,20 @@ class FullBackupTests(unittest.TestCase):
 
     def test_tampered_zip_backup_is_rejected_without_writing(self):
         backup = self.make_backup()
-        tampered = bytearray(backup)
-        tampered[-1] ^= 0x01
+        with zipfile.ZipFile(io.BytesIO(backup), "r") as source:
+            members = {name: source.read(name) for name in source.namelist()}
+        changed_database = bytearray(members["databases/manager.sqlite3"])
+        changed_database[100] ^= 0x01
+        members["databases/manager.sqlite3"] = bytes(changed_database)
+
+        tampered_io = io.BytesIO()
+        with zipfile.ZipFile(tampered_io, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in members.items():
+                archive.writestr(name, data)
+
         with self.assertRaises(FullBackupError):
             restore_full_backup(
-                bytes(tampered),
+                tampered_io.getvalue(),
                 manager_db_path=self.target / "iranstock.sqlite3",
                 user_bot_db_path=self.target / "user-bot.sqlite3",
                 user_bot_config_path=self.target / "user-bot.env",
