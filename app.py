@@ -1310,6 +1310,24 @@ def user_bot_user_overview(query: str = "") -> dict:
     }
 
 
+def full_backup_environment() -> dict[str, str]:
+    """Collect only the panel's required runtime settings for encrypted backup."""
+    values = {str(key): str(value) for key, value in os.environ.items()}
+    values.update({
+        "APP_PORT": str(PORT),
+        "PANEL_PATH": PANEL_PATH.lstrip("/"),
+        "ADMIN_USER": ADMIN_USER,
+        "ADMIN_PASSWORD_HASH": ADMIN_PASSWORD_HASH,
+        "SESSION_SECRET": SESSION_SECRET,
+        "DATA_DIR": str(DATA_DIR),
+        "DB_PATH": str(DB_PATH),
+        "TZ": values.get("TZ", "Asia/Tehran"),
+    })
+    if "USER_BOT_DB_PATH" in values:
+        values["USER_BOT_DB_PATH"] = str(USER_BOT_DB_PATH)
+    return values
+
+
 @bp.route("/full-backup")
 @login_required
 def full_backup_page():
@@ -1334,7 +1352,7 @@ def full_backup_download():
             user_bot_db_path=USER_BOT_DB_PATH,
             user_bot_config_path=USER_BOT_CONFIG_PATH,
             key_path=FULL_BACKUP_KEY_PATH,
-            environment=os.environ,
+            environment=full_backup_environment(),
         )
     except FullBackupError as exc:
         flash(str(exc), "error")
@@ -1394,12 +1412,12 @@ def full_backup_restore():
             user_bot_config_path=USER_BOT_CONFIG_PATH,
             key_path=FULL_BACKUP_KEY_PATH,
             recovery_dir=FULL_BACKUP_RESTORE_DIR,
-            current_environment=os.environ,
+            current_environment=full_backup_environment(),
         )
         flash(
             "اطلاعات پنل مدیر، تنظیمات ربات‌ها، کاربران، واچ‌لیست‌ها، پیام‌ها و سوابق بازیابی شدند. "
             "صف‌های قدیمی در انتظار ارسال متوقف شدند؛ پایشگر مدیر و ربات کاربران خودکار شروع نمی‌شوند. "
-            "کاربران ربات برای تأیید عضویت باید دوباره /start را بفرستند.",
+            "کاربران ربات برای تأیید عضویت باید دوباره /start را بفرستند. یک نسخه رمزگذاری‌شده از وضعیت مقصد نیز برای بازگشت اضطراری ذخیره شد.",
             "success",
         )
         flash(
