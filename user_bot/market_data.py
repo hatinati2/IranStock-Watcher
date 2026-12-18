@@ -189,6 +189,15 @@ def codal_xml(raw: bytes) -> dict:
     return result
 
 
+class CodalRateLimitError(RuntimeError):
+    """Codal returned HTTP 429 or the collector is still in its cooldown."""
+
+    def __init__(self, cooldown_seconds: int, *, already_active: bool):
+        self.cooldown_seconds = max(1, int(cooldown_seconds))
+        self.already_active = bool(already_active)
+        super().__init__("Codal rate limit cooldown is active.")
+
+
 class UserMarketCollector:
     def __init__(
         self,
@@ -196,7 +205,7 @@ class UserMarketCollector:
         *,
         session=None,
         tsetmc_pause_seconds: float = 0.35,
-        codal_pause_seconds: float = 2.5,
+        codal_pause_seconds: float = 4.0,
     ):
         self.db = database
         self.session = session or requests.Session()
@@ -319,9 +328,8 @@ class UserMarketCollector:
         with self._codal_lock:
             now = time.monotonic()
             if self._codal_cooldown_until > now:
-                raise RuntimeError(
-                    f"Codal cooldown active for {int(self._codal_cooldown_until - now)} seconds."
-                )
+                remaining = max(1, int(self._codal_cooldown_until - now))
+                raise CodalRateLimitError(remaining, already_active=True)
             delay = self.codal_pause_seconds - (now - self._last_codal_request)
             if delay > 0:
                 time.sleep(delay)
@@ -343,8 +351,9 @@ class UserMarketCollector:
                     retry_after = int(response.headers.get("Retry-After", "1800"))
                 except (TypeError, ValueError):
                     retry_after = 1800
-                self._codal_cooldown_until = time.monotonic() + max(60, retry_after)
-                raise RuntimeError("Codal rate limit (HTTP 429); cooldown started.")
+                cooldown_seconds = max(60, retry_after)
+                self._codal_cooldown_until = time.monotonic() + cooldown_seconds
+                raise CodalRateLimitError(cooldown_seconds, already_active=False)
             response.raise_for_status()
             raw = response.content
         try:
@@ -656,8 +665,11 @@ class UserMarketCollector:
             "deliveries_queued": 0,
             "errors": 0,
             "pagination_truncated_symbols": 0,
+            "rate_limited": False,
+            "cooldown_seconds": 0,
+            "symbols_skipped_rate_limit": 0,
         }
-        for instrument in instruments:
+        for index, instrument in enumerate(instruments):
             try:
                 result = self.poll_codal_symbol(instrument)
                 summary["new_reports"] += result["new_reports"]
@@ -681,21 +693,44 @@ class UserMarketCollector:
                     pages_read=result["pages_read"],
                     pagination_truncated=partial_symbol,
                 )
+            except CodalRateLimitError as exc:
+                summary["rate_limited"] = True
+                summary["cooldown_seconds"] = exc.cooldown_seconds
+                summary["symbols_skipped_rate_limit"] = len(instruments) - index
+                self._log(
+                    "WARNING", "codal_collector", "rate_limit_cooldown",
+                    "cooldown", symbol=str(instrument.get("symbol", "")),
+                    http_status=429 if not exc.already_active else None,
+                    cooldown_seconds=exc.cooldown_seconds,
+                    cooldown_already_active=exc.already_active,
+                    symbols_skipped=summary["symbols_skipped_rate_limit"],
+                )
+                # A 429 applies to the whole Codal endpoint, not just this symbol.
+                # Do not keep iterating and create one misleading error per symbol.
+                break
             except Exception as exc:
                 summary["errors"] += 1
+                response = getattr(exc, "response", None)
                 self._log(
                     "ERROR", "codal_collector", "symbol_poll_failed", "error",
                     symbol=str(instrument.get("symbol", "")),
                     error_type=type(exc).__name__,
+                    http_status=getattr(response, "status_code", None),
                 )
         partial = (
             summary["errors"] > 0
             or summary["pagination_truncated_symbols"] > 0
+            or summary["rate_limited"]
+        )
+        cycle_result = (
+            "rate_limited" if summary["rate_limited"]
+            else "partial" if partial
+            else "ok"
         )
         self._log(
             "WARNING" if partial else "INFO",
             "codal_collector", "poll_cycle_completed",
-            "partial" if partial else "ok",
+            cycle_result,
             **summary,
         )
         return summary
