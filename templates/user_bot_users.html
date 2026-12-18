@@ -14,7 +14,10 @@
         <h1>کاربران و واچ‌لیست شخصی</h1>
         <p class="muted">این فهرست مستقل از واچ‌لیست مدیر پنل است و فقط برای مشاهده است.</p>
       </div>
-      <a class="ghost nav-link" href="{{ url_for('panel.dashboard') }}">بازگشت به پنل</a>
+      <div class="topbar-actions">
+        <a class="ghost nav-link" href="{{ url_for('panel.user_bot_logs') }}">لاگ‌های ربات</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.dashboard') }}">بازگشت به پنل</a>
+      </div>
     </header>
 
     <section class="status-grid user-bot-stats">
