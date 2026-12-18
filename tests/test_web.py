@@ -691,12 +691,6 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIn("USER_BOT_LOG_LEVEL=DEBUG", stored)
         self.assertIn("USER_BOT_TSETMC_INTERVAL=55", stored)
         self.assertIn("USER_BOT_CODAL_INTERVAL=240", stored)
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
     def test_user_bot_rejects_reuse_of_manager_bot_token(self):
         self.login()
         manager_token = "654321:ManagerToken_0123456789-abcdefghijk"
@@ -755,3 +749,7 @@ if __name__ == "__main__":
         self.assertEqual(watcher.get_settings().get("telegram_token", ""), "")
         page = self.client.get(watcher.PANEL_PATH + "/")
         self.assertIn("توکن ربات مدیر و ربات کاربران باید مستقل و متفاوت باشند", page.get_data(as_text=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
