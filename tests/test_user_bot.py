@@ -19,7 +19,8 @@ def future_market_time(seconds=90):
 
 def jalali_market_time(value):
     import jdatetime
-    return jdatetime.datetime.fromgregorian(datetime=value).strftime("%Y/%m/%d %H:%M:%S")
+    day = jdatetime.date.fromgregorian(date=value.date()).strftime("%Y/%m/%d")
+    return day + " " + value.strftime("%H:%M:%S")
 
 
 class FakeTelegramAPI:
