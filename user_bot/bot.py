@@ -146,10 +146,14 @@ class UserBot:
             )
             return False
 
-    def process_update(self, update: dict):
+    def process_update(self, update: dict) -> bool:
         update_id = update.get("update_id")
         if update_id is None:
-            return
+            return True
+        update_id = int(update_id)
+        if self.db.is_update_processed(update_id):
+            return True
+
         correlation_id = str(update_id)
         try:
             message = update.get("message")
@@ -163,12 +167,14 @@ class UserBot:
                 "ERROR",
                 "bot_updates",
                 "update_processing_failed",
-                "error",
+                "retrying",
                 correlation_id=correlation_id,
                 details={"error_type": type(exc).__name__},
             )
-        finally:
-            self.db.record_update(int(update_id))
+            return False
+
+        self.db.record_update(update_id)
+        return True
 
     def _handle_message(self, message: dict, correlation_id: str):
         chat = message.get("chat") or {}
@@ -233,7 +239,9 @@ class UserBot:
                 try:
                     updates = self.api.get_updates(offset=offset, timeout=POLL_TIMEOUT_SECONDS) or []
                     for update in updates:
-                        self.process_update(update)
+                        if not self.process_update(update):
+                            stop_event.wait(3)
+                            break
                         offset = max(offset, int(update.get("update_id", 0)) + 1)
                 except TelegramAPIError as exc:
                     self._log(
