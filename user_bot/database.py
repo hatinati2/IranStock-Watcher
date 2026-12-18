@@ -184,8 +184,8 @@ class UserBotDatabase:
                    VALUES(?,?,?,?, 'pending', ?, ?)
                    ON CONFLICT(telegram_user_id) DO UPDATE SET
                      chat_id=excluded.chat_id,
-                     username=excluded.username,
-                     first_name=excluded.first_name,
+                     username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE user_bot_users.username END,
+                     first_name=CASE WHEN excluded.first_name<>'' THEN excluded.first_name ELSE user_bot_users.first_name END,
                      last_seen_at=excluded.last_seen_at""",
                 (int(user_id), int(chat_id), username[:64], first_name[:128], now, now),
             )
@@ -289,6 +289,14 @@ class UserBotDatabase:
                 "SELECT DISTINCT ins_code FROM user_bot_symbols ORDER BY ins_code"
             ).fetchall()
         return [row["ins_code"] for row in rows]
+
+    def is_update_processed(self, update_id: int) -> bool:
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT 1 FROM user_bot_updates WHERE update_id=?",
+                (int(update_id),),
+            ).fetchone()
+        return row is not None
 
     def record_update(self, update_id: int) -> bool:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
