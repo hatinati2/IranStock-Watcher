@@ -75,7 +75,7 @@ echo
 echo "نصب پیش‌نیازهای سیستم..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y python3 python3-venv python3-pip git curl ca-certificates tar sudo
+apt-get install -y python3 python3-venv python3-pip git curl ca-certificates tar sudo polkitd
 
 if ! id iranstock >/dev/null 2>&1; then
   useradd --system --home "$ROOT_DIR" --shell /usr/sbin/nologin iranstock
@@ -120,46 +120,29 @@ chown root:root "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
 unset ADMIN_PASSWORD
 
-# Install the isolated user-bot unit and narrowly scoped sudo permissions.
-# Do this while the application checkout is still root-owned; never source a
-# helper script from the service-writable application directory as root.
+# Install the isolated user-bot unit, fixed root-owned unit-file helpers,
+# and a Polkit rule scoped to the iranstock account and these exact units.
 SYSTEMCTL_BIN="$(command -v systemctl)"
 VISUDO_BIN="$(command -v visudo)"
 USER_BOT_UNIT_TARGET="/etc/systemd/system/$USER_BOT_SERVICE_NAME"
 USER_BOT_SUDOERS_TARGET="/etc/sudoers.d/iranstock-userbot"
-cat > "$USER_BOT_UNIT_TARGET" <<'UNIT'
-[Unit]
-Description=IranStock Watcher User Telegram Bot
-After=network.target
-Wants=network.target
+POLKIT_RULE_TARGET="/etc/polkit-1/rules.d/50-iranstock-userbot.rules"
 
-[Service]
-Type=simple
-User=iranstock
-Group=iranstock
-WorkingDirectory=/opt/iranstock-watcher/app
-EnvironmentFile=/opt/iranstock-watcher/data/user-bot.env
-Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/iranstock-watcher/venv/bin/python -m user_bot.bot
-Restart=always
-RestartSec=5
-NoNewPrivileges=true
-UMask=0077
-ProtectHome=true
-PrivateTmp=true
-ProtectSystem=full
-ReadWritePaths=/opt/iranstock-watcher/data
+install -o root -g root -m 0644 "$APP_DIR/deploy/iranstock-userbot.service" "$USER_BOT_UNIT_TARGET"
+for HELPER_UNIT in iranstock-userbot-enable.service iranstock-userbot-disable.service; do
+  HELPER_TMP="$(mktemp)"
+  sed "s|/usr/bin/systemctl|$SYSTEMCTL_BIN|g" "$APP_DIR/deploy/$HELPER_UNIT" > "$HELPER_TMP"
+  install -o root -g root -m 0644 "$HELPER_TMP" "/etc/systemd/system/$HELPER_UNIT"
+  rm -f "$HELPER_TMP"
+done
+install -d -o root -g root -m 0755 /etc/polkit-1/rules.d
+install -o root -g root -m 0644 "$APP_DIR/deploy/50-iranstock-userbot.rules" "$POLKIT_RULE_TARGET"
 
-[Install]
-WantedBy=multi-user.target
-UNIT
-chown root:root "$USER_BOT_UNIT_TARGET"
-chmod 0644 "$USER_BOT_UNIT_TARGET"
+# Sudo is retained only for the updater's restart of the main panel unit.
+# The web process itself controls the isolated user bot through Polkit.
 install -d -o root -g root -m 0750 /etc/sudoers.d
 USER_BOT_SUDOERS_TMP="$(mktemp /etc/sudoers.d/.iranstock-userbot.XXXXXX)"
-printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service, %s start iranstock-userbot.service, %s stop iranstock-userbot.service, %s restart iranstock-userbot.service, %s enable iranstock-userbot.service, %s disable iranstock-userbot.service\n' \
-  "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" "$SYSTEMCTL_BIN" \
-  > "$USER_BOT_SUDOERS_TMP"
+printf 'iranstock ALL=(root) NOPASSWD: %s restart iranstock-watcher.service\n' "$SYSTEMCTL_BIN" > "$USER_BOT_SUDOERS_TMP"
 chmod 0440 "$USER_BOT_SUDOERS_TMP"
 if ! "$VISUDO_BIN" -cf "$USER_BOT_SUDOERS_TMP"; then
   rm -f "$USER_BOT_SUDOERS_TMP"
