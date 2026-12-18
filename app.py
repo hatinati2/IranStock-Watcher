@@ -1324,6 +1324,10 @@ def user_bot_backup_download():
 @bp.route("/user-bot/restore", methods=["POST"])
 @login_required
 def user_bot_restore():
+    service = user_bot_service_status()
+    if service.get("active"):
+        flash("برای جلوگیری از تداخل با صف و پردازش ربات، ابتدا سرویس ربات کاربران را متوقف کن و سپس بازیابی را انجام بده.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
     uploaded = request.files.get("backup_file")
     if uploaded is None or not uploaded.filename:
         flash("ابتدا فایل پشتیبان JSON را انتخاب کن.", "error")
