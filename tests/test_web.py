@@ -732,6 +732,7 @@ class WatcherWebTests(unittest.TestCase):
     def test_manager_settings_cannot_reuse_configured_user_bot_token(self):
         self.login()
         user_token = "654321:UserBotToken_0123456789-abcdefghijk"
+        manager_token_before = watcher.get_settings().get("telegram_token", "")
         self._save_user_bot_config(user_token)
 
         csrf = self._user_bot_csrf()
@@ -746,7 +747,7 @@ class WatcherWebTests(unittest.TestCase):
             "telegram_api_hash": "",
         })
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(watcher.get_settings().get("telegram_token", ""), "")
+        self.assertEqual(watcher.get_settings().get("telegram_token", ""), manager_token_before)
         page = self.client.get(watcher.PANEL_PATH + "/")
         self.assertIn("توکن ربات مدیر و ربات کاربران باید مستقل و متفاوت باشند", page.get_data(as_text=True))
 
