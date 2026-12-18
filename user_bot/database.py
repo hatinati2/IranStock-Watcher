@@ -17,6 +17,11 @@ from typing import Iterator
 _SENSITIVE_LOG_KEYS = re.compile(r"(token|secret|password|api[_-]?hash|authorization|cookie|credential)", re.IGNORECASE)
 
 
+def _normalized_symbol_key(value) -> str:
+    translation = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "‌": "", "‍": ""})
+    return re.sub(r"\\s+", "", str(value or "").translate(translation)).lower()
+
+
 def _redact_log_value(value):
     if isinstance(value, dict):
         return {
@@ -451,10 +456,20 @@ class UserBotDatabase:
             if inserted.rowcount != 1:
                 return False, 0
             message_id = inserted.lastrowid
-            users = con.execute(
-                "SELECT DISTINCT telegram_user_id FROM user_bot_symbols WHERE ins_code=?",
-                (str(ins_code),),
-            ).fetchall()
+            if source == "codal":
+                candidates = con.execute(
+                    "SELECT DISTINCT telegram_user_id,symbol FROM user_bot_symbols"
+                ).fetchall()
+                symbol_key = _normalized_symbol_key(symbol)
+                users = [
+                    row for row in candidates
+                    if _normalized_symbol_key(row["symbol"]) == symbol_key
+                ]
+            else:
+                users = con.execute(
+                    "SELECT DISTINCT telegram_user_id FROM user_bot_symbols WHERE ins_code=?",
+                    (str(ins_code),),
+                ).fetchall()
             queued = 0
             for row in users:
                 result = con.execute(
