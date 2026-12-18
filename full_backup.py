@@ -1,8 +1,4 @@
-"""Encrypted, versioned full-instance backup and guarded restore.
-
-The encryption key is deliberately stored outside DATA_DIR and is never
-included in the backup archive. Keep a separate copy of that key off-server.
-"""
+"""Plain ZIP full-instance backup and guarded restore."""
 from __future__ import annotations
 
 import hashlib
@@ -11,7 +7,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import sqlite3
 import stat
@@ -21,7 +16,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 BACKUP_MAGIC = b"IRANSTOCK-FULL-BACKUP\x00"
 BACKUP_VERSION = 1
@@ -57,7 +51,6 @@ ARCHIVE_DB_USER_BOT = "databases/user-bot.sqlite3"
 ARCHIVE_USER_BOT_CONFIG = "configuration/user-bot.env"
 ARCHIVE_PANEL_ENV = "system/panel-environment.json"
 ARCHIVE_MANIFEST = "manifest.json"
-AAD = b"iranstock-full-backup|version=1"
 _SAFE_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _PANEL_PATH_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _ADMIN_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{3,48}$")
@@ -69,45 +62,6 @@ class FullBackupError(ValueError):
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _load_key(key_path: str | Path) -> bytes:
-    path = Path(key_path)
-    if path.is_symlink() or not path.is_file():
-        raise FullBackupError(
-            "کلید مستقل بک‌آپ پیدا نشد؛ راهنمای ساخت کلید را در صفحه بک‌آپ کامل اجرا کن."
-        )
-    try:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        # Group read is needed by the iranstock service account (root:iranstock 0640).
-        if mode & 0o027:
-            raise FullBackupError("مجوز فایل کلید بک‌آپ ناامن است؛ مجوز 0640 یا 0600 لازم است.")
-        raw = path.read_bytes()
-        if len(raw) == 65 and raw.endswith(b"\n"):
-            raw = raw[:-1]
-    except OSError as exc:
-        raise FullBackupError("خواندن کلید بک‌آپ ممکن نیست؛ مالکیت و مجوز فایل را بررسی کن.") from exc
-
-    if len(raw) == 64:
-        try:
-            key = bytes.fromhex(raw.decode("ascii"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise FullBackupError("قالب کلید بک‌آپ معتبر نیست.") from exc
-    elif len(raw) == 32:
-        key = raw
-    else:
-        raise FullBackupError("کلید بک‌آپ باید ۳۲ بایت تصادفی یا ۶۴ رقم هگزادسیمال باشد.")
-    if len(key) != 32:
-        raise FullBackupError("طول کلید بک‌آپ معتبر نیست.")
-    return key
-
-
-def backup_key_status(key_path: str | Path) -> dict[str, bool]:
-    try:
-        _load_key(key_path)
-        return {"configured": True, "readable": True}
-    except FullBackupError:
-        return {"configured": False, "readable": False}
 
 
 def _safe_file_bytes(path: str | Path, *, label: str, max_size: int = 1024 * 1024) -> bytes | None:
@@ -198,12 +152,10 @@ def create_full_backup(
     manager_db_path: str | Path,
     user_bot_db_path: str | Path,
     user_bot_config_path: str | Path,
-    key_path: str | Path,
     environment: Mapping[str, object] | None = None,
     app_version: str = "",
 ) -> bytes:
-    """Create one authenticated encrypted archive of all persistent panel data."""
-    key = _load_key(key_path)
+    """Create a plain ZIP archive with checksums for all persistent panel data."""
     members: dict[str, bytes] = {
         ARCHIVE_DB_MANAGER: _sqlite_snapshot(
             manager_db_path, label="پنل مدیر", required_tables=MANAGER_TABLES
@@ -226,7 +178,7 @@ def create_full_backup(
         "version": BACKUP_VERSION,
         "created_at": _utc_now(),
         "app_version": str(app_version or "")[:128],
-        "encrypted": True,
+        "encrypted": False,
         "contains": {
             "manager_database": True,
             "user_bot_database": True,
@@ -256,38 +208,17 @@ def create_full_backup(
     if len(plaintext) > MAX_BACKUP_BYTES:
         raise FullBackupError("حجم بستهٔ پشتیبان از سقف ۲۵۶ مگابایت بیشتر است.")
 
-    nonce = secrets.token_bytes(12)
-    encrypted = AESGCM(key).encrypt(nonce, plaintext, AAD)
-    result = BACKUP_MAGIC + bytes([BACKUP_VERSION]) + nonce + encrypted
-    if len(result) > MAX_BACKUP_BYTES:
-        raise FullBackupError("حجم فایل رمزگذاری‌شده از سقف ۲۵۶ مگابایت بیشتر است.")
-    return result
+    return plaintext
 
 
-def _decrypt_archive(raw_backup: bytes, key: bytes) -> dict[str, bytes]:
-    prefix_length = len(BACKUP_MAGIC)
-    minimum = prefix_length + 1 + 12 + 16
-    if not isinstance(raw_backup, bytes) or len(raw_backup) < minimum:
-        raise FullBackupError("فایل بک‌آپ کامل ناقص یا نامعتبر است.")
+def _read_archive(raw_backup: bytes) -> dict[str, bytes]:
+    if not isinstance(raw_backup, bytes) or len(raw_backup) < 4:
+        raise FullBackupError("فایل ZIP بک‌آپ کامل ناقص یا نامعتبر است.")
     if len(raw_backup) > MAX_BACKUP_BYTES:
         raise FullBackupError("حجم فایل بک‌آپ از حد مجاز ۲۵۶ مگابایت بیشتر است.")
-    if not raw_backup.startswith(BACKUP_MAGIC):
-        raise FullBackupError("این فایل، بک‌آپ کامل IranStock نیست.")
-    version = raw_backup[prefix_length]
-    if version != BACKUP_VERSION:
-        raise FullBackupError("نسخهٔ فایل بک‌آپ کامل پشتیبانی نمی‌شود.")
-    nonce_start = prefix_length + 1
-    nonce = raw_backup[nonce_start:nonce_start + 12]
-    ciphertext = raw_backup[nonce_start + 12:]
-    try:
-        plaintext = AESGCM(key).decrypt(nonce, ciphertext, AAD)
-    except Exception as exc:
-        raise FullBackupError("رمزگشایی ممکن نشد؛ کلید جداگانه را بررسی کن یا فایل دست‌کاری شده است.") from exc
-    if len(plaintext) > MAX_BACKUP_BYTES:
-        raise FullBackupError("محتوای بازشده از حد مجاز بزرگ‌تر است.")
 
     try:
-        with zipfile.ZipFile(io.BytesIO(plaintext), "r") as archive:
+        with zipfile.ZipFile(io.BytesIO(raw_backup), "r") as archive:
             infos = archive.infolist()
             if len(infos) > MAX_ARCHIVE_FILES:
                 raise FullBackupError("تعداد اجزای داخل فایل بک‌آپ غیرمجاز است.")
@@ -520,7 +451,6 @@ def restore_full_backup(
     manager_db_path: str | Path,
     user_bot_db_path: str | Path,
     user_bot_config_path: str | Path,
-    key_path: str | Path,
     recovery_dir: str | Path,
     current_environment: Mapping[str, object] | None = None,
 ) -> dict[str, str | int]:
@@ -529,8 +459,7 @@ def restore_full_backup(
     A root operator applies the staged files via explicit install commands and
     restarts the manager service after reviewing the success page.
     """
-    key = _load_key(key_path)
-    members = _decrypt_archive(raw_backup, key)
+    members = _read_archive(raw_backup)
 
     manager_path = Path(manager_db_path)
     user_bot_path = Path(user_bot_db_path)
@@ -554,14 +483,13 @@ def restore_full_backup(
     if recovery_path.is_symlink() or not recovery_path.is_dir():
         raise FullBackupError("مسیر staging بازیابی امن نیست.")
 
-    # Capture an encrypted rollback point before preparing any root-applied files.
-    pre_restore_path = recovery_path / "pre-restore.iransbackup"
+    # Capture a local rollback ZIP before preparing any root-applied files.
+    pre_restore_path = recovery_path / "pre-restore.zip"
     if manager_path.is_file() and user_bot_path.is_file():
         safety_backup = create_full_backup(
             manager_db_path=manager_path,
             user_bot_db_path=user_bot_path,
             user_bot_config_path=config_path,
-            key_path=key_path,
             environment=current_environment,
         )
         _write_bytes_atomic(pre_restore_path, safety_backup, mode=0o600)
