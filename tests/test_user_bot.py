@@ -8,7 +8,15 @@ from unittest.mock import patch
 from user_bot.bot import BotConfig, UserBot
 from user_bot.database import UserBotDatabase
 from user_bot.telegram_api import TelegramAPIError
-from user_bot.market_data import UserMarketCollector
+from user_bot.market_data import (
+    UserMarketCollector,
+    parse_tsetmc_date,
+    tsetmc_published_epoch,
+    codal_date,
+    codal_published_epoch,
+    codal_datetime_text,
+    jalali_datetime_text,
+)
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
@@ -713,6 +721,86 @@ class UserBotIsolationTests(unittest.TestCase):
         }, clear=False):
             with self.assertRaises(RuntimeError):
                 BotConfig.from_env()
+
+
+    def test_tsetmc_dates_accept_gregorian_api_and_jalali_values_but_display_shamsi(self):
+        import jdatetime
+
+        jalali = jdatetime.date(1404, 1, 1)
+        gregorian = jalali.togregorian()
+        raw_time = "123456"
+
+        # Current TSETMC CDN API uses Gregorian dEven.
+        gregorian_message = {
+            "dEven": gregorian.strftime("%Y%m%d"),
+            "hEven": raw_time,
+        }
+        self.assertEqual(parse_tsetmc_date(gregorian_message), gregorian)
+        self.assertEqual(
+            jalali_datetime_text(parse_tsetmc_date(gregorian_message), "12:34:56"),
+            "۱۴۰۴/۰۱/۰۱ 12:34:56",
+        )
+
+        # Also accept Persian/Jalali dEven values from any Persian-facing feed.
+        jalali_message = {
+            "dEven": "۱۴۰۴/۰۱/۰۱",
+            "hEven": raw_time,
+        }
+        self.assertEqual(parse_tsetmc_date(jalali_message), gregorian)
+
+        expected_epoch = datetime(
+            gregorian.year, gregorian.month, gregorian.day,
+            12, 34, 56, tzinfo=TEHRAN_TZ,
+        ).timestamp()
+        self.assertAlmostEqual(
+            tsetmc_published_epoch(jalali_message),
+            expected_epoch,
+            places=3,
+        )
+        self.assertIsNone(parse_tsetmc_date({"dEven": "۱۶۵۰/۰۱/۰۱"}))
+
+    def test_codal_jalali_publication_date_converts_to_correct_tehran_epoch(self):
+        import jdatetime
+
+        jalali = jdatetime.date(1404, 1, 1)
+        gregorian = jalali.togregorian()
+        report = {"PublishDateTime": "۱۴۰۴/۰۱/۰۱ ۱۲:۳۴:۵۶"}
+
+        self.assertEqual(codal_date(report), gregorian)
+        self.assertEqual(codal_datetime_text(report), "۱۴۰۴/۰۱/۰۱ ۱۲:۳۴:۵۶")
+
+        expected_epoch = datetime(
+            gregorian.year, gregorian.month, gregorian.day,
+            12, 34, 56, tzinfo=TEHRAN_TZ,
+        ).timestamp()
+        self.assertAlmostEqual(
+            codal_published_epoch(report),
+            expected_epoch,
+            places=3,
+        )
+
+    def test_years_old_jalali_codal_archive_is_never_queued(self):
+        old_report = {"PublishDateTime": "۱۳۹۸/۰۱/۰۱ ۱۰:۰۰:۰۰"}
+        old_epoch = codal_published_epoch(old_report)
+
+        self.assertIsNotNone(old_epoch)
+        self.assertLess(old_epoch, time.time() - 72 * 60 * 60)
+
+        self.db.upsert_user(user_id=15151, chat_id=15151)
+        self.db.add_symbol(user_id=15151, ins_code="ins-old-codal", symbol="نماد")
+        inserted, queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="old-jalali-archive-1398",
+            ins_code="ins-old-codal",
+            symbol="نماد",
+            title="آرشیو قدیمی کدال",
+            published_at="۱۳۹۸/۰۱/۰۱ ۱۰:۰۰:۰۰",
+            published_epoch=old_epoch,
+        )
+
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
 
 
 if __name__ == "__main__":
