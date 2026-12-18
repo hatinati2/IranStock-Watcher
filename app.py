@@ -1336,6 +1336,8 @@ def full_backup_apply_command() -> str:
     stage_config = FULL_BACKUP_RESTORE_DIR / "restore-user-bot.env"
     stage_environment = FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"
     staged = (stage_manager, stage_user_bot, stage_config, stage_environment)
+    if FULL_BACKUP_RESTORE_DIR.is_symlink() or not FULL_BACKUP_RESTORE_DIR.is_dir():
+        return ""
     if any(path.is_symlink() or not path.is_file() for path in staged):
         return ""
     commands = [
