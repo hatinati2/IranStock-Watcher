@@ -987,6 +987,8 @@ class UserMarketCollector:
                     error_type=type(exc).__name__,
                     http_status=getattr(getattr(exc, "response", None), "status_code", None),
                 )
+            if self.tsetmc_pause_seconds:
+                time.sleep(self.tsetmc_pause_seconds)
 
         global_summary = {
             "symbols": 0,
