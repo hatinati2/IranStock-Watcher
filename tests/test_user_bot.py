@@ -90,7 +90,11 @@ class FakeMarketSession:
         if "/Msg/GetMsgByInsCode/" in url:
             return FakeResponse({"msg": list(self.tsetmc_messages)})
         if "search.codal.ir" in url:
-            return FakeResponse({"Letters": list(self.codal_reports), "Total": str(len(self.codal_reports))})
+            params = kwargs.get("params", {})
+            page = int(params.get("PageNumber", 1))
+            start = (page - 1) * 20
+            reports = self.codal_reports[start:start + 20]
+            return FakeResponse({"Letters": list(reports), "Total": str(len(self.codal_reports))})
         raise AssertionError(f"Unexpected market-data URL: {url}")
 
 
@@ -597,6 +601,83 @@ class UserBotIsolationTests(unittest.TestCase):
         pending = self.db.get_pending_deliveries()
         self.assertEqual(pending[0]["title"], "گزارش جدید")
         self.assertTrue(pending[0]["url"].startswith("https://www.codal.ir/"))
+
+    def test_codal_collector_paginates_through_a_burst_until_seen_boundary(self):
+        self.db.upsert_user(user_id=78787, chat_id=78787)
+        self.db.add_symbol(user_id=78787, ins_code="ins-codal-pages", symbol="فولاد")
+        session = FakeMarketSession()
+        baseline_time = future_market_time(30)
+        baseline_reports = [
+            {
+                "TracingNo": f"codal-old-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش قبلی {index}",
+                "PublishDateTime": jalali_market_time(baseline_time),
+                "Url": f"/Reports/old-{index}",
+            }
+            for index in range(20)
+        ]
+        session.codal_reports = baseline_reports
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        baseline = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-pages", "symbol": "فولاد"}
+        )
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["pages_read"], 1)
+        self.assertEqual(baseline["deliveries_queued"], 0)
+
+        burst_time = future_market_time(45)
+        new_reports = [
+            {
+                "TracingNo": f"codal-new-{index}",
+                "Symbol": "فولاد",
+                "Title": f"گزارش تازه {index}",
+                "PublishDateTime": jalali_market_time(burst_time),
+                "Url": f"/Reports/new-{index}",
+            }
+            for index in range(25)
+        ]
+        session.codal_reports = new_reports + baseline_reports
+
+        result = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-pages", "symbol": "فولاد"}
+        )
+        self.assertEqual(result["pages_read"], 2)
+        self.assertFalse(result["pagination_truncated"])
+        self.assertEqual(result["new_reports"], 25)
+        self.assertEqual(result["deliveries_queued"], 25)
+        pending = self.db.get_pending_deliveries(limit=100)
+        self.assertEqual(len(pending), 25)
+        self.assertTrue(all(row["title"].startswith("گزارش تازه") for row in pending))
+
+    def test_codal_collector_stops_at_ten_page_safety_cap(self):
+        self.db.upsert_user(user_id=79797, chat_id=79797)
+        self.db.add_symbol(user_id=79797, ins_code="ins-codal-cap", symbol="فولاد")
+        session = FakeMarketSession()
+        report_time = future_market_time(45)
+        session.codal_reports = [
+            {
+                "TracingNo": f"codal-cap-{index}",
+                "Symbol": "فولاد",
+                "Title": f"اطلاعیه {index}",
+                "PublishDateTime": jalali_market_time(report_time),
+                "Url": f"/Reports/cap-{index}",
+            }
+            for index in range(205)
+        ]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0, codal_pause_seconds=1
+        )
+        result = collector.poll_codal_symbol(
+            {"ins_code": "ins-codal-cap", "symbol": "فولاد"}
+        )
+        self.assertTrue(result["baseline"])
+        self.assertEqual(result["pages_read"], 10)
+        self.assertTrue(result["pagination_truncated"])
+        self.assertEqual(result["deliveries_queued"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
 
     def test_event_published_before_symbol_subscription_is_never_queued(self):
         self.db.upsert_user(user_id=12121, chat_id=12121)
