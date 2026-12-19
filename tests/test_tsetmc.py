@@ -108,6 +108,24 @@ class TsetmcSearchTests(unittest.TestCase):
 
         self.assertEqual([item["ins_code"] for item in results], ["valid-code"])
 
+    def test_null_or_empty_last_date_is_deleted_when_field_is_present(self):
+        session = FakeSession(rows=[
+            {
+                "insCode": "null-date",
+                "lastDate": None,
+                "lVal18AFC": "نمادقدیمی۱",
+                "lVal30": "نماد قدیمی اول",
+            },
+            {
+                "insCode": "empty-date",
+                "lastDate": "",
+                "lVal18AFC": "نمادقدیمی۲",
+                "lVal30": "نماد قدیمی دوم",
+            },
+        ])
+
+        self.assertEqual(search_symbols("نماد", session=session), [])
+
     def test_missing_or_unparseable_last_date_fails_open(self):
         session = FakeSession(rows=[
             {
