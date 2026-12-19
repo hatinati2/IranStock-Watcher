@@ -101,7 +101,10 @@ class UserBotProxyTests(unittest.TestCase):
         self.assertEqual(len(updates), 2)
         self.assertIn("telegram_api_poll_completed", captured.output[0])
         self.assertIn("method=getUpdates", captured.output[0])
+        self.assertIn("offset=0", captured.output[0])
         self.assertIn("update_count=2", captured.output[0])
+        self.assertIn("first_update_id=1", captured.output[0])
+        self.assertIn("last_update_id=2", captured.output[0])
         self.assertIn("duration_ms=", captured.output[0])
         self.assertNotIn("TEST_TOKEN", captured.output[0])
 
