@@ -5,6 +5,7 @@ process never opens or changes the manager's existing watcher database.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -735,7 +736,14 @@ class UserBot:
         )
         market_thread.start()
         self._log("INFO", "worker_health", "market_worker_started", "ok")
-        offset = self.db.next_update_offset()
+        # Never mix offsets from different bots that may have shared this
+        # database in the past. Only a one-way SHA-256 fingerprint is persisted.
+        bot_key = hashlib.sha256(self.config.token.encode("utf-8")).hexdigest()
+        offset = self.db.next_update_offset(bot_key=bot_key)
+        self._log(
+            "INFO", "bot_updates", "poll_cursor_loaded", "ok",
+            details={"offset": offset},
+        )
         self._running = True
         try:
             while not stop_event.is_set():
@@ -745,7 +753,11 @@ class UserBot:
                         if not self.process_update(update):
                             stop_event.wait(3)
                             break
-                        offset = max(offset, int(update.get("update_id", 0)) + 1)
+                        update_id = update.get("update_id")
+                        if update_id is not None:
+                            update_id = int(update_id)
+                            offset = max(offset, update_id + 1)
+                            self.db.record_update_offset(bot_key, update_id)
                 except TelegramAPIError as exc:
                     self._log(
                         "ERROR",
