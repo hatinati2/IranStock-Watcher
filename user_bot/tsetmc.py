@@ -1,6 +1,7 @@
 """TSETMC instrument search isolated for the user bot."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 import urllib.parse
@@ -10,11 +11,26 @@ import requests
 API_ROOT = "https://cdn.tsetmc.com/api"
 SEARCH_CONNECT_TIMEOUT_SECONDS = 3
 SEARCH_READ_TIMEOUT_SECONDS = 5
+IDENTITY_CONNECT_TIMEOUT_SECONDS = 2
+IDENTITY_READ_TIMEOUT_SECONDS = 3
 SEARCH_CACHE_TTL_SECONDS = 90
 SEARCH_CACHE_MAX_ENTRIES = 256
+IDENTITY_CACHE_TTL_SECONDS = 6 * 60 * 60
+IDENTITY_CACHE_MAX_ENTRIES = 4096
+OLD_DELETED_COMPANY_CODE = "4"
 
 _SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
 _SEARCH_CACHE_LOCK = threading.Lock()
+# Maps TSETMC insCode to whether cComVal is the old/deleted category.
+_IDENTITY_CACHE: dict[str, tuple[float, bool]] = {}
+_IDENTITY_CACHE_LOCK = threading.Lock()
+
+_REQUEST_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+    "Accept": "application/json,text/plain,*/*",
+    "Referer": "https://tsetmc.ir/",
+    "Origin": "https://tsetmc.ir",
+}
 
 
 def _copy_results(results: list[dict]) -> list[dict]:
@@ -56,6 +72,71 @@ def _store_results(key: tuple[str, int], results: list[dict]) -> None:
         )
 
 
+def _cached_old_deleted_state(ins_code: str) -> bool | None:
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        cached = _IDENTITY_CACHE.get(ins_code)
+        if cached is None:
+            return None
+        expires_at, is_old_deleted = cached
+        if expires_at <= now:
+            _IDENTITY_CACHE.pop(ins_code, None)
+            return None
+        return is_old_deleted
+
+
+def _store_old_deleted_state(ins_code: str, is_old_deleted: bool) -> None:
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        expired = [
+            code
+            for code, (expires_at, _state) in _IDENTITY_CACHE.items()
+            if expires_at <= now
+        ]
+        for code in expired:
+            _IDENTITY_CACHE.pop(code, None)
+        if len(_IDENTITY_CACHE) >= IDENTITY_CACHE_MAX_ENTRIES:
+            oldest_code = min(
+                _IDENTITY_CACHE,
+                key=lambda code: _IDENTITY_CACHE[code][0],
+            )
+            _IDENTITY_CACHE.pop(oldest_code, None)
+        _IDENTITY_CACHE[ins_code] = (
+            now + IDENTITY_CACHE_TTL_SECONDS,
+            is_old_deleted,
+        )
+
+
+def _is_old_deleted_instrument(ins_code: str, *, client) -> bool | None:
+    """Return True only for TSETMC cComVal=4; None means status unknown."""
+    cached = _cached_old_deleted_state(ins_code)
+    if cached is not None:
+        return cached
+
+    try:
+        response = client.get(
+            f"{API_ROOT}/Instrument/GetInstrumentIdentity/{ins_code}",
+            timeout=(IDENTITY_CONNECT_TIMEOUT_SECONDS, IDENTITY_READ_TIMEOUT_SECONDS),
+            headers=_REQUEST_HEADERS,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        identity = payload.get("instrumentIdentity") if isinstance(payload, dict) else None
+        if not isinstance(identity, dict):
+            return None
+        company_code = identity.get("cComVal")
+        if company_code is None:
+            return None
+
+        is_old_deleted = str(company_code).strip() == OLD_DELETED_COMPANY_CODE
+        _store_old_deleted_state(ins_code, is_old_deleted)
+        return is_old_deleted
+    except Exception:
+        # Fail open: a temporary TSETMC identity failure must not hide a
+        # legitimate symbol. Only the exact cComVal=4 code is filtered.
+        return None
+
+
 def search_symbols(query: str, *, session=None, limit: int = 10) -> list[dict]:
     query = " ".join(str(query or "").split()).strip()
     if not 2 <= len(query) <= 40:
@@ -74,19 +155,14 @@ def search_symbols(query: str, *, session=None, limit: int = 10) -> list[dict]:
     response = client.get(
         f"{API_ROOT}/Instrument/GetInstrumentSearch/{encoded}",
         timeout=(SEARCH_CONNECT_TIMEOUT_SECONDS, SEARCH_READ_TIMEOUT_SECONDS),
-        headers={
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
-            "Accept": "application/json,text/plain,*/*",
-            "Referer": "https://tsetmc.ir/",
-            "Origin": "https://tsetmc.ir",
-        },
+        headers=_REQUEST_HEADERS,
     )
     response.raise_for_status()
     payload = response.json()
     if not isinstance(payload, dict):
         raise RuntimeError("پاسخ جست‌وجوی نماد از TSETMC معتبر نیست.")
     rows = payload.get("instrumentSearch", [])
-    results = []
+    candidates = []
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict):
             continue
@@ -94,14 +170,35 @@ def search_symbols(query: str, *, session=None, limit: int = 10) -> list[dict]:
         symbol = str(row.get("lVal18AFC") or "").strip()
         if not ins_code or not symbol or len(ins_code) > 48:
             continue
-        results.append({
+        candidates.append({
             "ins_code": ins_code,
             "symbol": symbol[:64],
             "name": str(row.get("lVal30") or "")[:256],
             "flow": str(row.get("flowTitle") or "")[:128],
         })
-        if len(results) >= safe_limit:
+        if len(candidates) >= safe_limit:
             break
+
+    if session is None and len(candidates) > 1:
+        # The public requests module creates an independent request per call;
+        # parallel identity lookups keep the added latency bounded.
+        with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as executor:
+            states = list(executor.map(
+                lambda item: _is_old_deleted_instrument(item["ins_code"], client=client),
+                candidates,
+            ))
+    else:
+        states = [
+            _is_old_deleted_instrument(item["ins_code"], client=client)
+            for item in candidates
+        ]
+
+    # Unknown status is deliberately retained. Only an authoritative cComVal=4
+    # response removes a result from the list.
+    results = [
+        item for item, is_old_deleted in zip(candidates, states)
+        if is_old_deleted is not True
+    ]
 
     if session is None:
         _store_results(cache_key, results)
