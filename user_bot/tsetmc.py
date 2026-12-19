@@ -11,8 +11,8 @@ import requests
 API_ROOT = "https://cdn.tsetmc.com/api"
 SEARCH_CONNECT_TIMEOUT_SECONDS = 3
 SEARCH_READ_TIMEOUT_SECONDS = 5
-IDENTITY_CONNECT_TIMEOUT_SECONDS = 2
-IDENTITY_READ_TIMEOUT_SECONDS = 3
+STATUS_CONNECT_TIMEOUT_SECONDS = 2
+STATUS_READ_TIMEOUT_SECONDS = 3
 SEARCH_CACHE_TTL_SECONDS = 90
 SEARCH_CACHE_MAX_ENTRIES = 256
 IDENTITY_CACHE_TTL_SECONDS = 6 * 60 * 60
@@ -107,34 +107,71 @@ def _store_old_deleted_state(ins_code: str, is_old_deleted: bool) -> None:
         )
 
 
-def _is_old_deleted_instrument(ins_code: str, *, client) -> bool | None:
+def _extract_company_code(payload: object) -> str | None:
+    """Read cComVal from the documented TSETMC response envelopes."""
+    if not isinstance(payload, dict):
+        return None
+
+    for envelope in ("instrumentInfo", "instrumentIdentity"):
+        value = payload.get(envelope)
+        if not isinstance(value, dict):
+            continue
+        nodes = [value]
+        nested_instrument = value.get("instrument")
+        if isinstance(nested_instrument, dict):
+            nodes.append(nested_instrument)
+        for node in nodes:
+            company_code = node.get("cComVal")
+            if company_code is not None and str(company_code).strip():
+                return str(company_code).strip()
+    return None
+
+
+def _is_old_deleted_instrument(
+    ins_code: str,
+    *,
+    client,
+    search_company_code: object = None,
+) -> bool | None:
     """Return True only for TSETMC cComVal=4; None means status unknown."""
+    if search_company_code is not None and str(search_company_code).strip():
+        is_old_deleted = str(search_company_code).strip() == OLD_DELETED_COMPANY_CODE
+        _store_old_deleted_state(ins_code, is_old_deleted)
+        return is_old_deleted
+
     cached = _cached_old_deleted_state(ins_code)
     if cached is not None:
         return cached
 
-    try:
-        response = client.get(
-            f"{API_ROOT}/Instrument/GetInstrumentIdentity/{ins_code}",
-            timeout=(IDENTITY_CONNECT_TIMEOUT_SECONDS, IDENTITY_READ_TIMEOUT_SECONDS),
-            headers=_REQUEST_HEADERS,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        identity = payload.get("instrumentIdentity") if isinstance(payload, dict) else None
-        if not isinstance(identity, dict):
-            return None
-        company_code = identity.get("cComVal")
-        if company_code is None:
-            return None
+    # GetInstrumentInfo is the full instrument record and is the preferred
+    # source for cComVal. GetInstrumentIdentity is a fallback: TSETMC may
+    # return an incomplete/empty identity object for legacy instruments.
+    endpoints = (
+        "GetInstrumentInfo",
+        "GetInstrumentIdentity",
+    )
+    for endpoint in endpoints:
+        try:
+            response = client.get(
+                f"{API_ROOT}/Instrument/{endpoint}/{ins_code}",
+                timeout=(STATUS_CONNECT_TIMEOUT_SECONDS, STATUS_READ_TIMEOUT_SECONDS),
+                headers=_REQUEST_HEADERS,
+            )
+            response.raise_for_status()
+            company_code = _extract_company_code(response.json())
+            if company_code is None:
+                continue
 
-        is_old_deleted = str(company_code).strip() == OLD_DELETED_COMPANY_CODE
-        _store_old_deleted_state(ins_code, is_old_deleted)
-        return is_old_deleted
-    except Exception:
-        # Fail open: a temporary TSETMC identity failure must not hide a
-        # legitimate symbol. Only the exact cComVal=4 code is filtered.
-        return None
+            is_old_deleted = company_code == OLD_DELETED_COMPANY_CODE
+            _store_old_deleted_state(ins_code, is_old_deleted)
+            return is_old_deleted
+        except Exception:
+            # Try the other documented source before falling back to unknown.
+            continue
+
+    # Do not hide a symbol on a transport/API error. Only cComVal=4 is enough
+    # evidence to exclude it from search results.
+    return None
 
 
 def search_symbols(query: str, *, session=None, limit: int = 10) -> list[dict]:
@@ -175,30 +212,39 @@ def search_symbols(query: str, *, session=None, limit: int = 10) -> list[dict]:
             "symbol": symbol[:64],
             "name": str(row.get("lVal30") or "")[:256],
             "flow": str(row.get("flowTitle") or "")[:128],
+            "_search_company_code": row.get("cComVal"),
         })
         if len(candidates) >= safe_limit:
             break
 
     if session is None and len(candidates) > 1:
-        # The public requests module creates an independent request per call;
-        # parallel identity lookups keep the added latency bounded.
+        # Parallel bounded lookups keep added latency controlled. Status is
+        # cached by insCode, so the same instrument is not re-queried for 6h.
         with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as executor:
             states = list(executor.map(
-                lambda item: _is_old_deleted_instrument(item["ins_code"], client=client),
+                lambda item: _is_old_deleted_instrument(
+                    item["ins_code"],
+                    client=client,
+                    search_company_code=item["_search_company_code"],
+                ),
                 candidates,
             ))
     else:
         states = [
-            _is_old_deleted_instrument(item["ins_code"], client=client)
+            _is_old_deleted_instrument(
+                item["ins_code"],
+                client=client,
+                search_company_code=item["_search_company_code"],
+            )
             for item in candidates
         ]
 
-    # Unknown status is deliberately retained. Only an authoritative cComVal=4
-    # response removes a result from the list.
-    results = [
-        item for item, is_old_deleted in zip(candidates, states)
-        if is_old_deleted is not True
-    ]
+    results = []
+    for item, is_old_deleted in zip(candidates, states):
+        if is_old_deleted is True:
+            continue
+        # Keep the private lookup field out of the Telegram/database payload.
+        results.append({key: value for key, value in item.items() if not key.startswith("_")})
 
     if session is None:
         _store_results(cache_key, results)
