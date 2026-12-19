@@ -70,15 +70,15 @@ def _is_old_deleted_search_row(row: dict) -> bool:
     classification and can be 5 or 7 for instruments whose website page
     shows the deleted-instrument label.
     """
-    raw_last_date = row.get("lastDate")
-    if raw_last_date is None:
-        # Fail open when TSETMC omits the field; do not hide a valid listing
-        # merely because the response is incomplete.
+    if "lastDate" not in row:
+        # Fail open only when the API schema omits the field altogether.
         return False
 
-    text = str(raw_last_date).strip()
+    raw_last_date = row.get("lastDate")
+    text = str(raw_last_date or "").strip()
     if not text:
-        return False
+        # TSETMC's search data parser treats an empty lastDate as zero too.
+        return True
 
     try:
         return int(text) == 0
