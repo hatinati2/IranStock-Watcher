@@ -231,6 +231,18 @@ class UserBot:
             return None
 
     def check_membership(self, user_id: int, chat_id: int, correlation_id: str = "") -> bool:
+        # A recently verified member should not incur another Telegram round
+        # trip when they tap the membership button repeatedly.
+        if self._has_access(user_id):
+            self._log(
+                "INFO",
+                "membership",
+                "membership_check_reused_cache",
+                "member",
+                user_id=user_id,
+                correlation_id=correlation_id,
+            )
+            return True
         return self.refresh_membership(user_id, chat_id, correlation_id) is True
 
     @staticmethod
