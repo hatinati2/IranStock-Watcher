@@ -87,21 +87,30 @@ class TelegramBotAPI:
                 )
             result = body.get("result")
         except Exception as exc:
-            # Long polling is intentionally excluded: its normal 25-second
-            # wait would otherwise flood the journal. Never log URLs or payloads.
-            if method != "getUpdates":
-                LOGGER.warning(
-                    "telegram_api_call_failed method=%s error_type=%s duration_ms=%s",
-                    method,
-                    type(exc).__name__,
-                    round((time.monotonic() - started_at) * 1000),
-                )
+            # Include long-poll failures: repeated reconnects can delay callback
+            # handling even when ordinary Bot API calls are fast.
+            event_name = "telegram_api_poll_failed" if method == "getUpdates" else "telegram_api_call_failed"
+            LOGGER.warning(
+                "%s method=%s error_type=%s duration_ms=%s",
+                event_name,
+                method,
+                type(exc).__name__,
+                round((time.monotonic() - started_at) * 1000),
+            )
             raise
-        if method != "getUpdates":
+        duration_ms = round((time.monotonic() - started_at) * 1000)
+        if method == "getUpdates":
+            update_count = len(result) if isinstance(result, list) else -1
+            LOGGER.info(
+                "telegram_api_poll_completed method=getUpdates duration_ms=%s update_count=%s",
+                duration_ms,
+                update_count,
+            )
+        else:
             LOGGER.info(
                 "telegram_api_call_completed method=%s duration_ms=%s",
                 method,
-                round((time.monotonic() - started_at) * 1000),
+                duration_ms,
             )
         return result
 
