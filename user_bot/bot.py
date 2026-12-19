@@ -177,6 +177,7 @@ class UserBot:
         )
 
     def refresh_membership(self, user_id: int, chat_id: int, correlation_id: str = "") -> bool | None:
+        started_at = time.monotonic()
         try:
             member = self.api.get_chat_member(self.config.required_channel, user_id)
             if not isinstance(member, dict):
@@ -198,7 +199,10 @@ class UserBot:
                 "member" if is_member else "not_member",
                 user_id=user_id,
                 correlation_id=correlation_id,
-                details={"status": status},
+                details={
+                    "status": status,
+                    "duration_ms": round((time.monotonic() - started_at) * 1000),
+                },
             )
             return is_member
         except Exception as exc:
@@ -221,6 +225,7 @@ class UserBot:
                 details={
                     **self._telegram_error_details(exc),
                     "error_type": type(exc).__name__,
+                    "duration_ms": round((time.monotonic() - started_at) * 1000),
                 },
             )
             return None
@@ -495,6 +500,7 @@ class UserBot:
         self._log("INFO", "symbol_search", "search_prompt_shown", "ok", user_id=user_id)
 
     def _search_and_send_results(self, user_id: int, chat_id: int, query: str, correlation_id: str):
+        started_at = time.monotonic()
         query = " ".join(query.split()).strip()
         self.db.clear_user_state(user_id, "pending_action")
         if not 2 <= len(query) <= 40:
@@ -512,7 +518,10 @@ class UserBot:
             self._log(
                 "ERROR", "symbol_search", "symbol_search_failed", "error",
                 user_id=user_id, correlation_id=correlation_id,
-                details={"error_type": type(exc).__name__},
+                details={
+                    "error_type": type(exc).__name__,
+                    "duration_ms": round((time.monotonic() - started_at) * 1000),
+                },
             )
             self.api.send_message(chat_id, "جست‌وجوی نماد در حال حاضر با خطا روبه‌رو شد. کمی بعد دوباره تلاش کن.")
             self._send_main_menu(chat_id)
@@ -522,7 +531,11 @@ class UserBot:
             "INFO", "symbol_search", "symbol_search_completed",
             "results_found" if results else "no_results",
             user_id=user_id, correlation_id=correlation_id,
-            details={"query_length": len(query), "result_count": len(results)},
+            details={
+                "query_length": len(query),
+                "result_count": len(results),
+                "duration_ms": round((time.monotonic() - started_at) * 1000),
+            },
         )
         if not results:
             self.api.send_message(chat_id, "نمادی مطابق جست‌وجو پیدا نشد.")
@@ -601,7 +614,12 @@ class UserBot:
         data = str(callback.get("data") or "")
         if callback_id:
             try:
-                self.api.answer_callback_query(callback_id)
+                callback_hint = (
+                    "در حال بررسی عضویت..."
+                    if data == "membership:check"
+                    else "در حال پردازش..."
+                )
+                self.api.answer_callback_query(callback_id, text=callback_hint)
             except Exception as exc:
                 self._log(
                     "WARNING", "bot_updates", "callback_answer_failed", "ignored",
