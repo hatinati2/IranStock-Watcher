@@ -101,10 +101,23 @@ class TelegramBotAPI:
         duration_ms = round((time.monotonic() - started_at) * 1000)
         if method == "getUpdates":
             update_count = len(result) if isinstance(result, list) else -1
+            update_ids = [
+                item.get("update_id")
+                for item in (result if isinstance(result, list) else [])
+                if isinstance(item, dict) and isinstance(item.get("update_id"), int)
+            ]
+            request_offset = (payload or {}).get("offset")
+            first_update_id = min(update_ids) if update_ids else None
+            last_update_id = max(update_ids) if update_ids else None
+            # IDs and offset are safe diagnostics; never log update contents or user data.
             LOGGER.info(
-                "telegram_api_poll_completed method=getUpdates duration_ms=%s update_count=%s",
+                "telegram_api_poll_completed method=getUpdates duration_ms=%s "
+                "offset=%s update_count=%s first_update_id=%s last_update_id=%s",
                 duration_ms,
+                request_offset,
                 update_count,
+                first_update_id,
+                last_update_id,
             )
         else:
             LOGGER.info(
