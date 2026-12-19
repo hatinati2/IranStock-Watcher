@@ -748,6 +748,10 @@ class UserBot:
         try:
             while not stop_event.is_set():
                 try:
+                    # Re-read the token-scoped cursor each cycle so a cursor
+                    # older than Telegram's one-week ID-reset window is cleared
+                    # even when this process has stayed running continuously.
+                    offset = self.db.next_update_offset(bot_key=bot_key)
                     updates = self.api.get_updates(offset=offset, timeout=POLL_TIMEOUT_SECONDS) or []
                     for update in updates:
                         if not self.process_update(update):
