@@ -66,7 +66,7 @@ class UserBotProxyTests(unittest.TestCase):
 
         self.assertEqual(
             [call[1]["timeout"] for call in session.calls],
-            [(4, 8), (4, 8), (4, 8), (10, 35)],
+            [(3, 6), (3, 6), (3, 6), (10, 35)],
         )
 
     def test_proxy_parser_supports_common_shared_proxy_types(self):
