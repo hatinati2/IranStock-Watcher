@@ -1,22 +1,79 @@
 """TSETMC instrument search isolated for the user bot."""
 from __future__ import annotations
 
+import threading
+import time
 import urllib.parse
 
 import requests
 
 API_ROOT = "https://cdn.tsetmc.com/api"
+SEARCH_CONNECT_TIMEOUT_SECONDS = 4
+SEARCH_READ_TIMEOUT_SECONDS = 7
+SEARCH_CACHE_TTL_SECONDS = 90
+SEARCH_CACHE_MAX_ENTRIES = 256
+
+_SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
+_SEARCH_CACHE_LOCK = threading.Lock()
+
+
+def _copy_results(results: list[dict]) -> list[dict]:
+    return [dict(item) for item in results]
+
+
+def _cached_results(key: tuple[str, int]) -> list[dict] | None:
+    now = time.monotonic()
+    with _SEARCH_CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(key)
+        if cached is None:
+            return None
+        expires_at, results = cached
+        if expires_at <= now:
+            _SEARCH_CACHE.pop(key, None)
+            return None
+        return _copy_results(results)
+
+
+def _store_results(key: tuple[str, int], results: list[dict]) -> None:
+    now = time.monotonic()
+    with _SEARCH_CACHE_LOCK:
+        expired = [
+            cache_key
+            for cache_key, (expires_at, _items) in _SEARCH_CACHE.items()
+            if expires_at <= now
+        ]
+        for cache_key in expired:
+            _SEARCH_CACHE.pop(cache_key, None)
+        if len(_SEARCH_CACHE) >= SEARCH_CACHE_MAX_ENTRIES:
+            oldest_key = min(
+                _SEARCH_CACHE,
+                key=lambda cache_key: _SEARCH_CACHE[cache_key][0],
+            )
+            _SEARCH_CACHE.pop(oldest_key, None)
+        _SEARCH_CACHE[key] = (
+            now + SEARCH_CACHE_TTL_SECONDS,
+            _copy_results(results),
+        )
 
 
 def search_symbols(query: str, *, session=None, limit: int = 10) -> list[dict]:
     query = " ".join(str(query or "").split()).strip()
     if not 2 <= len(query) <= 40:
         raise ValueError("عبارت جست‌وجو باید بین ۲ تا ۴۰ نویسه باشد.")
+    safe_limit = max(1, min(int(limit), 10))
+    # Cache only real network calls. Tests and callers injecting a session
+    # retain deterministic, isolated behaviour.
+    cache_key = (query.casefold(), safe_limit)
+    if session is None:
+        cached = _cached_results(cache_key)
+        if cached is not None:
+            return cached
+
     client = session or requests
     encoded = urllib.parse.quote(query, safe="")
     response = client.get(
         f"{API_ROOT}/Instrument/GetInstrumentSearch/{encoded}",
-        timeout=20,
+        timeout=(SEARCH_CONNECT_TIMEOUT_SECONDS, SEARCH_READ_TIMEOUT_SECONDS),
         headers={
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
             "Accept": "application/json,text/plain,*/*",
@@ -43,6 +100,9 @@ def search_symbols(query: str, *, session=None, limit: int = 10) -> list[dict]:
             "name": str(row.get("lVal30") or "")[:256],
             "flow": str(row.get("flowTitle") or "")[:128],
         })
-        if len(results) >= max(1, min(int(limit), 10)):
+        if len(results) >= safe_limit:
             break
+
+    if session is None:
+        _store_results(cache_key, results)
     return results
