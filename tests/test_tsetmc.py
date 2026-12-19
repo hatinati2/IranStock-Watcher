@@ -2,12 +2,8 @@ import unittest
 from unittest.mock import patch
 
 from user_bot.tsetmc import (
-    IDENTITY_CACHE_TTL_SECONDS,
     SEARCH_CONNECT_TIMEOUT_SECONDS,
     SEARCH_READ_TIMEOUT_SECONDS,
-    STATUS_CONNECT_TIMEOUT_SECONDS,
-    STATUS_READ_TIMEOUT_SECONDS,
-    _IDENTITY_CACHE,
     _SEARCH_CACHE,
     search_symbols,
 )
@@ -25,60 +21,26 @@ class FakeResponse:
 
 
 class FakeSession:
-    def __init__(
-        self,
-        rows=None,
-        info_codes=None,
-        identity_codes=None,
-        empty_info=None,
-        empty_identity=None,
-        status_errors=None,
-    ):
+    def __init__(self, rows=None):
         self.rows = rows if rows is not None else [{
             "insCode": "123456789",
+            "lastDate": 20261219,
             "lVal18AFC": "فولاد",
             "lVal30": "فولاد مبارکه",
             "flowTitle": "بورس",
         }]
-        self.info_codes = info_codes or {}
-        self.identity_codes = identity_codes or {}
-        self.empty_info = set(empty_info or [])
-        self.empty_identity = set(empty_identity or [])
-        self.status_errors = set(status_errors or [])
         self.calls = []
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
         if "/Instrument/GetInstrumentSearch/" in url:
             return FakeResponse({"instrumentSearch": self.rows})
-
-        if "/Instrument/GetInstrumentInfo/" in url:
-            ins_code = url.rsplit("/", 1)[-1]
-            if ins_code in self.status_errors:
-                raise RuntimeError("temporary info lookup failure")
-            if ins_code in self.empty_info:
-                return FakeResponse({"instrumentInfo": {}})
-            return FakeResponse({
-                "instrumentInfo": {"cComVal": self.info_codes.get(ins_code, "1")}
-            })
-
-        if "/Instrument/GetInstrumentIdentity/" in url:
-            ins_code = url.rsplit("/", 1)[-1]
-            if ins_code in self.status_errors:
-                raise RuntimeError("temporary identity lookup failure")
-            if ins_code in self.empty_identity:
-                return FakeResponse({"instrumentIdentity": {} })
-            return FakeResponse({
-                "instrumentIdentity": {"cComVal": self.identity_codes.get(ins_code, "1")}
-            })
-
         raise AssertionError(f"Unexpected TSETMC URL: {url}")
 
 
 class TsetmcSearchTests(unittest.TestCase):
     def setUp(self):
         _SEARCH_CACHE.clear()
-        _IDENTITY_CACHE.clear()
 
     def test_search_uses_bounded_connect_and_read_timeouts(self):
         session = FakeSession()
@@ -92,121 +54,112 @@ class TsetmcSearchTests(unittest.TestCase):
             (SEARCH_CONNECT_TIMEOUT_SECONDS, SEARCH_READ_TIMEOUT_SECONDS),
         )
         self.assertEqual(session.calls[0][1]["timeout"], (3, 5))
-        info_calls = [
-            call for call in session.calls
-            if "/Instrument/GetInstrumentInfo/" in call[0]
-        ]
-        self.assertEqual(len(info_calls), 1)
-        self.assertEqual(
-            info_calls[0][1]["timeout"],
-            (STATUS_CONNECT_TIMEOUT_SECONDS, STATUS_READ_TIMEOUT_SECONDS),
-        )
-
-    def test_search_filters_old_deleted_category_from_instrument_info(self):
-        rows = [
-            {
-                "insCode": "old-code",
-                "lVal18AFC": "نمادقدیمی",
-                "lVal30": "نام نماد قدیمی",
-                "flowTitle": "بورس",
-            },
-            {
-                "insCode": "active-code",
-                "lVal18AFC": "نمادفعال",
-                "lVal30": "شرکت فعال",
-                "flowTitle": "بورس",
-            },
-        ]
-        session = FakeSession(
-            rows=rows,
-            info_codes={"old-code": "4", "active-code": "1"},
-        )
-
-        results = search_symbols("نماد", session=session)
-
-        self.assertEqual([item["ins_code"] for item in results], ["active-code"])
-
-    def test_search_row_company_code_is_used_without_extra_lookup(self):
-        session = FakeSession(rows=[{
-            "insCode": "old-code",
-            "lVal18AFC": "نمادقدیمی",
-            "lVal30": "نام نماد قدیمی",
-            "flowTitle": "بورس",
-            "cComVal": "4",
-        }])
-
-        self.assertEqual(search_symbols("نماد", session=session), [])
         self.assertEqual(len(session.calls), 1)
 
-    def test_empty_instrument_info_falls_back_to_identity(self):
-        session = FakeSession(
-            rows=[{
-                "insCode": "old-code",
-                "lVal18AFC": "نمادقدیمی",
-                "lVal30": "نام نماد قدیمی",
-                "flowTitle": "بورس",
-            }],
-            empty_info={"old-code"},
-            identity_codes={"old-code": "4"},
-        )
+    def test_search_filters_deleted_rows_using_last_date_not_market_code(self):
+        session = FakeSession(rows=[
+            {
+                "insCode": "22276798221643766",
+                "lastDate": 0,
+                "lVal18AFC": "تفارس",
+                "lVal30": "تامين سرمايه خليج فارس",
+                "flowTitle": "بازار پایه فرابورس",
+                "cComVal": "7",
+            },
+            {
+                "insCode": "50022794283500020",
+                "lastDate": "0",
+                "lVal18AFC": "تفارس-پذيره",
+                "lVal30": "تامين سرمايه خليج فارس-پذيره",
+                "flowTitle": "بازار فرابورس",
+                "cComVal": "5",
+            },
+            {
+                "insCode": "31400839654504249",
+                "lastDate": 20261219,
+                "lVal18AFC": "تفارس",
+                "lVal30": "تامين سرمايه خليج فارس",
+                "flowTitle": "بازار فرابورس",
+                "cComVal": "3",
+            },
+        ])
 
-        self.assertEqual(search_symbols("نماد", session=session), [])
+        results = search_symbols("تفارس", session=session)
+
         self.assertEqual(
-            sum("/Instrument/GetInstrumentIdentity/" in url for url, _ in session.calls),
-            1,
+            [item["ins_code"] for item in results],
+            ["31400839654504249"],
         )
+        self.assertEqual(results[0]["symbol"], "تفارس")
 
-    def test_empty_both_sources_keeps_candidate_visible(self):
-        session = FakeSession(
-            rows=[{
-                "insCode": "possibly-old",
+    def test_market_classification_code_does_not_override_last_date(self):
+        session = FakeSession(rows=[
+            {
+                "insCode": "valid-code",
+                "lastDate": 20261219,
                 "lVal18AFC": "نماد",
                 "lVal30": "نام نماد",
                 "flowTitle": "بورس",
-            }],
-            empty_info={"possibly-old"},
-            empty_identity={"possibly-old"},
-        )
+                "cComVal": "4",
+            },
+        ])
 
         results = search_symbols("نماد", session=session)
 
-        self.assertEqual([item["ins_code"] for item in results], ["possibly-old"])
+        self.assertEqual([item["ins_code"] for item in results], ["valid-code"])
 
-    def test_status_errors_keep_candidate_visible(self):
-        session = FakeSession(
-            rows=[{
-                "insCode": "possibly-old",
-                "lVal18AFC": "نماد",
-                "lVal30": "نام نماد",
+    def test_missing_or_unparseable_last_date_fails_open(self):
+        session = FakeSession(rows=[
+            {
+                "insCode": "missing-date",
+                "lVal18AFC": "نماداول",
+                "lVal30": "نام نماد اول",
                 "flowTitle": "بورس",
-            }],
-            status_errors={"possibly-old"},
-        )
+            },
+            {
+                "insCode": "invalid-date",
+                "lastDate": "unknown",
+                "lVal18AFC": "نماددوم",
+                "lVal30": "نام نماد دوم",
+                "flowTitle": "بورس",
+            },
+        ])
 
         results = search_symbols("نماد", session=session)
 
-        self.assertEqual([item["ins_code"] for item in results], ["possibly-old"])
+        self.assertEqual(
+            [item["ins_code"] for item in results],
+            ["missing-date", "invalid-date"],
+        )
 
-    def test_cached_identity_state_is_reused(self):
-        session = FakeSession(
-            rows=[{
+    def test_filters_old_rows_before_applying_result_limit(self):
+        session = FakeSession(rows=[
+            {
                 "insCode": "old-code",
+                "lastDate": 0,
                 "lVal18AFC": "نمادقدیمی",
-                "lVal30": "نام نماد",
-                "flowTitle": "بورس",
-            }],
-            info_codes={"old-code": "4"},
+                "lVal30": "نماد قدیمی",
+            },
+            {
+                "insCode": "active-one",
+                "lastDate": 20261219,
+                "lVal18AFC": "نمادفعال۱",
+                "lVal30": "نماد فعال اول",
+            },
+            {
+                "insCode": "active-two",
+                "lastDate": 20261219,
+                "lVal18AFC": "نمادفعال۲",
+                "lVal30": "نماد فعال دوم",
+            },
+        ])
+
+        results = search_symbols("نماد", session=session, limit=2)
+
+        self.assertEqual(
+            [item["ins_code"] for item in results],
+            ["active-one", "active-two"],
         )
-        self.assertEqual(search_symbols("نماد", session=session), [])
-
-        search_symbols("نماد دیگر", session=session)
-        info_calls = [
-            call for call in session.calls
-            if "/Instrument/GetInstrumentInfo/" in call[0]
-        ]
-        self.assertEqual(len(info_calls), 1)
-        self.assertGreaterEqual(IDENTITY_CACHE_TTL_SECONDS, 1)
-
 
     def test_default_network_search_caches_filtered_results_briefly(self):
         query = "نماد آزمایشی کش"
@@ -215,23 +168,31 @@ class TsetmcSearchTests(unittest.TestCase):
 
         def fake_get(url, **kwargs):
             if "/Instrument/GetInstrumentSearch/" in url:
-                return FakeResponse({"instrumentSearch": [{
-                    "insCode": "cache-code",
-                    "lVal18AFC": "نماد",
-                    "lVal30": "نام نماد",
-                    "flowTitle": "بورس",
-                }]})
-            if "/Instrument/GetInstrumentInfo/" in url:
-                return FakeResponse({"instrumentInfo": {"cComVal": "1"}})
+                return FakeResponse({"instrumentSearch": [
+                    {
+                        "insCode": "old-code",
+                        "lastDate": 0,
+                        "lVal18AFC": "نمادقدیمی",
+                        "lVal30": "نماد قدیمی",
+                    },
+                    {
+                        "insCode": "cache-code",
+                        "lastDate": 20261219,
+                        "lVal18AFC": "نماد",
+                        "lVal30": "نام نماد",
+                        "flowTitle": "بورس",
+                    },
+                ]})
             raise AssertionError(f"Unexpected TSETMC URL: {url}")
 
         with patch("user_bot.tsetmc.requests.get", side_effect=fake_get) as get:
             first = search_symbols(query)
             second = search_symbols(query)
 
-        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_count, 1)
         self.assertEqual(first, second)
         self.assertIsNot(first, second)
+        self.assertEqual([item["ins_code"] for item in first], ["cache-code"])
         self.assertEqual(first[0]["symbol"], "نماد")
 
 
