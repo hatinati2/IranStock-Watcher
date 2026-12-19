@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -380,37 +381,36 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertFalse(self.db.record_update(100))
         self.assertEqual(self.db.next_update_offset(), 101)
 
-    def test_poll_offset_is_scoped_to_bot_token_not_legacy_global_max(self):
-        # Simulate a database that contains processed updates from two bot
-        # token epochs, where the old token has a numerically larger update ID.
+    def test_live_poller_starts_from_telegram_queue_not_legacy_global_max(self):
+        # Historical rows from another bot-token epoch must never become the
+        # startup getUpdates offset for the currently configured bot.
         self.db.record_update(968179925)
-        self.db.record_update(718387302)
+        self.db.record_update(718387167)
 
+        stop_event = threading.Event()
+
+        class PollingAPI(FakeTelegramAPI):
+            def __init__(self):
+                super().__init__()
+                self.offsets = []
+
+            def get_updates(self, *, offset, timeout=25):
+                self.offsets.append(offset)
+                if len(self.offsets) == 1:
+                    # This update was already handled in a previous process.
+                    return [{"update_id": 718387167}]
+                stop_event.set()
+                return []
+
+        api = PollingAPI()
+        bot = UserBot(self.config, self.db, api)
+        bot._market_worker_loop = lambda event: event.wait(1)
+
+        with self.assertLogs("iranstock_user_bot", level="INFO"):
+            bot.run(stop_event)
+
+        self.assertEqual(api.offsets, [0, 718387168])
         self.assertEqual(self.db.next_update_offset(), 968179926)
-        self.assertEqual(self.db.next_update_offset(bot_key="active-token-fingerprint"), 0)
-
-        self.db.record_update_offset("active-token-fingerprint", 718387167)
-        self.assertEqual(
-            self.db.next_update_offset(bot_key="active-token-fingerprint"),
-            718387168,
-        )
-        self.assertEqual(self.db.next_update_offset(bot_key="another-token"), 0)
-
-    def test_token_scoped_poll_offset_resets_after_week_without_updates(self):
-        self.db.record_update_offset("inactive-token", 968179925)
-        with self.db.connect() as con:
-            con.execute(
-                "UPDATE user_bot_poll_offsets SET updated_at=? WHERE bot_key=?",
-                ("2000-01-01T00:00:00+00:00", "inactive-token"),
-            )
-
-        self.assertEqual(self.db.next_update_offset(bot_key="inactive-token"), 0)
-        with self.db.connect() as con:
-            row = con.execute(
-                "SELECT 1 FROM user_bot_poll_offsets WHERE bot_key=?",
-                ("inactive-token",),
-            ).fetchone()
-        self.assertIsNone(row)
 
     def test_duplicate_start_update_is_not_processed_twice(self):
         update = {
