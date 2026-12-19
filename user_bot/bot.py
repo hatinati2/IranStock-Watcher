@@ -401,6 +401,38 @@ class UserBot:
             if isinstance(callback, dict):
                 self._handle_callback(callback, correlation_id)
         except Exception as exc:
+            # Permanent Telegram client errors must not pin the long-polling
+            # offset. One user who blocked the bot (403), or one malformed
+            # request (400), would otherwise be retried forever and prevent
+            # every later user's update from being processed.
+            if isinstance(exc, TelegramAPIError) and exc.error_code in {400, 403}:
+                sender = {}
+                failed_message = update.get("message")
+                if isinstance(failed_message, dict):
+                    sender = failed_message.get("from") or {}
+                failed_callback = update.get("callback_query")
+                if isinstance(failed_callback, dict) and not sender:
+                    sender = failed_callback.get("from") or {}
+                failed_user_id = sender.get("id")
+
+                # Acknowledge this specific update in the local offset store;
+                # a later /start from the same user gets a new update_id.
+                self.db.record_update(update_id)
+                self._log(
+                    "WARNING",
+                    "bot_updates",
+                    "update_skipped_permanent_telegram_error",
+                    "skipped",
+                    user_id=failed_user_id,
+                    correlation_id=correlation_id,
+                    details={
+                        **self._telegram_error_details(exc),
+                        "error_type": type(exc).__name__,
+                        "permanent": True,
+                    },
+                )
+                return True
+
             self._log(
                 "ERROR",
                 "bot_updates",
