@@ -135,15 +135,6 @@ class UserBotDatabase:
                     processed_at TEXT NOT NULL
                 );
 
-                -- A polling cursor belongs to one bot token identity, not to the
-                -- shared legacy update history. The key stored here is a SHA-256
-                -- fingerprint; the token itself is never persisted.
-                CREATE TABLE IF NOT EXISTS user_bot_poll_offsets (
-                    bot_key TEXT PRIMARY KEY,
-                    last_update_id INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
                 CREATE TABLE IF NOT EXISTS user_bot_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -692,52 +683,10 @@ class UserBotDatabase:
             )
         return result.rowcount == 1
 
-    def next_update_offset(self, bot_key: str | None = None) -> int:
-        """Return the next polling offset, scoped to a bot-token fingerprint.
-
-        The legacy no-argument behavior is retained for compatibility with older
-        callers and tests. The live bot always supplies bot_key, so records left
-        by another bot token cannot move its cursor forward.
-        """
-        if not bot_key:
-            with self.connect() as con:
-                row = con.execute(
-                    "SELECT MAX(update_id) AS max_id FROM user_bot_updates"
-                ).fetchone()
-            return int(row["max_id"] or 0) + 1
-
+    def next_update_offset(self) -> int:
+        """Legacy helper; the live poller no longer persists Telegram offsets."""
         with self.connect() as con:
             row = con.execute(
-                "SELECT last_update_id,updated_at FROM user_bot_poll_offsets WHERE bot_key=?",
-                (str(bot_key),),
+                "SELECT MAX(update_id) AS max_id FROM user_bot_updates"
             ).fetchone()
-            if row is None:
-                # A new token starts from Telegram's earliest unconfirmed update.
-                # Previously processed updates are harmlessly deduplicated by the
-                # legacy update table while the per-token cursor catches up.
-                return 0
-
-            updated_epoch = _iso_epoch(row["updated_at"])
-            if updated_epoch is None or time.time() - updated_epoch >= 7 * 24 * 60 * 60:
-                # Telegram may choose a new random update_id after a week without
-                # updates. Drop only this token's stale cursor, not user data.
-                con.execute(
-                    "DELETE FROM user_bot_poll_offsets WHERE bot_key=?",
-                    (str(bot_key),),
-                )
-                return 0
-
-            return int(row["last_update_id"]) + 1
-
-    def record_update_offset(self, bot_key: str, update_id: int) -> None:
-        """Persist the cursor after each successfully handled update."""
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        with self.connect() as con:
-            con.execute(
-                """INSERT INTO user_bot_poll_offsets(bot_key,last_update_id,updated_at)
-                   VALUES(?,?,?)
-                   ON CONFLICT(bot_key) DO UPDATE SET
-                     last_update_id=MAX(user_bot_poll_offsets.last_update_id,excluded.last_update_id),
-                     updated_at=excluded.updated_at""",
-                (str(bot_key), int(update_id), now),
-            )
+        return int(row["max_id"] or 0) + 1
