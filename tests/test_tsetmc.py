@@ -207,6 +207,57 @@ class TsetmcSearchTests(unittest.TestCase):
         self.assertEqual(len(info_calls), 1)
         self.assertGreaterEqual(IDENTITY_CACHE_TTL_SECONDS, 1)
 
+
+    def test_known_old_deleted_tafares_codes_are_filtered_even_if_metadata_is_empty(self):
+        rows = [
+            {
+                "insCode": "22276798221643766",
+                "lVal18AFC": "تفارس",
+                "lVal30": "تامين سرمايه خليج فارس",
+                "flowTitle": "فرابورس - پایه",
+            },
+            {
+                "insCode": "31400839654504249",
+                "lVal18AFC": "تفارس",
+                "lVal30": "تامين سرمايه خليج فارس",
+                "flowTitle": "فرابورس",
+            },
+            {
+                "insCode": "21239563571834085",
+                "lVal18AFC": "تفارسح",
+                "lVal30": "ح . تامين سرمايه خليج فارس",
+                "flowTitle": "فرابورس",
+            },
+            {
+                "insCode": "50022794283500020",
+                "lVal18AFC": "تفارس-پذيره",
+                "lVal30": "تامين سرمايه خليج فارس-پذيره",
+                "flowTitle": "فرابورس",
+            },
+        ]
+        session = FakeSession(
+            rows=rows,
+            empty_info={
+                "22276798221643766",
+                "31400839654504249",
+                "21239563571834085",
+                "50022794283500020",
+            },
+            empty_identity={
+                "22276798221643766",
+                "31400839654504249",
+                "21239563571834085",
+                "50022794283500020",
+            },
+        )
+
+        results = search_symbols("تفارس", session=session)
+
+        self.assertEqual(
+            [item["ins_code"] for item in results],
+            ["31400839654504249", "21239563571834085"],
+        )
+
     def test_default_network_search_caches_filtered_results_briefly(self):
         query = "نماد آزمایشی کش"
         key = (query.casefold(), 10)
