@@ -385,6 +385,45 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(len(self.api.messages), 1)
         self.assertTrue(self.db.is_update_processed(14))
 
+    def test_permanent_telegram_403_does_not_block_later_users(self):
+        self.api.send_error = TelegramAPIError(
+            403,
+            "Forbidden: bot was blocked by the user",
+            method="sendMessage",
+        )
+        blocked_update = {
+            "update_id": 15,
+            "message": {
+                "text": "/start",
+                "chat": {"id": 51515, "type": "private"},
+                "from": {"id": 51515, "username": "blocked"},
+            },
+        }
+
+        with self.assertLogs("iranstock_user_bot", level="WARNING") as captured:
+            self.assertTrue(self.bot.process_update(blocked_update))
+
+        self.assertTrue(self.db.is_update_processed(15))
+        self.assertEqual(self.db.next_update_offset(), 16)
+        self.assertIn("update_skipped_permanent_telegram_error", "\\n".join(captured.output))
+        self.assertIn("user=***1515", "\\n".join(captured.output))
+
+        # A later user must be processed even though Telegram rejected the
+        # previous user's outgoing message with a permanent 403.
+        self.api.send_error = None
+        next_update = {
+            "update_id": 16,
+            "message": {
+                "text": "/start",
+                "chat": {"id": 61616, "type": "private"},
+                "from": {"id": 61616, "username": "next_user"},
+            },
+        }
+        self.assertTrue(self.bot.process_update(next_update))
+        self.assertTrue(self.db.is_update_processed(16))
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertEqual(self.api.messages[0][0], 61616)
+
     def activate_user(self, user_id: int, update_id: int):
         self.bot.process_update({
             "update_id": update_id,
