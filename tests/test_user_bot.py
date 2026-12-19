@@ -255,6 +255,15 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(user["access_state"], "active")
         self.assertIn("تأیید شد", self.api.messages[-1][1])
 
+    def test_membership_check_reuses_recent_verified_result(self):
+        self.db.upsert_user(user_id=91919, chat_id=91919)
+        self.assertTrue(self.bot.refresh_membership(91919, 91919, "initial-check"))
+        self.assertEqual(self.api.member_calls, [("@required_channel", 91919)])
+
+        self.api.member_calls.clear()
+        self.assertTrue(self.bot.check_membership(91919, 91919, "cached-check"))
+        self.assertEqual(self.api.member_calls, [])
+
     def test_non_member_is_denied_and_kept_pending(self):
         self.api.member = {"status": "left"}
         self.bot.process_update({
