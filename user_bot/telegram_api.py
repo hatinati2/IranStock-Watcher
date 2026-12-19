@@ -21,7 +21,15 @@ class TelegramAPIError(RuntimeError):
 
 
 class TelegramBotAPI:
-    def __init__(self, token: str, *, session=None, timeout: tuple[float, float] = (10, 35), proxy_url: str | None = None):
+    def __init__(
+        self,
+        token: str,
+        *,
+        session=None,
+        timeout: tuple[float, float] = (4, 8),
+        poll_timeout: tuple[float, float] = (10, 35),
+        proxy_url: str | None = None,
+    ):
         token = (token or "").strip()
         if not token or ":" not in token:
             raise ValueError("A valid Telegram bot token is required.")
@@ -30,12 +38,16 @@ class TelegramBotAPI:
         # Do not silently inherit ambient proxy variables from another service.
         self._session.trust_env = False
         self._proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        # Interactive calls (sendMessage, getChatMember, callback ACK, ...)
+        # must fail quickly instead of blocking the single update worker.
+        # Long polling keeps a separate read timeout for Telegram's 25s wait.
         self._timeout = timeout
+        self._poll_timeout = poll_timeout
 
     def call(self, method: str, payload: dict | None = None):
         request_options = {
             "json": payload or {},
-            "timeout": self._timeout,
+            "timeout": self._poll_timeout if method == "getUpdates" else self._timeout,
         }
         if self._proxies:
             request_options["proxies"] = self._proxies
