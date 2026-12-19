@@ -55,6 +55,20 @@ class UserBotProxyTests(unittest.TestCase):
         api.close()
         self.assertTrue(session.closed)
 
+    def test_interactive_telegram_calls_have_short_timeout_and_polling_keeps_long_timeout(self):
+        session = FakeSession()
+        api = TelegramBotAPI("123456:TEST_TOKEN", session=session)
+
+        api.answer_callback_query("callback-1", text="در حال بررسی...")
+        api.get_chat_member("@channel", 123)
+        api.send_message(123, "test")
+        api.get_updates(offset=0)
+
+        self.assertEqual(
+            [call[1]["timeout"] for call in session.calls],
+            [(4, 8), (4, 8), (4, 8), (10, 35)],
+        )
+
     def test_proxy_parser_supports_common_shared_proxy_types(self):
         direct = parse_telegram_proxy("")
         self.assertEqual(direct["kind"], "direct")
