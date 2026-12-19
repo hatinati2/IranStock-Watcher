@@ -1,7 +1,12 @@
 """Small Telegram Bot API client; never logs the bot token or request URL."""
 from __future__ import annotations
 
+import logging
+import time
+
 import requests
+
+LOGGER = logging.getLogger("iranstock_user_bot.telegram_api")
 
 
 class TelegramAPIError(RuntimeError):
@@ -45,40 +50,60 @@ class TelegramBotAPI:
         self._poll_timeout = poll_timeout
 
     def call(self, method: str, payload: dict | None = None):
+        started_at = time.monotonic()
         request_options = {
             "json": payload or {},
             "timeout": self._poll_timeout if method == "getUpdates" else self._timeout,
         }
         if self._proxies:
             request_options["proxies"] = self._proxies
-        response = self._session.post(
-            f"https://api.telegram.org/bot{self._token}/{method}",
-            **request_options,
-        )
         try:
-            body = response.json()
-        except ValueError as exc:
-            raise TelegramAPIError(
-                response.status_code,
-                "Telegram returned a non-JSON response.",
-                method=method,
-            ) from exc
-        if not isinstance(body, dict) or not body.get("ok"):
-            error_code = body.get("error_code") if isinstance(body, dict) else response.status_code
-            description = body.get("description", "Telegram API request failed.") if isinstance(body, dict) else "Telegram API request failed."
-            parameters = body.get("parameters") if isinstance(body, dict) else {}
-            retry_after = (parameters or {}).get("retry_after")
-            try:
-                retry_after = int(retry_after) if retry_after is not None else None
-            except (TypeError, ValueError):
-                retry_after = None
-            raise TelegramAPIError(
-                error_code,
-                str(description)[:300],
-                retry_after=retry_after,
-                method=method,
+            response = self._session.post(
+                f"https://api.telegram.org/bot{self._token}/{method}",
+                **request_options,
             )
-        return body.get("result")
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise TelegramAPIError(
+                    response.status_code,
+                    "Telegram returned a non-JSON response.",
+                    method=method,
+                ) from exc
+            if not isinstance(body, dict) or not body.get("ok"):
+                error_code = body.get("error_code") if isinstance(body, dict) else response.status_code
+                description = body.get("description", "Telegram API request failed.") if isinstance(body, dict) else "Telegram API request failed."
+                parameters = body.get("parameters") if isinstance(body, dict) else {}
+                retry_after = (parameters or {}).get("retry_after")
+                try:
+                    retry_after = int(retry_after) if retry_after is not None else None
+                except (TypeError, ValueError):
+                    retry_after = None
+                raise TelegramAPIError(
+                    error_code,
+                    str(description)[:300],
+                    retry_after=retry_after,
+                    method=method,
+                )
+            result = body.get("result")
+        except Exception as exc:
+            # Long polling is intentionally excluded: its normal 25-second
+            # wait would otherwise flood the journal. Never log URLs or payloads.
+            if method != "getUpdates":
+                LOGGER.warning(
+                    "telegram_api_call_failed method=%s error_type=%s duration_ms=%s",
+                    method,
+                    type(exc).__name__,
+                    round((time.monotonic() - started_at) * 1000),
+                )
+            raise
+        if method != "getUpdates":
+            LOGGER.info(
+                "telegram_api_call_completed method=%s duration_ms=%s",
+                method,
+                round((time.monotonic() - started_at) * 1000),
+            )
+        return result
 
     def close(self):
         close = getattr(self._session, "close", None)
