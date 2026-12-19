@@ -244,7 +244,7 @@ class UserBotIsolationTests(unittest.TestCase):
         })
 
         self.assertEqual(self.api.member_calls, [("@required_channel", 10101)])
-        self.assertEqual(self.api.callbacks, [("callback-1", "")])
+        self.assertEqual(self.api.callbacks, [("callback-1", "در حال بررسی عضویت...")])
         self.assertTrue(self.db.has_valid_membership(
             10101, "@required_channel", __import__("time").time()
         ))
