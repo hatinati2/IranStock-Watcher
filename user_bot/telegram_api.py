@@ -26,7 +26,7 @@ class TelegramBotAPI:
         token: str,
         *,
         session=None,
-        timeout: tuple[float, float] = (4, 8),
+        timeout: tuple[float, float] = (3, 6),
         poll_timeout: tuple[float, float] = (10, 35),
         proxy_url: str | None = None,
     ):
