@@ -18,12 +18,6 @@ SEARCH_CACHE_MAX_ENTRIES = 256
 IDENTITY_CACHE_TTL_SECONDS = 6 * 60 * 60
 IDENTITY_CACHE_MAX_ENTRIES = 4096
 OLD_DELETED_COMPANY_CODE = "4"
-# Explicitly verified on TSETMC pages as "نماد قدیمی حذف شده".
-# Keep this exact-code fallback because TSETMC metadata endpoints can be empty for retired instruments.
-KNOWN_OLD_DELETED_INSCODES = frozenset({
-    "22276798221643766",  # تفارس - تامین سرمایه خلیج فارس (old listing)
-    "50022794283500020",  # تفارس-پذیره (old listing)
-})
 
 _SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
 _SEARCH_CACHE_LOCK = threading.Lock()
@@ -140,9 +134,6 @@ def _is_old_deleted_instrument(
     search_company_code: object = None,
 ) -> bool | None:
     """Return True only for TSETMC old/deleted listings; None means status unknown."""
-    if ins_code in KNOWN_OLD_DELETED_INSCODES:
-        return True
-
     if search_company_code is not None and str(search_company_code).strip():
         is_old_deleted = str(search_company_code).strip() == OLD_DELETED_COMPANY_CODE
         _store_old_deleted_state(ins_code, is_old_deleted)
