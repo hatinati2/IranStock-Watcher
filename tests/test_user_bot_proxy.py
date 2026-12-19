@@ -69,6 +69,19 @@ class UserBotProxyTests(unittest.TestCase):
             [(3, 6), (3, 6), (3, 6), (10, 35)],
         )
 
+    def test_interactive_calls_log_duration_without_exposing_request_data(self):
+        session = FakeSession()
+        api = TelegramBotAPI("123456:TEST_TOKEN", session=session)
+
+        with self.assertLogs("iranstock_user_bot.telegram_api", level="INFO") as captured:
+            api.send_message(123, "private user text")
+
+        self.assertIn("telegram_api_call_completed", captured.output[0])
+        self.assertIn("method=sendMessage", captured.output[0])
+        self.assertIn("duration_ms=", captured.output[0])
+        self.assertNotIn("private user text", captured.output[0])
+        self.assertNotIn("TEST_TOKEN", captured.output[0])
+
     def test_proxy_parser_supports_common_shared_proxy_types(self):
         direct = parse_telegram_proxy("")
         self.assertEqual(direct["kind"], "direct")
