@@ -82,6 +82,29 @@ class UserBotProxyTests(unittest.TestCase):
         self.assertNotIn("private user text", captured.output[0])
         self.assertNotIn("TEST_TOKEN", captured.output[0])
 
+    def test_long_poll_logs_duration_and_update_count(self):
+        class PollResponse:
+            def json(self):
+                return {"ok": True, "result": [{"update_id": 1}, {"update_id": 2}]}
+
+        class PollSession(FakeSession):
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return PollResponse()
+
+        session = PollSession()
+        api = TelegramBotAPI("123456:TEST_TOKEN", session=session)
+
+        with self.assertLogs("iranstock_user_bot.telegram_api", level="INFO") as captured:
+            updates = api.get_updates(offset=0)
+
+        self.assertEqual(len(updates), 2)
+        self.assertIn("telegram_api_poll_completed", captured.output[0])
+        self.assertIn("method=getUpdates", captured.output[0])
+        self.assertIn("update_count=2", captured.output[0])
+        self.assertIn("duration_ms=", captured.output[0])
+        self.assertNotIn("TEST_TOKEN", captured.output[0])
+
     def test_proxy_parser_supports_common_shared_proxy_types(self):
         direct = parse_telegram_proxy("")
         self.assertEqual(direct["kind"], "direct")
