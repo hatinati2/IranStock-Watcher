@@ -47,7 +47,7 @@ class TsetmcSearchTests(unittest.TestCase):
             session.calls[0][1]["timeout"],
             (SEARCH_CONNECT_TIMEOUT_SECONDS, SEARCH_READ_TIMEOUT_SECONDS),
         )
-        self.assertEqual(session.calls[0][1]["timeout"], (4, 7))
+        self.assertEqual(session.calls[0][1]["timeout"], (3, 5))
 
     def test_default_network_search_caches_results_briefly(self):
         query = "نماد آزمایشی کش"
