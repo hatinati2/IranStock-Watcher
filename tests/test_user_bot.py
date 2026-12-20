@@ -41,9 +41,19 @@ class FakeTelegramAPI:
         self.callbacks = []
         self.member_calls = []
         self.send_error = None
+        self.menu_commands = None
+        self.menu_button = None
 
     def get_me(self):
         return {"id": 123, "is_bot": True}
+
+    def set_my_commands(self, commands):
+        self.menu_commands = commands
+        return True
+
+    def set_chat_menu_button(self, menu_button):
+        self.menu_button = menu_button
+        return True
 
     def get_chat_member(self, channel_id, user_id):
         self.member_calls.append((channel_id, user_id))
@@ -200,6 +210,38 @@ class UserBotIsolationTests(unittest.TestCase):
             [x["symbol"] for x in self.db.get_user_symbols(20202)],
             ["خودرو"],
         )
+
+    def test_startup_registers_persistent_telegram_command_menu(self):
+        stop_event = threading.Event()
+        stop_event.set()
+        self.bot.run(stop_event)
+
+        self.assertEqual(
+            self.api.menu_commands,
+            [
+                {"command": "start", "description": "شروع و منوی اصلی"},
+                {"command": "search", "description": "جستجو و افزودن نماد"},
+                {"command": "symbols", "description": "نمایش نمادهای من"},
+            ],
+        )
+        self.assertEqual(self.api.menu_button, {"type": "commands"})
+
+    def test_symbols_command_shows_saved_user_symbols(self):
+        self.activate_user(10101, 21)
+        self.db.add_symbol(
+            user_id=10101,
+            ins_code="ins-101",
+            symbol="فولاد",
+            name="فولاد مبارکه",
+        )
+        self.api.messages.clear()
+
+        self.send_private_text(10101, 22, "/symbols")
+
+        self.assertTrue(
+            any("نمادهای انتخابی شما" in item[1] for item in self.api.messages)
+        )
+        self.assertTrue(any("فولاد" in item[1] for item in self.api.messages))
 
     def test_membership_gate_accepts_only_verified_member_states(self):
         self.assertTrue(self.bot._is_member({"status": "creator"}))
