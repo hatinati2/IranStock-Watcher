@@ -42,6 +42,7 @@ class WatcherWebTests(unittest.TestCase):
             "send_history": "1",
         })
         watcher.USER_BOT_CONFIG_PATH.unlink(missing_ok=True)
+        watcher.FULL_BACKUP_TELEGRAM_CONFIG_PATH.unlink(missing_ok=True)
         self.client = watcher.app.test_client()
 
     def login(self):
@@ -1023,6 +1024,205 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIn("sudo systemctl stop", restore_html)
         self.assertIn("restore-manager.sqlite3", restore_html)
         self.assertIn("sudo systemctl start", restore_html)
+
+    def test_backup_bot_settings_are_private_and_not_in_backup_zip(self):
+        self.login()
+        csrf = self._user_bot_csrf()
+        token = "654321:BackupBotToken_0123456789-abcdefghijk"
+        response = self.client.post(
+            watcher.PANEL_PATH + "/full-backup/telegram/save",
+            data={
+                "csrf": csrf,
+                "bot_token": token,
+                "channel_id": "-1001234567890",
+                "interval_minutes": "60",
+                "enabled": "on",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        config = watcher.read_full_backup_telegram_config()
+        self.assertEqual(config["bot_token"], token)
+        self.assertEqual(config["channel_id"], "-1001234567890")
+        self.assertEqual(config["interval_minutes"], 60)
+        self.assertTrue(config["enabled"])
+        self.assertEqual(
+            watcher.FULL_BACKUP_TELEGRAM_CONFIG_PATH.stat().st_mode & 0o777,
+            0o600,
+        )
+
+        csrf = self._user_bot_csrf()
+        response = self.client.post(
+            watcher.PANEL_PATH + "/full-backup/telegram/save",
+            data={
+                "csrf": csrf,
+                "bot_token": "",
+                "channel_id": "@private_backups",
+                "interval_minutes": "120",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        config = watcher.read_full_backup_telegram_config()
+        self.assertEqual(config["bot_token"], token)
+        self.assertEqual(config["channel_id"], "@private_backups")
+        self.assertEqual(config["interval_minutes"], 120)
+        self.assertFalse(config["enabled"])
+
+        download = self.client.get(watcher.PANEL_PATH + "/full-backup/download")
+        self.assertEqual(download.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(download.data), "r") as backup_zip:
+            archive_content = b"".join(backup_zip.read(name) for name in backup_zip.namelist())
+        self.assertNotIn(token.encode(), archive_content)
+
+        page = self.client.get(watcher.PANEL_PATH + "/full-backup")
+        self.assertEqual(page.status_code, 200)
+        html = page.get_data(as_text=True)
+        self.assertIn("ارسال زمان‌بندی‌شده به کانال تلگرام", html)
+        self.assertIn("@private_backups", html)
+        self.assertNotIn(token, html)
+
+    def test_backup_bot_verification_uses_the_project_proxy_and_posts_to_its_channel(self):
+        self.login()
+        csrf = self._user_bot_csrf()
+        token = "654321:BackupBotToken_0123456789-abcdefghijk"
+        self.client.post(
+            watcher.PANEL_PATH + "/full-backup/telegram/save",
+            data={
+                "csrf": csrf,
+                "bot_token": token,
+                "channel_id": "@private_backups",
+                "interval_minutes": "60",
+            },
+        )
+        shared_proxy = "socks5h://127.0.0.1:1080"
+        watcher.save_settings({"telegram_proxy": shared_proxy})
+        seen = {}
+
+        class FakeProxyManager:
+            def __init__(self, raw, data_dir=None):
+                seen["raw_proxy"] = raw
+                seen["data_dir"] = data_dir
+
+            def start(self):
+                return "socks5h://127.0.0.1:18080"
+
+            def close(self):
+                seen["proxy_closed"] = True
+
+        class FakeAPI:
+            def __init__(self, supplied_token, proxy_url=None, timeout=None):
+                seen["token"] = supplied_token
+                seen["api_proxy"] = proxy_url
+                seen["timeout"] = timeout
+
+            def get_me(self):
+                return {"id": 4242, "is_bot": True, "username": "backup_bot"}
+
+            def get_chat_member(self, chat_id, user_id):
+                seen["membership"] = (chat_id, user_id)
+                return {"status": "administrator", "can_post_messages": True}
+
+            def call(self, method, payload):
+                seen["test_message"] = (method, payload)
+                return {"message_id": 1}
+
+            def close(self):
+                seen["api_closed"] = True
+
+        with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+            with patch.object(watcher, "TelegramBotAPI", FakeAPI):
+                csrf = self._user_bot_csrf()
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/full-backup/telegram/test",
+                    data={"csrf": csrf},
+                )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(seen["raw_proxy"], shared_proxy)
+        self.assertEqual(seen["api_proxy"], "socks5h://127.0.0.1:18080")
+        self.assertEqual(seen["membership"], ("@private_backups", 4242))
+        self.assertEqual(seen["test_message"][0], "sendMessage")
+        self.assertEqual(seen["test_message"][1]["chat_id"], "@private_backups")
+        self.assertTrue(seen["proxy_closed"])
+        self.assertTrue(seen["api_closed"])
+
+        page = self.client.get(watcher.PANEL_PATH + "/full-backup")
+        self.assertIn("پیام آزمایشی را با موفقیت فرستاد", page.get_data(as_text=True))
+
+    def test_full_backup_sender_uses_shared_project_proxy_and_dedicated_bot(self):
+        token = "654321:BackupBotToken_0123456789-abcdefghijk"
+        watcher.save_full_backup_telegram_config({
+            "bot_token": token,
+            "channel_id": "-1001234567890",
+            "interval_minutes": "60",
+        })
+        watcher.save_settings({"telegram_proxy": "https://proxy.example.com:8443"})
+        seen = {}
+
+        class FakeProxyManager:
+            def __init__(self, raw, data_dir=None):
+                seen["raw_proxy"] = raw
+
+            def start(self):
+                return "socks5h://127.0.0.1:18081"
+
+            def close(self):
+                seen["proxy_closed"] = True
+
+        class FakeAPI:
+            def __init__(self, supplied_token, proxy_url=None, timeout=None):
+                seen["token"] = supplied_token
+                seen["proxy_url"] = proxy_url
+                seen["timeout"] = timeout
+
+            def send_document(self, chat_id, filename, payload, caption=""):
+                seen["document"] = (chat_id, filename, payload, caption)
+                return {"message_id": 99}
+
+            def close(self):
+                seen["api_closed"] = True
+
+        with patch.object(watcher, "_full_backup_bytes", return_value=b"PK\\x03\\x04backup"):
+            with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+                with patch.object(watcher, "TelegramBotAPI", FakeAPI):
+                    result = watcher.send_full_backup_to_telegram()
+
+        self.assertEqual(seen["raw_proxy"], "https://proxy.example.com:8443")
+        self.assertEqual(seen["proxy_url"], "socks5h://127.0.0.1:18081")
+        self.assertEqual(seen["token"], token)
+        self.assertEqual(seen["document"][0], "-1001234567890")
+        self.assertEqual(seen["document"][2], b"PK\\x03\\x04backup")
+        self.assertEqual(result["message_id"], 99)
+        self.assertTrue(seen["proxy_closed"])
+        self.assertTrue(seen["api_closed"])
+
+    def test_full_backup_sender_rejects_documents_over_telegram_limit(self):
+        token = "654321:BackupBotToken_0123456789-abcdefghijk"
+        watcher.save_full_backup_telegram_config({
+            "bot_token": token,
+            "channel_id": "-1001234567890",
+            "interval_minutes": "60",
+        })
+        oversized = b"x" * (watcher.FULL_BACKUP_TELEGRAM_MAX_BYTES + 1)
+        with patch.object(watcher, "_full_backup_bytes", return_value=oversized):
+            with patch.object(watcher, "TelegramProxyManager") as proxy_mock:
+                with self.assertRaisesRegex(watcher.FullBackupError, "۵۰ مگابایت"):
+                    watcher.send_full_backup_to_telegram()
+        proxy_mock.assert_not_called()
+
+    def test_manual_full_backup_request_is_queued_for_background_sender(self):
+        self.login()
+        watcher.save_full_backup_telegram_config({
+            "bot_token": "654321:BackupBotToken_0123456789-abcdefghijk",
+            "channel_id": "-1001234567890",
+            "interval_minutes": "60",
+        })
+        csrf = self._user_bot_csrf()
+        with patch.object(watcher.full_backup_telegram_scheduler, "start", return_value=True):
+            response = self.client.post(
+                watcher.PANEL_PATH + "/full-backup/telegram/send-now",
+                data={"csrf": csrf},
+            )
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(watcher.state_get("full_backup_manual_requested"))
 
     def test_full_backup_restore_refuses_enabled_user_bot(self):
         from types import SimpleNamespace
