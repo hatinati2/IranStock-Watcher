@@ -567,9 +567,9 @@ class UserBot:
             )
             return
         lines = [f"• {item['symbol']} — {item['name']}" for item in symbols[:30]]
-        text = "نمادهای انتخابی شما:\\n" + "\\n".join(lines)
+        text = "نمادهای انتخابی شما:\n" + "\n".join(lines)
         if len(symbols) > 30:
-            text += f"\\nو {len(symbols) - 30} نماد دیگر."
+            text += f"\nو {len(symbols) - 30} نماد دیگر."
         keyboard = [
             [{"text": f"حذف {item['symbol']}"[:60], "callback_data": f"symbol:remove:{item['ins_code']}"}]
             for item in symbols[:30]
@@ -827,7 +827,7 @@ class UserBot:
                 chat_id,
                 f"✅ نماد {candidate['symbol']} "
                 + ("به فهرست شخصی تو اضافه شد." if added else "از قبل در فهرست تو وجود دارد.")
-                + "\\n\\nبرای افزودن نماد بعدی، نام یا نماد آن را همین‌جا بفرست.",
+                + "\n\nبرای افزودن نماد بعدی، نام یا نماد آن را همین‌جا بفرست.",
                 self._symbol_flow_keyboard(),
                 message_id=message_id,
             )
