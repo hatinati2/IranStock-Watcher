@@ -603,9 +603,13 @@ class UserBot:
             self._send_membership_prompt(chat_id)
             return
 
-        if text in {"/menu", "/symbols"}:
+        if text == "/menu":
             self.db.clear_user_state(user_id, "pending_action")
             self._send_main_menu(chat_id)
+            return
+        if text == "/symbols":
+            self.db.clear_user_state(user_id, "pending_action")
+            self._send_symbol_list(user_id, chat_id)
             return
         if text == "/search":
             self._begin_symbol_search(user_id, chat_id)
@@ -726,6 +730,26 @@ class UserBot:
                 },
             )
             raise
+        try:
+            self.api.set_my_commands([
+                {"command": "start", "description": "شروع و منوی اصلی"},
+                {"command": "search", "description": "جستجو و افزودن نماد"},
+                {"command": "symbols", "description": "نمایش نمادهای من"},
+            ])
+            self.api.set_chat_menu_button({"type": "commands"})
+            self._log(
+                "INFO", "telegram_menu", "commands_registered", "ok",
+                details={"commands": ["start", "search", "symbols"]},
+            )
+        except Exception as exc:
+            # Menu setup must not prevent the polling worker from starting.
+            self._log(
+                "WARNING", "telegram_menu", "menu_configuration_failed", "ignored",
+                details={
+                    **self._telegram_error_details(exc),
+                    "error_type": type(exc).__name__,
+                },
+            )
         self._log("INFO", "worker_health", "bot_started", "ok")
         market_thread = threading.Thread(
             target=self._market_worker_loop,
