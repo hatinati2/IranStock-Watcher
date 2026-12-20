@@ -14,6 +14,7 @@ os.environ["USER_BOT_DB_PATH"] = os.path.join(TEST_DATA, "user-bot.sqlite3")
 os.environ["APP_PORT"] = "19085"
 os.environ["PANEL_PATH"] = "test-panel-path"
 os.environ["ADMIN_USER"] = "testadmin"
+os.environ["IRANSTOCK_DISABLE_BACKGROUND_WORKERS"] = "1"
 from werkzeug.security import generate_password_hash
 os.environ["ADMIN_PASSWORD_HASH"] = generate_password_hash("test-password-123")
 
