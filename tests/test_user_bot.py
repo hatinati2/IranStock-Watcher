@@ -837,10 +837,14 @@ class UserBotIsolationTests(unittest.TestCase):
                 self.prepared_ins_codes = []
 
             def get(self, url, **kwargs):
+                import requests
+
                 self.calls.append((url, kwargs))
                 if "search.codal.ir" in url:
                     symbol = kwargs["params"]["Symbol"]
                     self.codal_symbols.append(symbol)
+                    if symbol == "A":
+                        raise requests.ConnectionError("temporary connection failure")
                     if symbol == "C":
                         return FakeResponse({"message": "rate limited"}, status_code=429)
                     return FakeResponse({"Letters": [], "Total": "0"})
@@ -860,12 +864,12 @@ class UserBotIsolationTests(unittest.TestCase):
 
         result = collector.poll_codal_with_fallback()
 
-        # A and B completed successfully before C hit HTTP 429. Only C and
-        # the unscanned D should be retried through the TSETMC fallback.
+        # A had a transient network failure, B completed successfully, C hit
+        # HTTP 429, and D was not scanned. Retry A, C, and D, but not B.
         self.assertEqual(session.codal_symbols, ["A", "B", "C"])
-        self.assertEqual(session.prepared_ins_codes, ["ins-C", "ins-D"])
-        self.assertEqual(result["failed_symbols"], ["C", "D"])
-        self.assertEqual(result["fallback_symbols"], 2)
+        self.assertEqual(session.prepared_ins_codes, ["ins-A", "ins-C", "ins-D"])
+        self.assertEqual(result["failed_symbols"], ["A", "C", "D"])
+        self.assertEqual(result["fallback_symbols"], 3)
         self.assertEqual(result["fallback_errors"], 0)
 
     def test_codal_rate_limit_uses_one_hour_fallback_and_persists_across_restart(self):
