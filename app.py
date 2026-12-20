@@ -1382,7 +1382,7 @@ def _normalize_backup_channel_id(value: str) -> str:
 
     allowed_hosts = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
     if parsed and parsed.hostname and parsed.hostname.lower() in allowed_hosts:
-        invite_match = re.fullmatch(r"/\\+([A-Za-z0-9_-]+)/*", parsed.path)
+        invite_match = re.fullmatch(r"/\+([A-Za-z0-9_-]+)/*", parsed.path)
         if invite_match:
             raise ValueError(
                 "لینک دعوت خصوصی (t.me/+) شناسهٔ کانال را در خود ندارد. "
