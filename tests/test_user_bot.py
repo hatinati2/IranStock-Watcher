@@ -401,6 +401,58 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(raised.exception.method, "getChatMember")
         self.assertEqual(raised.exception.description, "Bad Request: chat not found")
 
+    def test_send_document_uses_configured_proxy_and_multipart_upload(self):
+        class DocumentResponse:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"ok": True, "result": {"message_id": 77}}
+
+        class DocumentSession:
+            def __init__(self):
+                self.trust_env = True
+                self.calls = []
+
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return DocumentResponse()
+
+            def close(self):
+                return None
+
+        session = DocumentSession()
+        api = TelegramBotAPI(
+            "123456:TEST_TOKEN",
+            session=session,
+            proxy_url="socks5h://127.0.0.1:18080",
+        )
+        result = api.send_document(
+            "@private_backups",
+            "backup.zip",
+            b"PK\\x03\\x04backup",
+            caption="scheduled backup",
+        )
+
+        self.assertEqual(result["message_id"], 77)
+        self.assertEqual(len(session.calls), 1)
+        url, options = session.calls[0]
+        self.assertTrue(url.endswith("/sendDocument"))
+        self.assertIn("123456:TEST_TOKEN", url)
+        self.assertEqual(options["data"]["chat_id"], "@private_backups")
+        self.assertEqual(options["data"]["caption"], "scheduled backup")
+        self.assertEqual(options["timeout"], (10, 300))
+        self.assertEqual(
+            options["proxies"],
+            {"http": "socks5h://127.0.0.1:18080", "https": "socks5h://127.0.0.1:18080"},
+        )
+        filename, stream, mime_type = options["files"]["document"]
+        self.assertEqual(filename, "backup.zip")
+        self.assertEqual(stream.getvalue(), b"PK\\x03\\x04backup")
+        self.assertTrue(stream.closed)
+        self.assertEqual(mime_type, "application/zip")
+        self.assertFalse(session.trust_env)
+
     def test_logs_mask_user_id_and_do_not_store_token(self):
         self.db.log(
             level="INFO",
