@@ -821,6 +821,57 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertIsNone(second_details["http_status"])
         self.assertTrue(second_details["cooldown_already_active"])
 
+    def test_codal_rate_limit_fallback_only_retries_failed_and_unscanned_symbols(self):
+        for user_id, symbol in enumerate(("A", "B", "C", "D"), start=77111):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+            self.db.add_symbol(
+                user_id=user_id,
+                ins_code=f"ins-{symbol}",
+                symbol=symbol,
+            )
+
+        class RateLimitedAfterTwoSession(FakeMarketSession):
+            def __init__(self):
+                super().__init__()
+                self.codal_symbols = []
+                self.prepared_ins_codes = []
+
+            def get(self, url, **kwargs):
+                import requests
+
+                self.calls.append((url, kwargs))
+                if "search.codal.ir" in url:
+                    symbol = kwargs["params"]["Symbol"]
+                    self.codal_symbols.append(symbol)
+                    if symbol == "A":
+                        raise requests.ConnectionError("temporary connection failure")
+                    if symbol == "C":
+                        return FakeResponse({"message": "rate limited"}, status_code=429)
+                    return FakeResponse({"Letters": [], "Total": "0"})
+                if "GetPreparedDataByInsCode/" in url:
+                    ins_code = url.rstrip("/").split("/")[-1]
+                    self.prepared_ins_codes.append(ins_code)
+                    return FakeResponse({"preparedData": []})
+                raise AssertionError(f"Unexpected market-data URL: {url}")
+
+        session = RateLimitedAfterTwoSession()
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        result = collector.poll_codal_with_fallback()
+
+        # A had a transient network failure, B completed successfully, C hit
+        # HTTP 429, and D was not scanned. Retry A, C, and D, but not B.
+        self.assertEqual(session.codal_symbols, ["A", "B", "C"])
+        self.assertEqual(session.prepared_ins_codes, ["ins-A", "ins-C", "ins-D"])
+        self.assertEqual(result["failed_symbols"], ["A", "C", "D"])
+        self.assertEqual(result["fallback_symbols"], 3)
+        self.assertEqual(result["fallback_errors"], 0)
+
     def test_codal_rate_limit_uses_one_hour_fallback_and_persists_across_restart(self):
         class RateLimitedSession:
             def __init__(self):

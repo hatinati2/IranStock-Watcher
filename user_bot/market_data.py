@@ -780,7 +780,16 @@ class UserMarketCollector:
                 summary["rate_limited"] = True
                 summary["cooldown_seconds"] = exc.cooldown_seconds
                 summary["symbols_skipped_rate_limit"] = len(instruments) - index - (0 if exc.already_active else 1)
-                summary["failed_symbols"] = [item["symbol"] for item in instruments]
+                # The current symbol failed (or was not attempted when the
+                # cooldown was already active); later symbols were not scanned.
+                # Keep previously successful symbols out of the fallback set.
+                summary["failed_symbols"] = list(dict.fromkeys(
+                    summary["failed_symbols"]
+                    + [
+                        str(item.get("symbol", ""))
+                        for item in instruments[index:]
+                    ]
+                ))
                 self._log(
                     "WARNING", "codal_collector", "rate_limit_cooldown",
                     "cooldown", symbol=str(instrument.get("symbol", "")),
