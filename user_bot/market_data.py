@@ -783,9 +783,13 @@ class UserMarketCollector:
                 # The current symbol failed (or was not attempted when the
                 # cooldown was already active); later symbols were not scanned.
                 # Keep previously successful symbols out of the fallback set.
-                summary["failed_symbols"] = [
-                    str(item.get("symbol", "")) for item in instruments[index:]
-                ]
+                summary["failed_symbols"] = list(dict.fromkeys(
+                    summary["failed_symbols"]
+                    + [
+                        str(item.get("symbol", ""))
+                        for item in instruments[index:]
+                    ]
+                ))
                 self._log(
                     "WARNING", "codal_collector", "rate_limit_cooldown",
                     "cooldown", symbol=str(instrument.get("symbol", "")),
