@@ -1081,6 +1081,42 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIn("@private_backups", html)
         self.assertNotIn(token, html)
 
+        csrf = self._user_bot_csrf()
+        response = self.client.post(
+            watcher.PANEL_PATH + "/full-backup/telegram/save",
+            data={
+                "csrf": csrf,
+                "bot_token": "",
+                "channel_id": "https://t.me/c/1234567890/8080?single",
+                "interval_minutes": "120",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            watcher.read_full_backup_telegram_config()["channel_id"],
+            "-1001234567890",
+        )
+
+    def test_backup_bot_rejects_private_invite_link_without_channel_id(self):
+        self.login()
+        csrf = self._user_bot_csrf()
+        response = self.client.post(
+            watcher.PANEL_PATH + "/full-backup/telegram/save",
+            data={
+                "csrf": csrf,
+                "bot_token": "654321:BackupBotToken_0123456789-abcdefghijk",
+                "channel_id": "https://t.me/+2xbNyy6oRo418080",
+                "interval_minutes": "60",
+                "enabled": "on",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(watcher.FULL_BACKUP_TELEGRAM_CONFIG_PATH.exists())
+        page = self.client.get(watcher.PANEL_PATH + "/full-backup")
+        content = page.get_data(as_text=True)
+        self.assertIn("لینک دعوت خصوصی", content)
+        self.assertIn("https://t.me/c/1234567890/8080", content)
+
     def test_backup_bot_verification_uses_the_project_proxy_and_posts_to_its_channel(self):
         self.login()
         csrf = self._user_bot_csrf()
