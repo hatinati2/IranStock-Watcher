@@ -1595,7 +1595,7 @@ class FullBackupTelegramScheduler:
                         due = False
                     if not due:
                         continue
-                if not delivery_lock.acquire(blocking=False):
+                if not full_backup_delivery_lock.acquire(blocking=False):
                     continue
                 try:
                     if manual:
@@ -1633,7 +1633,7 @@ class FullBackupTelegramScheduler:
                         )
                     else:
                         state_set("full_backup_next_run_epoch", None)
-                    delivery_lock.release()
+                    full_backup_delivery_lock.release()
             except Exception as exc:
                 app.logger.warning(
                     "Full backup scheduler cycle failed (error_type=%s)",
