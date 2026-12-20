@@ -16,6 +16,7 @@ import socket
 import shlex
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -41,7 +42,7 @@ from user_bot.configuration import (
     read_user_bot_configuration,
     save_user_bot_configuration,
 )
-from user_bot.telegram_api import TelegramBotAPI
+from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
 from full_backup import (
     MAX_BACKUP_BYTES,
@@ -58,6 +59,10 @@ DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "iranstock.db")))
 USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-bot.sqlite3")))
 USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
 FULL_BACKUP_RESTORE_DIR = DATA_DIR / "full-backup-restore"
+FULL_BACKUP_TELEGRAM_CONFIG_PATH = DATA_DIR / "full-backup-telegram.json"
+FULL_BACKUP_TELEGRAM_MAX_BYTES = 50 * 1024 * 1024
+FULL_BACKUP_TELEGRAM_MIN_INTERVAL_MINUTES = 15
+FULL_BACKUP_TELEGRAM_MAX_INTERVAL_MINUTES = 10080
 USER_BOT_SERVICE_NAME = "iranstock-userbot.service"
 USER_BOT_ENABLE_HELPER_SERVICE_NAME = "iranstock-userbot-enable.service"
 USER_BOT_DISABLE_HELPER_SERVICE_NAME = "iranstock-userbot-disable.service"
@@ -1327,6 +1332,319 @@ def full_backup_environment() -> dict[str, str]:
     return values
 
 
+
+def read_full_backup_telegram_config() -> dict:
+    """Read the dedicated backup-bot settings without exposing them to the ZIP."""
+    defaults = {
+        "bot_token": "",
+        "channel_id": "",
+        "interval_minutes": 60,
+        "enabled": False,
+    }
+    path = FULL_BACKUP_TELEGRAM_CONFIG_PATH
+    if path.is_symlink():
+        raise ValueError("فایل تنظیمات ربات بک‌آپ نباید پیوند نمادین باشد.")
+    if not path.exists():
+        return defaults
+    if not path.is_file() or path.stat().st_size > 16 * 1024:
+        raise ValueError("فایل تنظیمات ربات بک‌آپ معتبر نیست.")
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("خواندن تنظیمات ربات بک‌آپ ناموفق بود.") from exc
+    if not isinstance(stored, dict) or set(stored) - set(defaults):
+        raise ValueError("ساختار تنظیمات ربات بک‌آپ معتبر نیست.")
+    result = dict(defaults)
+    result.update(stored)
+    result["bot_token"] = str(result.get("bot_token") or "").strip()
+    result["channel_id"] = str(result.get("channel_id") or "").strip()
+    try:
+        result["interval_minutes"] = int(result["interval_minutes"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("فاصلهٔ زمانی بک‌آپ باید عدد صحیح باشد.") from exc
+    if not FULL_BACKUP_TELEGRAM_MIN_INTERVAL_MINUTES <= result["interval_minutes"] <= FULL_BACKUP_TELEGRAM_MAX_INTERVAL_MINUTES:
+        raise ValueError("فاصلهٔ زمانی بک‌آپ باید بین ۱۵ دقیقه تا ۷ روز باشد.")
+    result["enabled"] = bool(result.get("enabled"))
+    return result
+
+
+def _valid_backup_channel_id(value: str) -> bool:
+    return bool(
+        re.fullmatch(r"@[A-Za-z0-9_]{5,32}", value)
+        or re.fullmatch(r"-100[0-9]{5,}", value)
+    )
+
+
+def save_full_backup_telegram_config(form) -> dict:
+    current = read_full_backup_telegram_config()
+    submitted_token = str(form.get("bot_token", "") or "").strip()
+    if form.get("clear_token") == "on":
+        token = ""
+    else:
+        token = submitted_token or current["bot_token"]
+    channel_id = str(form.get("channel_id", "") or "").strip()
+    try:
+        interval = int(str(form.get("interval_minutes", "60")).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("فاصلهٔ زمانی بک‌آپ باید عدد صحیح باشد.") from exc
+    if not FULL_BACKUP_TELEGRAM_MIN_INTERVAL_MINUTES <= interval <= FULL_BACKUP_TELEGRAM_MAX_INTERVAL_MINUTES:
+        raise ValueError("فاصلهٔ زمانی بک‌آپ باید بین ۱۵ دقیقه تا ۷ روز باشد.")
+    if token and not re.fullmatch(r"[0-9]{6,}:[A-Za-z0-9_-]{20,}", token):
+        raise ValueError("توکن ربات بک‌آپ معتبر نیست.")
+    if channel_id and not _valid_backup_channel_id(channel_id):
+        raise ValueError("شناسهٔ کانال باید به شکل @Channel یا -100... باشد.")
+    enabled = form.get("enabled") == "on"
+    if enabled and (not token or not channel_id):
+        raise ValueError("برای فعال‌کردن زمان‌بندی، توکن ربات و شناسهٔ کانال را وارد کن.")
+
+    values = {
+        "bot_token": token,
+        "channel_id": channel_id,
+        "interval_minutes": interval,
+        "enabled": enabled,
+    }
+    path = FULL_BACKUP_TELEGRAM_CONFIG_PATH
+    if path.is_symlink():
+        raise ValueError("فایل تنظیمات ربات بک‌آپ نباید پیوند نمادین باشد.")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".full-backup-telegram-", dir=str(DATA_DIR))
+    temp_path = Path(temp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(values, stream, ensure_ascii=False, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        temp_path.unlink(missing_ok=True)
+        raise
+
+    state_set("full_backup_manual_requested", False)
+    state_set(
+        "full_backup_next_run_epoch",
+        time.time() + interval * 60 if enabled else None,
+    )
+    state_set("full_backup_last_error", "")
+    return values
+
+
+def full_backup_telegram_summary() -> dict:
+    config = read_full_backup_telegram_config()
+    next_epoch = state_get("full_backup_next_run_epoch")
+    try:
+        next_run = datetime.fromtimestamp(float(next_epoch)).strftime("%Y-%m-%d %H:%M:%S") if next_epoch else ""
+    except (TypeError, ValueError, OSError, OverflowError):
+        next_run = ""
+    return {
+        "token_saved": bool(config["bot_token"]),
+        "channel_id": config["channel_id"],
+        "interval_minutes": config["interval_minutes"],
+        "enabled": config["enabled"],
+        "last_sent_at": state_get("full_backup_last_sent_at", ""),
+        "last_error": state_get("full_backup_last_error", ""),
+        "next_run": next_run,
+        "queued": bool(state_get("full_backup_manual_requested", False)),
+    }
+
+
+def _full_backup_bytes() -> bytes:
+    if USER_BOT_DB_PATH.is_symlink():
+        raise FullBackupError("مسیر دیتابیس ربات کاربران نباید پیوند نمادین باشد.")
+    if not USER_BOT_DB_PATH.is_file():
+        UserBotDatabase(USER_BOT_DB_PATH).initialize()
+    return create_full_backup(
+        manager_db_path=DB_PATH,
+        user_bot_db_path=USER_BOT_DB_PATH,
+        user_bot_config_path=USER_BOT_CONFIG_PATH,
+        environment=full_backup_environment(),
+    )
+
+
+def send_full_backup_to_telegram() -> dict:
+    config = read_full_backup_telegram_config()
+    if not config["bot_token"] or not config["channel_id"]:
+        raise ValueError("ابتدا توکن ربات اختصاصی بک‌آپ و شناسهٔ کانال را ذخیره کن.")
+    payload = _full_backup_bytes()
+    if len(payload) > FULL_BACKUP_TELEGRAM_MAX_BYTES:
+        raise FullBackupError(
+            "حجم ZIP از سقف ۵۰ مگابایت ارسال فایل با Bot API تلگرام بیشتر است؛ "
+            "بک‌آپ ساخته شد اما ارسال نشد."
+        )
+
+    filename = "iranstock-full-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".zip"
+    caption = (
+        "🛡 بک‌آپ کامل پنل دیده‌بان بورس ایران\n"
+        f"زمان ساخت: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"حجم فایل: {len(payload) / (1024 * 1024):.2f} MB"
+    )
+    proxy_manager = TelegramProxyManager(
+        str(get_settings().get("telegram_proxy", "") or ""),
+        data_dir=DATA_DIR,
+    )
+    api = None
+    try:
+        proxy_url = proxy_manager.start()
+        api = TelegramBotAPI(
+            config["bot_token"],
+            proxy_url=proxy_url,
+            timeout=(15, 300),
+        )
+        result = api.send_document(
+            config["channel_id"],
+            filename,
+            payload,
+            caption=caption,
+        )
+        message = result if isinstance(result, dict) else {}
+        return {
+            "filename": filename,
+            "size_bytes": len(payload),
+            "message_id": message.get("message_id"),
+        }
+    finally:
+        if api is not None:
+            api.close()
+        proxy_manager.close()
+
+
+def verify_full_backup_telegram_config() -> None:
+    config = read_full_backup_telegram_config()
+    if not config["bot_token"] or not config["channel_id"]:
+        raise ValueError("ابتدا توکن ربات بک‌آپ و شناسهٔ کانال را ذخیره کن.")
+    proxy_manager = TelegramProxyManager(
+        str(get_settings().get("telegram_proxy", "") or ""),
+        data_dir=DATA_DIR,
+    )
+    api = None
+    try:
+        proxy_url = proxy_manager.start()
+        api = TelegramBotAPI(
+            config["bot_token"],
+            proxy_url=proxy_url,
+            timeout=(10, 30),
+        )
+        identity = api.get_me()
+        if not isinstance(identity, dict) or not identity.get("id") or not identity.get("is_bot"):
+            raise RuntimeError("توکن واردشده متعلق به ربات معتبر نیست.")
+        member = api.get_chat_member(config["channel_id"], int(identity["id"]))
+        status = str((member or {}).get("status", "")).lower()
+        if status not in {"creator", "administrator"}:
+            raise RuntimeError("ربات در کانال مقصد مدیر نیست؛ دسترسی Administrator بده.")
+        if status == "administrator" and (member or {}).get("can_post_messages") is False:
+            raise RuntimeError("ربات مدیر است اما اجازهٔ انتشار پیام در کانال را ندارد.")
+        api.call(
+            "sendMessage",
+            {
+                "chat_id": config["channel_id"],
+                "text": "✅ اتصال ربات اختصاصی بک‌آپ به کانال مقصد تأیید شد.",
+            },
+        )
+    finally:
+        if api is not None:
+            api.close()
+        proxy_manager.close()
+
+
+class FullBackupTelegramScheduler:
+    """Run scheduled and manually requested full backups in the panel process."""
+
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.lock = threading.Lock()
+
+    def start(self):
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return False
+            self.stop_event.clear()
+            self.thread = threading.Thread(
+                target=self.run,
+                name="iranstock-full-backup-scheduler",
+                daemon=True,
+            )
+            self.thread.start()
+            return True
+
+    def run(self):
+        while not self.stop_event.wait(5):
+            try:
+                config = read_full_backup_telegram_config()
+                manual = bool(state_get("full_backup_manual_requested", False))
+                if not manual and not config["enabled"]:
+                    continue
+                now = time.time()
+                next_epoch = state_get("full_backup_next_run_epoch")
+                if not manual:
+                    if not next_epoch:
+                        state_set(
+                            "full_backup_next_run_epoch",
+                            now + config["interval_minutes"] * 60,
+                        )
+                        continue
+                    try:
+                        due = now >= float(next_epoch)
+                    except (TypeError, ValueError):
+                        due = False
+                    if not due:
+                        continue
+                if not full_backup_delivery_lock.acquire(blocking=False):
+                    continue
+                try:
+                    if manual:
+                        state_set("full_backup_manual_requested", False)
+                    result = send_full_backup_to_telegram()
+                    state_set(
+                        "full_backup_last_sent_at",
+                        datetime.now().isoformat(timespec="seconds"),
+                    )
+                    state_set("full_backup_last_error", "")
+                    state_set("full_backup_last_size_bytes", result["size_bytes"])
+                    app.logger.info(
+                        "Full backup sent to configured Telegram channel "
+                        "(size_bytes=%s, message_id=%s)",
+                        result["size_bytes"],
+                        result["message_id"],
+                    )
+                except Exception as exc:
+                    if isinstance(exc, (FullBackupError, TelegramProxyError, TelegramAPIError, ValueError)):
+                        error_text = str(exc)
+                        if isinstance(exc, TelegramAPIError):
+                            error_text = exc.description
+                    else:
+                        error_text = "خطای داخلی " + type(exc).__name__
+                    state_set("full_backup_last_error", error_text[:500])
+                    app.logger.warning(
+                        "Scheduled full backup failed (error_type=%s)",
+                        type(exc).__name__,
+                    )
+                finally:
+                    if config["enabled"]:
+                        state_set(
+                            "full_backup_next_run_epoch",
+                            time.time() + config["interval_minutes"] * 60,
+                        )
+                    else:
+                        state_set("full_backup_next_run_epoch", None)
+                    full_backup_delivery_lock.release()
+            except Exception as exc:
+                app.logger.warning(
+                    "Full backup scheduler cycle failed (error_type=%s)",
+                    type(exc).__name__,
+                )
+
+
+full_backup_delivery_lock = threading.Lock()
+full_backup_telegram_scheduler = FullBackupTelegramScheduler()
+
+
 def full_backup_apply_command() -> str:
     """Return a root command only when every validated staging file is present."""
     stage_manager = FULL_BACKUP_RESTORE_DIR / "restore-manager.sqlite3"
@@ -1370,6 +1688,7 @@ def full_backup_page():
         recovery_env_path=str(FULL_BACKUP_RESTORE_DIR / "iranstock-watcher.env"),
         apply_command=full_backup_apply_command(),
         pre_restore_path=str(FULL_BACKUP_RESTORE_DIR / "pre-restore.zip"),
+        telegram_config=full_backup_telegram_summary(),
     )
 
 
@@ -1402,6 +1721,51 @@ def full_backup_download():
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Pragma"] = "no-cache"
     return response
+
+
+
+@bp.route("/full-backup/telegram/save", methods=["POST"])
+@login_required
+def full_backup_telegram_save():
+    try:
+        save_full_backup_telegram_config(request.form)
+        flash("تنظیمات ربات بک‌آپ ذخیره شد؛ زمان‌بندی از فاصلهٔ انتخاب‌شده ادامه پیدا می‌کند.", "success")
+    except Exception as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("panel.full_backup_page"))
+
+
+@bp.route("/full-backup/telegram/test", methods=["POST"])
+@login_required
+def full_backup_telegram_test():
+    try:
+        verify_full_backup_telegram_config()
+        flash(
+            "ربات با پراکسی اصلی پروژه به کانال وصل شد و پیام آزمایشی را با موفقیت فرستاد.",
+            "success",
+        )
+    except (TelegramAPIError, TelegramProxyError, FullBackupError, ValueError, RuntimeError) as exc:
+        detail = exc.description if isinstance(exc, TelegramAPIError) else str(exc)
+        flash("آزمایش ربات بک‌آپ ناموفق بود: " + detail[:400], "error")
+    except Exception as exc:
+        app.logger.warning("Backup bot verification failed (error_type=%s)", type(exc).__name__)
+        flash("آزمایش ربات بک‌آپ ناموفق بود؛ توکن، شناسهٔ کانال و دسترسی شبکه را بررسی کن.", "error")
+    return redirect(url_for("panel.full_backup_page"))
+
+
+@bp.route("/full-backup/telegram/send-now", methods=["POST"])
+@login_required
+def full_backup_telegram_send_now():
+    try:
+        config = read_full_backup_telegram_config()
+        if not config["bot_token"] or not config["channel_id"]:
+            raise ValueError("ابتدا توکن ربات بک‌آپ و شناسهٔ کانال را ذخیره کن.")
+        state_set("full_backup_manual_requested", True)
+        full_backup_telegram_scheduler.start()
+        flash("درخواست ارسال فوری ثبت شد؛ نتیجه در همین بخش نمایش داده می‌شود.", "success")
+    except Exception as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("panel.full_backup_page"))
 
 
 @bp.route("/full-backup/restore", methods=["POST"])
@@ -1876,6 +2240,8 @@ def bad_request(exc):
 
 
 init_db()
+if os.environ.get("IRANSTOCK_DISABLE_BACKGROUND_WORKERS") != "1":
+    full_backup_telegram_scheduler.start()
 if state_get("monitor_enabled", False):
     get_worker().start()
 

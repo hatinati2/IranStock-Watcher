@@ -60,6 +60,74 @@
         </section>
 
         <section class="panel">
+          <div class="config-panel-heading"><h2>ارسال زمان‌بندی‌شده به کانال تلگرام</h2></div>
+          <div class="panel-body">
+            <p>یک ربات مستقل برای بک‌آپ معرفی کن و آن را در کانال مقصد مدیر کن. فایل ZIP کامل با همان ربات به کانال ارسال می‌شود.</p>
+            <form method="post" action="{{ url_for('panel.full_backup_telegram_save') }}" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label for="backup-bot-token">توکن ربات اختصاصی بک‌آپ</label>
+              <input id="backup-bot-token" name="bot_token" type="password" value="" autocomplete="new-password"
+                     placeholder="{% if telegram_config.token_saved %}توکن قبلی ذخیره شده؛ برای تغییر، توکن جدید را وارد کن{% else %}توکن دریافتی از BotFather{% endif %}">
+              <label for="backup-channel-id">شناسه کانال مقصد</label>
+              <input id="backup-channel-id" name="channel_id" value="{{ telegram_config.channel_id }}"
+                     placeholder="@ChannelUsername یا -1001234567890" dir="ltr">
+              <label for="backup-interval">فاصله ارسال (دقیقه)</label>
+              <input id="backup-interval" name="interval_minutes" type="number" min="15" max="10080"
+                     value="{{ telegram_config.interval_minutes }}" required>
+              <label class="checkbox-row">
+                <input type="checkbox" name="enabled" value="on" {% if telegram_config.enabled %}checked{% endif %}>
+                فعال‌سازی ارسال خودکار
+              </label>
+              {% if telegram_config.token_saved %}
+              <label class="checkbox-row">
+                <input type="checkbox" name="clear_token" value="on">
+                حذف توکن ذخیره‌شده
+              </label>
+              {% endif %}
+              <button class="primary full" type="submit">ذخیره تنظیمات ارسال بک‌آپ</button>
+            </form>
+
+            <div class="panel-body diagnostics" style="padding:12px 0 0">
+              <div><span>وضعیت زمان‌بندی</span><strong>{% if telegram_config.enabled %}فعال{% else %}غیرفعال{% endif %}</strong></div>
+              <div><span>آخرین ارسال موفق</span><strong dir="ltr">{{ telegram_config.last_sent_at or "هنوز ارسال نشده" }}</strong></div>
+              <div><span>ارسال بعدی</span><strong dir="ltr">{{ telegram_config.next_run or "پس از فعال‌سازی زمان‌بندی" }}</strong></div>
+              {% if telegram_config.queued %}
+              <div><span>درخواست دستی</span><strong>در صف ارسال</strong></div>
+              {% endif %}
+            </div>
+            {% if telegram_config.last_error %}
+              <p class="flash error">آخرین خطای ارسال: {{ telegram_config.last_error }}</p>
+            {% endif %}
+
+            <div class="two-col" style="margin-top:14px">
+              <form method="post" action="{{ url_for('panel.full_backup_telegram_test') }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="secondary full" type="submit">آزمایش ربات و کانال</button>
+              </form>
+              <form method="post" action="{{ url_for('panel.full_backup_telegram_send_now') }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="primary full" type="submit">ارسال بک‌آپ همین حالا</button>
+              </form>
+            </div>
+            <p class="note">
+              فاصله را به دقیقه وارد کن؛ مثلاً ۶۰ یعنی هر یک ساعت. حداقل فاصله ۱۵ دقیقه است.
+              ربات باید در کانال مقصد دسترسی Administrator و اجازه انتشار پیام داشته باشد.
+              برای ارسال، هیچ پراکسی جداگانه‌ای تنظیم نمی‌شود و همان پراکسی اصلی بخش تنظیمات تلگرام پروژه، مثل ربات کاربران، استفاده خواهد شد.
+            </p>
+            <p class="note">
+              تنظیمات ربات بک‌آپ (توکن، کانال و زمان‌بندی) در فایل خصوصی سرور با مجوز محدود نگهداری می‌شوند و عمداً داخل ZIP قرار نمی‌گیرند؛
+              پس از بازیابی روی سرور جدید باید این تنظیمات را دوباره وارد کنی.
+              خود ZIP رمزگذاری نشده و شامل توکن‌ها و اطلاعات ورود پنل است؛ کانال مقصد را خصوصی و دسترسی آن را محدود نگه دار.
+              محدودیت فعلی Bot API برای بارگذاری فایل ۵۰ مگابایت است.
+            </p>
+            <p class="note">
+              پنل فعلی از HTTP استفاده می‌کند؛ توکن ربات را فقط از شبکهٔ مطمئن وارد کن و برای دسترسی از اینترنت عمومی،
+              ابتدا HTTPS را در لایهٔ معکوس‌پراکسی سرور فعال کن.
+            </p>
+          </div>
+        </section>
+
+        <section class="panel">
           <div class="config-panel-heading"><h2>بازیابی کامل روی همین سرور یا سرور جدید</h2></div>
           <div class="panel-body">
             <p>فایل ZIP بک‌آپ کامل با پسوند <code>.zip</code> را انتخاب کن؛ هیچ رمز جداگانه‌ای لازم نیست.</p>
