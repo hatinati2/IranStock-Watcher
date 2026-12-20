@@ -473,8 +473,71 @@ class UserBot:
             time.time(),
         )
 
-    def _send_main_menu(self, chat_id: int):
-        self.api.send_message(
+    def _send_or_edit_message(
+        self, chat_id: int, text: str, reply_markup: dict | None = None,
+        *, message_id: int | None = None,
+    ):
+        """Edit an existing bot UI message when possible, otherwise send one."""
+        if message_id is not None:
+            try:
+                return self.api.edit_message_text(
+                    chat_id, int(message_id), text, reply_markup
+                )
+            except TelegramAPIError as exc:
+                description = str(exc.description or "").casefold()
+                if exc.error_code == 400 and "message is not modified" in description:
+                    return {"message_id": int(message_id)}
+                recoverable = (
+                    "message to edit not found",
+                    "message can't be edited",
+                    "message can not be edited",
+                    "message_id_invalid",
+                )
+                if exc.error_code != 400 or not any(
+                    marker in description for marker in recoverable
+                ):
+                    raise
+        return self.api.send_message(chat_id, text, reply_markup)
+
+    def _symbol_flow_message_id(self, user_id: int) -> int | None:
+        raw = self.db.get_user_state(user_id, "symbol_flow_message_id")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    def _show_symbol_flow(
+        self, user_id: int, chat_id: int, text: str,
+        reply_markup: dict | None = None, *, message_id: int | None = None,
+    ) -> int | None:
+        target_id = message_id or self._symbol_flow_message_id(user_id)
+        result = self._send_or_edit_message(
+            chat_id, text, reply_markup, message_id=target_id
+        )
+        saved_id = result.get("message_id") if isinstance(result, dict) else None
+        if saved_id is None:
+            saved_id = target_id
+        if saved_id is not None:
+            self.db.set_user_state(user_id, "symbol_flow_message_id", str(saved_id))
+            return int(saved_id)
+        return None
+
+    def _clear_symbol_flow(self, user_id: int):
+        self.db.clear_user_state(user_id, "pending_action")
+        self.db.clear_user_state(user_id, "symbol_flow_message_id")
+
+    @staticmethod
+    def _symbol_flow_keyboard():
+        return {
+            "inline_keyboard": [
+                [{"text": "➕ جست‌وجوی نماد بعدی", "callback_data": "symbol:next"}],
+                [{"text": "✅ اتمام و مشاهده فهرست", "callback_data": "symbol:finish"}],
+            ]
+        }
+
+    def _send_main_menu(self, chat_id: int, message_id: int | None = None):
+        self._send_or_edit_message(
             chat_id,
             "عضویت شما تأیید شده است. از منوی زیر نمادهای موردعلاقه‌ات را مدیریت کن.",
             {
@@ -483,13 +546,25 @@ class UserBot:
                     [{"text": "📋 نمادهای من", "callback_data": "symbols:list"}],
                 ]
             },
+            message_id=message_id,
         )
 
-    def _send_symbol_list(self, user_id: int, chat_id: int):
+    def _send_symbol_list(
+        self, user_id: int, chat_id: int, message_id: int | None = None
+    ):
         symbols = self.db.get_user_symbols(user_id)
         if not symbols:
-            self.api.send_message(chat_id, "هنوز نمادی انتخاب نکرده‌ای.")
-            self._send_main_menu(chat_id)
+            self._send_or_edit_message(
+                chat_id,
+                "هنوز نمادی انتخاب نکرده‌ای.",
+                {
+                    "inline_keyboard": [
+                        [{"text": "🔎 جست‌وجو و افزودن نماد", "callback_data": "symbols:search"}],
+                        [{"text": "بازگشت به منو", "callback_data": "menu:main"}],
+                    ]
+                },
+                message_id=message_id,
+            )
             return
         lines = [f"• {item['symbol']} — {item['name']}" for item in symbols[:30]]
         text = "نمادهای انتخابی شما:\n" + "\n".join(lines)
@@ -500,29 +575,45 @@ class UserBot:
             for item in symbols[:30]
             if len(item["ins_code"]) <= 48
         ]
+        keyboard.append([{"text": "➕ افزودن نماد", "callback_data": "symbols:search"}])
         keyboard.append([{"text": "بازگشت به منو", "callback_data": "menu:main"}])
-        self.api.send_message(chat_id, text[:3900], {"inline_keyboard": keyboard})
+        self._send_or_edit_message(
+            chat_id, text[:3900], {"inline_keyboard": keyboard},
+            message_id=message_id,
+        )
 
-    def _begin_symbol_search(self, user_id: int, chat_id: int):
+    def _begin_symbol_search(
+        self, user_id: int, chat_id: int, message_id: int | None = None
+    ):
         self.db.set_user_state(user_id, "pending_action", "search_symbol")
-        self.api.send_message(
+        self._show_symbol_flow(
+            user_id,
             chat_id,
-            "نام یا نماد شرکت را برای جست‌وجو بفرست. (حداقل ۲ و حداکثر ۴۰ نویسه)",
+            "نام یا نماد شرکت را برای جست‌وجو بفرست. "
+            "بعد از هر انتخاب می‌توانی نماد بعدی را هم همین‌جا جست‌وجو کنی. "
+            "برای پایان، «اتمام و مشاهده فهرست» را بزن. "
+            "(حداقل ۲ و حداکثر ۴۰ نویسه)",
+            self._symbol_flow_keyboard(),
+            message_id=message_id,
         )
         self._log("INFO", "symbol_search", "search_prompt_shown", "ok", user_id=user_id)
 
     def _search_and_send_results(self, user_id: int, chat_id: int, query: str, correlation_id: str):
         started_at = time.monotonic()
         query = " ".join(query.split()).strip()
-        self.db.clear_user_state(user_id, "pending_action")
         if not 2 <= len(query) <= 40:
             self._log(
                 "WARNING", "symbol_search", "search_query_rejected", "invalid_length",
                 user_id=user_id, correlation_id=correlation_id,
                 details={"query_length": len(query)},
             )
-            self.api.send_message(chat_id, "عبارت جست‌وجو باید بین ۲ تا ۴۰ نویسه باشد. دوباره تلاش کن.")
-            self._begin_symbol_search(user_id, chat_id)
+            self._show_symbol_flow(
+                user_id,
+                chat_id,
+                "عبارت جست‌وجو باید بین ۲ تا ۴۰ نویسه باشد. "
+                "لطفاً نام نماد را دوباره بفرست یا فرایند را تمام کن.",
+                self._symbol_flow_keyboard(),
+            )
             return
         try:
             results = self.symbol_search(query)
@@ -535,8 +626,13 @@ class UserBot:
                     "duration_ms": round((time.monotonic() - started_at) * 1000),
                 },
             )
-            self.api.send_message(chat_id, "جست‌وجوی نماد در حال حاضر با خطا روبه‌رو شد. کمی بعد دوباره تلاش کن.")
-            self._send_main_menu(chat_id)
+            self._show_symbol_flow(
+                user_id,
+                chat_id,
+                "جست‌وجوی نماد فعلاً با خطا روبه‌رو شد. "
+                "کمی بعد نام نماد را دوباره بفرست یا فرایند را تمام کن.",
+                self._symbol_flow_keyboard(),
+            )
             return
 
         self._log(
@@ -550,8 +646,12 @@ class UserBot:
             },
         )
         if not results:
-            self.api.send_message(chat_id, "نمادی مطابق جست‌وجو پیدا نشد.")
-            self._send_main_menu(chat_id)
+            self._show_symbol_flow(
+                user_id,
+                chat_id,
+                "نمادی مطابق جست‌وجو پیدا نشد. نام نماد دیگری را بفرست.",
+                self._symbol_flow_keyboard(),
+            )
             return
 
         self.db.cache_symbol_candidates(
@@ -566,10 +666,12 @@ class UserBot:
                 "text": label or item["symbol"],
                 "callback_data": f"symbol:add:{item['ins_code']}",
             }])
-        keyboard.append([{"text": "بازگشت به منو", "callback_data": "menu:main"}])
-        self.api.send_message(
+        keyboard.append([{"text": "✅ اتمام و مشاهده فهرست", "callback_data": "symbol:finish"}])
+        keyboard.append([{"text": "📋 فهرست نمادهای من", "callback_data": "symbols:list"}])
+        self._show_symbol_flow(
+            user_id,
             chat_id,
-            "نتیجه جست‌وجو را انتخاب کن تا به فهرست شخصی تو اضافه شود:",
+            "نتیجه جست‌وجو را انتخاب کن. بعد از انتخاب، می‌توانی نماد بعدی را بدون شروع دوباره جست‌وجو اضافه کنی:",
             {"inline_keyboard": keyboard},
         )
 
@@ -591,7 +693,7 @@ class UserBot:
         text = str(message.get("text") or "").strip()
 
         if text.startswith("/start"):
-            self.db.clear_user_state(user_id, "pending_action")
+            self._clear_symbol_flow(user_id)
             self._log("INFO", "bot_updates", "start_received", "accepted", user_id=user_id, correlation_id=correlation_id)
             if self._has_access(user_id):
                 self._send_main_menu(chat_id)
@@ -604,15 +706,19 @@ class UserBot:
             return
 
         if text == "/menu":
-            self.db.clear_user_state(user_id, "pending_action")
-            self._send_main_menu(chat_id)
+            message_id = self._symbol_flow_message_id(user_id)
+            self._clear_symbol_flow(user_id)
+            self._send_main_menu(chat_id, message_id=message_id)
             return
         if text == "/symbols":
-            self.db.clear_user_state(user_id, "pending_action")
-            self._send_symbol_list(user_id, chat_id)
+            message_id = self._symbol_flow_message_id(user_id)
+            self._clear_symbol_flow(user_id)
+            self._send_symbol_list(user_id, chat_id, message_id=message_id)
             return
         if text == "/search":
-            self._begin_symbol_search(user_id, chat_id)
+            self._begin_symbol_search(
+                user_id, chat_id, message_id=self._symbol_flow_message_id(user_id)
+            )
             return
         if self.db.get_user_state(user_id, "pending_action") == "search_symbol" and text:
             self._search_and_send_results(user_id, chat_id, text, correlation_id)
@@ -627,6 +733,11 @@ class UserBot:
         message = callback.get("message") or {}
         chat = message.get("chat") or {}
         chat_id = chat.get("id")
+        message_id = message.get("message_id")
+        try:
+            message_id = int(message_id) if message_id is not None else None
+        except (TypeError, ValueError):
+            message_id = None
         data = str(callback.get("data") or "")
         if callback_id:
             try:
@@ -664,14 +775,22 @@ class UserBot:
             return
 
         if data == "menu:main":
-            self.db.clear_user_state(user_id, "pending_action")
-            self._send_main_menu(chat_id)
+            self._clear_symbol_flow(user_id)
+            self._send_main_menu(chat_id, message_id=message_id)
             return
         if data == "symbols:search":
-            self._begin_symbol_search(user_id, chat_id)
+            self._begin_symbol_search(user_id, chat_id, message_id=message_id)
             return
         if data == "symbols:list":
-            self._send_symbol_list(user_id, chat_id)
+            self._clear_symbol_flow(user_id)
+            self._send_symbol_list(user_id, chat_id, message_id=message_id)
+            return
+        if data == "symbol:next":
+            self._begin_symbol_search(user_id, chat_id, message_id=message_id)
+            return
+        if data == "symbol:finish":
+            self._clear_symbol_flow(user_id)
+            self._send_symbol_list(user_id, chat_id, message_id=message_id)
             return
 
         if data.startswith("symbol:add:"):
@@ -680,8 +799,14 @@ class UserBot:
                 user_id=user_id, ins_code=ins_code, now=time.time()
             )
             if not candidate:
-                self.api.send_message(chat_id, "نتیجه جست‌وجو منقضی شده است؛ دوباره نماد را جست‌وجو کن.")
-                self._send_main_menu(chat_id)
+                self.db.set_user_state(user_id, "pending_action", "search_symbol")
+                self._show_symbol_flow(
+                    user_id,
+                    chat_id,
+                    "نتیجه جست‌وجو منقضی شده است. نام نماد را دوباره بفرست.",
+                    self._symbol_flow_keyboard(),
+                    message_id=message_id,
+                )
                 return
             added = self.db.add_symbol(
                 user_id=user_id,
@@ -696,11 +821,16 @@ class UserBot:
                 user_id=user_id, correlation_id=correlation_id,
                 details={"symbol": candidate["symbol"], "ins_code": candidate["ins_code"]},
             )
-            self.api.send_message(
+            self.db.set_user_state(user_id, "pending_action", "search_symbol")
+            self._show_symbol_flow(
+                user_id,
                 chat_id,
-                f"نماد {candidate['symbol']} " + ("به فهرست شخصی تو اضافه شد." if added else "از قبل در فهرست تو وجود دارد."),
+                f"✅ نماد {candidate['symbol']} "
+                + ("به فهرست شخصی تو اضافه شد." if added else "از قبل در فهرست تو وجود دارد.")
+                + "\n\nبرای افزودن نماد بعدی، نام یا نماد آن را همین‌جا بفرست.",
+                self._symbol_flow_keyboard(),
+                message_id=message_id,
             )
-            self._send_main_menu(chat_id)
             return
 
         if data.startswith("symbol:remove:"):
@@ -712,8 +842,8 @@ class UserBot:
                 user_id=user_id, correlation_id=correlation_id,
                 details={"ins_code": ins_code},
             )
-            self.api.send_message(chat_id, "نماد از فهرست تو حذف شد." if removed else "این نماد در فهرست تو نبود.")
-            self._send_symbol_list(user_id, chat_id)
+            self._clear_symbol_flow(user_id)
+            self._send_symbol_list(user_id, chat_id, message_id=message_id)
             return
 
     def run(self, stop_event=None):

@@ -158,6 +158,19 @@ class TelegramBotAPI:
             payload["reply_markup"] = reply_markup
         return self.call("sendMessage", payload)
 
+    def edit_message_text(
+        self, chat_id: int, message_id: int, text: str,
+        reply_markup: dict | None = None,
+    ):
+        payload = {
+            "chat_id": int(chat_id),
+            "message_id": int(message_id),
+            "text": str(text),
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self.call("editMessageText", payload)
+
     def send_document(
         self,
         chat_id: int | str,

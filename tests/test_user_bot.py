@@ -38,6 +38,7 @@ class FakeTelegramAPI:
         self.member = member or {"status": "member"}
         self.member_error = member_error
         self.messages = []
+        self.edits = []
         self.callbacks = []
         self.member_calls = []
         self.send_error = None
@@ -66,6 +67,10 @@ class FakeTelegramAPI:
             raise self.send_error
         self.messages.append((chat_id, text, reply_markup))
         return {"message_id": len(self.messages)}
+
+    def edit_message_text(self, chat_id, message_id, text, reply_markup=None):
+        self.edits.append((chat_id, int(message_id), text, reply_markup))
+        return {"message_id": int(message_id)}
 
     def answer_callback_query(self, callback_query_id, text=""):
         self.callbacks.append((callback_query_id, text))
@@ -401,6 +406,28 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(raised.exception.method, "getChatMember")
         self.assertEqual(raised.exception.description, "Bad Request: chat not found")
 
+    def test_edit_message_text_uses_bot_api_and_inline_keyboard(self):
+        session = FakeTelegramSession({
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: test edit request",
+        })
+        api = TelegramBotAPI("123456:TEST_TOKEN", session=session)
+        markup = {"inline_keyboard": [[{"text": "Done", "callback_data": "symbol:finish"}]]}
+
+        with self.assertRaises(TelegramAPIError) as raised:
+            api.edit_message_text(10101, 77, "نماد بعدی", markup)
+
+        self.assertEqual(raised.exception.method, "editMessageText")
+        url, options = session.calls[0]
+        self.assertTrue(url.endswith("/editMessageText"))
+        self.assertEqual(options["json"], {
+            "chat_id": 10101,
+            "message_id": 77,
+            "text": "نماد بعدی",
+            "reply_markup": markup,
+        })
+
     def test_send_document_uses_configured_proxy_and_multipart_upload(self):
         class DocumentResponse:
             status_code = 200
@@ -571,14 +598,19 @@ class UserBotIsolationTests(unittest.TestCase):
             },
         })
 
-    def press_callback(self, user_id: int, update_id: int, data: str):
+    def press_callback(
+        self, user_id: int, update_id: int, data: str, message_id: int | None = None
+    ):
         self.bot.process_update({
             "update_id": update_id,
             "callback_query": {
                 "id": f"callback-{update_id}",
                 "data": data,
                 "from": {"id": user_id},
-                "message": {"chat": {"id": user_id, "type": "private"}},
+                "message": {
+                    "message_id": message_id,
+                    "chat": {"id": user_id, "type": "private"},
+                },
             },
         })
 
@@ -602,7 +634,7 @@ class UserBotIsolationTests(unittest.TestCase):
         }]
         self.press_callback(10101, 21, "symbols:search")
         self.send_private_text(10101, 22, "فولاد")
-        self.assertEqual(self.db.get_user_state(10101, "pending_action"), "")
+        self.assertEqual(self.db.get_user_state(10101, "pending_action"), "search_symbol")
         candidate = self.db.get_symbol_candidate(
             user_id=10101, ins_code="ins-101", now=__import__("time").time()
         )
@@ -613,7 +645,54 @@ class UserBotIsolationTests(unittest.TestCase):
             [x["symbol"] for x in self.db.get_user_symbols(10101)],
             ["فولاد"],
         )
-        self.assertTrue(any("به فهرست شخصی تو اضافه شد" in item[1] for item in self.api.messages))
+        self.assertTrue(any("به فهرست شخصی تو اضافه شد" in item[2] for item in self.api.edits))
+        self.assertEqual(self.db.get_user_state(10101, "pending_action"), "search_symbol")
+
+    def test_symbol_add_flow_supports_multiple_symbols_in_one_message(self):
+        self.activate_user(10111, 24)
+        results = {
+            "فولاد": [{
+                "ins_code": "ins-multi-1",
+                "symbol": "فولاد",
+                "name": "فولاد مبارکه",
+                "flow": "بورس",
+            }],
+            "فملی": [{
+                "ins_code": "ins-multi-2",
+                "symbol": "فملی",
+                "name": "ملی صنایع مس ایران",
+                "flow": "بورس",
+            }],
+        }
+        self.bot.symbol_search = lambda query: results.get(query, [])
+
+        # Keep one bot message for the complete add-symbol flow.
+        self.press_callback(10111, 25, "symbols:search", message_id=900)
+        self.send_private_text(10111, 26, "فولاد")
+        self.assertEqual(self.api.edits[-1][1], 900)
+        self.assertIn("نتیجه جست‌وجو", self.api.edits[-1][2])
+
+        self.press_callback(10111, 27, "symbol:add:ins-multi-1", message_id=900)
+        self.assertEqual(self.db.get_user_state(10111, "pending_action"), "search_symbol")
+        self.assertIn("نماد بعدی", self.api.edits[-1][2])
+
+        # The next symbol can be sent directly without reopening Search.
+        self.send_private_text(10111, 28, "فملی")
+        self.assertEqual(self.api.edits[-1][1], 900)
+        self.assertIn("نتیجه جست‌وجو", self.api.edits[-1][2])
+        self.press_callback(10111, 29, "symbol:add:ins-multi-2", message_id=900)
+
+        self.assertEqual(
+            {item["symbol"] for item in self.db.get_user_symbols(10111)},
+            {"فولاد", "فملی"},
+        )
+        self.assertEqual(self.db.get_user_state(10111, "pending_action"), "search_symbol")
+
+        self.press_callback(10111, 30, "symbol:finish", message_id=900)
+        self.assertEqual(self.db.get_user_state(10111, "pending_action"), "")
+        self.assertEqual(self.db.get_user_state(10111, "symbol_flow_message_id"), "")
+        self.assertIn("نمادهای انتخابی شما", self.api.edits[-1][2])
+        self.assertTrue(all(item[1] == 900 for item in self.api.edits))
 
     def test_user_cannot_add_another_users_search_candidate(self):
         self.activate_user(10101, 30)
@@ -630,7 +709,10 @@ class UserBotIsolationTests(unittest.TestCase):
 
         self.assertEqual(self.db.get_user_symbols(20202), [])
         self.assertEqual(self.db.get_user_symbols(10101), [])
-        self.assertTrue(any("منقضی شده" in item[1] for item in self.api.messages))
+        self.assertTrue(
+            any("منقضی شده" in item[1] for item in self.api.messages)
+            or any("منقضی شده" in item[2] for item in self.api.edits)
+        )
 
     def test_unverified_user_cannot_open_symbol_search(self):
         self.bot.process_update({
