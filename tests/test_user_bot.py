@@ -821,6 +821,53 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertIsNone(second_details["http_status"])
         self.assertTrue(second_details["cooldown_already_active"])
 
+    def test_codal_rate_limit_fallback_only_retries_failed_and_unscanned_symbols(self):
+        for user_id, symbol in enumerate(("A", "B", "C", "D"), start=77111):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+            self.db.add_symbol(
+                user_id=user_id,
+                ins_code=f"ins-{symbol}",
+                symbol=symbol,
+            )
+
+        class RateLimitedAfterTwoSession(FakeMarketSession):
+            def __init__(self):
+                super().__init__()
+                self.codal_symbols = []
+                self.prepared_ins_codes = []
+
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                if "search.codal.ir" in url:
+                    symbol = kwargs["params"]["Symbol"]
+                    self.codal_symbols.append(symbol)
+                    if symbol == "C":
+                        return FakeResponse({"message": "rate limited"}, status_code=429)
+                    return FakeResponse({"Letters": [], "Total": "0"})
+                if "GetPreparedDataByInsCode/" in url:
+                    ins_code = url.rstrip("/").split("/")[-1]
+                    self.prepared_ins_codes.append(ins_code)
+                    return FakeResponse({"preparedData": []})
+                raise AssertionError(f"Unexpected market-data URL: {url}")
+
+        session = RateLimitedAfterTwoSession()
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        result = collector.poll_codal_with_fallback()
+
+        # A and B completed successfully before C hit HTTP 429. Only C and
+        # the unscanned D should be retried through the TSETMC fallback.
+        self.assertEqual(session.codal_symbols, ["A", "B", "C"])
+        self.assertEqual(session.prepared_ins_codes, ["ins-C", "ins-D"])
+        self.assertEqual(result["failed_symbols"], ["C", "D"])
+        self.assertEqual(result["fallback_symbols"], 2)
+        self.assertEqual(result["fallback_errors"], 0)
+
     def test_codal_rate_limit_uses_one_hour_fallback_and_persists_across_restart(self):
         class RateLimitedSession:
             def __init__(self):
