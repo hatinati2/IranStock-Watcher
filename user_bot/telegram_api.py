@@ -1,6 +1,7 @@
 """Small Telegram Bot API client; never logs the bot token or request URL."""
 from __future__ import annotations
 
+import io
 import logging
 import time
 
@@ -156,6 +157,76 @@ class TelegramBotAPI:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         return self.call("sendMessage", payload)
+
+    def send_document(
+        self,
+        chat_id: int | str,
+        filename: str,
+        content: bytes,
+        *,
+        caption: str = "",
+        timeout: tuple[float, float] = (10, 300),
+    ):
+        """Upload a document through the configured Bot API proxy."""
+        if not isinstance(content, bytes):
+            raise TypeError("Document content must be bytes.")
+        started_at = time.monotonic()
+        document_stream = io.BytesIO(content)
+        request_options = {
+            "data": {"chat_id": str(chat_id), "caption": str(caption)[:1024]},
+            "files": {
+                "document": (
+                    str(filename),
+                    document_stream,
+                    "application/zip",
+                )
+            },
+            "timeout": timeout,
+        }
+        if self._proxies:
+            request_options["proxies"] = self._proxies
+        try:
+            response = self._session.post(
+                f"https://api.telegram.org/bot{self._token}/sendDocument",
+                **request_options,
+            )
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise TelegramAPIError(
+                    response.status_code,
+                    "Telegram returned a non-JSON response.",
+                    method="sendDocument",
+                ) from exc
+            if not isinstance(body, dict) or not body.get("ok"):
+                error_code = body.get("error_code") if isinstance(body, dict) else response.status_code
+                description = (
+                    body.get("description", "Telegram API request failed.")
+                    if isinstance(body, dict)
+                    else "Telegram API request failed."
+                )
+                parameters = body.get("parameters") if isinstance(body, dict) else {}
+                retry_after = (parameters or {}).get("retry_after")
+                try:
+                    retry_after = int(retry_after) if retry_after is not None else None
+                except (TypeError, ValueError):
+                    retry_after = None
+                raise TelegramAPIError(
+                    error_code,
+                    str(description)[:300],
+                    retry_after=retry_after,
+                    method="sendDocument",
+                )
+            return body.get("result")
+        except Exception as exc:
+            LOGGER.warning(
+                "telegram_api_call_failed method=sendDocument error_type=%s duration_ms=%s",
+                type(exc).__name__,
+                round((time.monotonic() - started_at) * 1000),
+            )
+            raise
+        finally:
+            document_stream.close()
 
     def get_chat_member(self, chat_id: str, user_id: int):
         return self.call(
