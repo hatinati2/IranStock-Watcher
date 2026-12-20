@@ -2240,6 +2240,8 @@ def bad_request(exc):
 
 
 init_db()
+if os.environ.get("IRANSTOCK_DISABLE_BACKGROUND_WORKERS") != "1":
+    full_backup_telegram_scheduler.start()
 if state_get("monitor_enabled", False):
     get_worker().start()
 
