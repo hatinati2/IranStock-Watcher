@@ -70,7 +70,8 @@
                      placeholder="{% if telegram_config.token_saved %}توکن قبلی ذخیره شده؛ برای تغییر، توکن جدید را وارد کن{% else %}توکن دریافتی از BotFather{% endif %}">
               <label for="backup-channel-id">شناسه کانال مقصد</label>
               <input id="backup-channel-id" name="channel_id" value="{{ telegram_config.channel_id }}"
-                     placeholder="@ChannelUsername یا -1001234567890" dir="ltr">
+                     placeholder="@ChannelUsername، -100... یا لینک پست خصوصی t.me/c/.../..." dir="ltr">
+              <p class="note">برای کانال خصوصی، لینک یکی از پست‌ها را از داخل کانال با «Copy Link» کپی و اینجا وارد کن؛ پنل شناسهٔ عددی کانال را خودش استخراج می‌کند. لینک دعوت <code>t.me/+...</code> به‌تنهایی شناسهٔ کانال را ندارد.</p>
               <label for="backup-interval">فاصله ارسال (دقیقه)</label>
               <input id="backup-interval" name="interval_minutes" type="number" min="15" max="10080"
                      value="{{ telegram_config.interval_minutes }}" required>

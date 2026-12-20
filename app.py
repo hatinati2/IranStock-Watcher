@@ -1368,6 +1368,34 @@ def read_full_backup_telegram_config() -> dict:
     return result
 
 
+def _normalize_backup_channel_id(value: str) -> str:
+    """Accept a private channel post link and convert it to a Bot API chat ID."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+
+    candidate = raw if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", raw) else "https://" + raw
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+    except ValueError:
+        parsed = None
+
+    allowed_hosts = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
+    if parsed and parsed.hostname and parsed.hostname.lower() in allowed_hosts:
+        invite_match = re.fullmatch(r"/\+([A-Za-z0-9_-]+)/*", parsed.path)
+        if invite_match:
+            raise ValueError(
+                "لینک دعوت خصوصی (t.me/+) شناسهٔ کانال را در خود ندارد. "
+                "از داخل کانال روی یکی از پست‌ها «Copy Link» بزن و لینک پست "
+                "با قالب https://t.me/c/1234567890/8080 را وارد کن."
+            )
+        post_match = re.fullmatch(r"/c/([0-9]{5,})/[0-9]+/*", parsed.path)
+        if post_match:
+            return "-100" + post_match.group(1)
+
+    return raw
+
+
 def _valid_backup_channel_id(value: str) -> bool:
     return bool(
         re.fullmatch(r"@[A-Za-z0-9_]{5,32}", value)
@@ -1382,7 +1410,7 @@ def save_full_backup_telegram_config(form) -> dict:
         token = ""
     else:
         token = submitted_token or current["bot_token"]
-    channel_id = str(form.get("channel_id", "") or "").strip()
+    channel_id = _normalize_backup_channel_id(form.get("channel_id", ""))
     try:
         interval = int(str(form.get("interval_minutes", "60")).strip())
     except (TypeError, ValueError) as exc:
@@ -1392,7 +1420,10 @@ def save_full_backup_telegram_config(form) -> dict:
     if token and not re.fullmatch(r"[0-9]{6,}:[A-Za-z0-9_-]{20,}", token):
         raise ValueError("توکن ربات بک‌آپ معتبر نیست.")
     if channel_id and not _valid_backup_channel_id(channel_id):
-        raise ValueError("شناسهٔ کانال باید به شکل @Channel یا -100... باشد.")
+        raise ValueError(
+            "مقصد باید @Channel، شناسهٔ عددی -100... یا لینک یک پست خصوصی "
+            "به شکل https://t.me/c/1234567890/8080 باشد؛ لینک دعوت t.me/+ کافی نیست."
+        )
     enabled = form.get("enabled") == "on"
     if enabled and (not token or not channel_id):
         raise ValueError("برای فعال‌کردن زمان‌بندی، توکن ربات و شناسهٔ کانال را وارد کن.")
