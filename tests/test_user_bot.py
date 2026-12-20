@@ -416,6 +416,7 @@ class UserBotIsolationTests(unittest.TestCase):
 
             def post(self, url, **kwargs):
                 self.calls.append((url, kwargs))
+                self.uploaded_bytes = kwargs["files"]["document"][1].getvalue()
                 return DocumentResponse()
 
             def close(self):
@@ -448,7 +449,7 @@ class UserBotIsolationTests(unittest.TestCase):
         )
         filename, stream, mime_type = options["files"]["document"]
         self.assertEqual(filename, "backup.zip")
-        self.assertEqual(stream.getvalue(), b"PK\\x03\\x04backup")
+        self.assertEqual(session.uploaded_bytes, b"PK\\x03\\x04backup")
         self.assertTrue(stream.closed)
         self.assertEqual(mime_type, "application/zip")
         self.assertFalse(session.trust_env)
