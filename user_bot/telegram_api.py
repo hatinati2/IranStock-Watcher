@@ -135,6 +135,12 @@ class TelegramBotAPI:
     def get_me(self):
         return self.call("getMe")
 
+    def set_my_commands(self, commands: list[dict]):
+        return self.call("setMyCommands", {"commands": commands})
+
+    def set_chat_menu_button(self, menu_button: dict):
+        return self.call("setChatMenuButton", {"menu_button": menu_button})
+
     def get_updates(self, *, offset: int, timeout: int = 25):
         return self.call(
             "getUpdates",
