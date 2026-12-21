@@ -315,6 +315,55 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertTrue(all(not thread.is_alive() for thread in threads))
         self.assertEqual(max_active, 1)
 
+    def test_tsetmc_request_gate_prioritizes_observer_over_codal_fallback(self):
+        gate = TSETMCRequestGate(minimum_interval_seconds=0)
+        first_started = threading.Event()
+        release_first = threading.Event()
+        order = []
+
+        class FakeSession:
+            def get(self, url, **kwargs):
+                name = url.rsplit("/", 1)[-1]
+                order.append(name)
+                if name == "first":
+                    first_started.set()
+                    release_first.wait(2)
+                return {"name": name}
+
+        session = FakeSession()
+        first = threading.Thread(
+            target=gate.get,
+            args=(session, "https://tsetmc.test/first"),
+        )
+        fallback = threading.Thread(
+            target=gate.get,
+            args=(session, "https://tsetmc.test/fallback"),
+        )
+        observer = threading.Thread(
+            target=gate.get,
+            kwargs={
+                "session": session,
+                "url": "https://tsetmc.test/observer",
+                "priority": "high",
+            },
+        )
+
+        first.start()
+        self.assertTrue(first_started.wait(1))
+        fallback.start()
+        time.sleep(0.03)
+        observer.start()
+        time.sleep(0.03)
+        release_first.set()
+
+        for thread in (first, fallback, observer):
+            thread.join(2)
+
+        self.assertTrue(
+            all(not thread.is_alive() for thread in (first, fallback, observer))
+        )
+        self.assertEqual(order, ["first", "observer", "fallback"])
+
     def test_startup_registers_persistent_telegram_command_menu(self):
         stop_event = threading.Event()
         stop_event.set()
