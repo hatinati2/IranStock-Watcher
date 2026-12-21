@@ -967,8 +967,11 @@ def monitor_cycle():
     try:
         dispatch_outbox()
         state_set("telegram_last_error", "")
+        resolve_alert("panel.telegram.dispatch", "چرخه ارسال پیام‌های تلگرام پنل دوباره موفق شد.")
     except Exception as exc:
         state_set("telegram_last_error", str(exc)[:500])
+        report_alert("panel.telegram.dispatch", "چرخه ارسال پیام‌های تلگرام پنل با خطا روبه‌رو شد.",
+                     f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}")
 
 
 class MonitorWorker:
