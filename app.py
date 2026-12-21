@@ -784,7 +784,13 @@ def dispatch_outbox():
                             "UPDATE deliveries SET status='sent', attempts=attempts+1, last_error='', sent_at=? WHERE id=?",
                             (datetime.now().isoformat(timespec="seconds"), row["delivery_id"]),
                         )
+                    resolve_alert("panel.telegram.delivery", "ارسال اعلان‌های تلگرام پنل دوباره موفق شد.")
                 except Exception as exc:
+                    report_alert(
+                        "panel.telegram.delivery",
+                        "ارسال اعلان تلگرام پنل ناموفق است.",
+                        f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}",
+                    )
                     attempts = int(row["attempts"]) + 1
                     delay = min(900, max(10, 2 ** min(attempts, 9)))
                     retry_match = re.search(r"محدودیت تلگرام؛\\s*(\\d+)\\s*ثانیه", str(exc))
@@ -938,6 +944,10 @@ def monitor_cycle():
         state_set("tsetmc_last_error", "")
     except Exception as exc:
         state_set("tsetmc_last_error", str(exc)[:500])
+        report_alert("panel.collector.tsetmc", "دریافت اطلاعات TSETMC ناموفق است.",
+                     f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}")
+    else:
+        resolve_alert("panel.collector.tsetmc", "دریافت اطلاعات TSETMC به حالت عادی برگشت.")
     if settings.get("codal_enabled") == "1":
         last_codal = float(state_get("codal_last_poll_epoch", 0) or 0)
         codal_interval = max(60, min(1800, int(settings.get("codal_interval", "120") or 120)))
@@ -947,8 +957,11 @@ def monitor_cycle():
                 state_set("codal_last_ok", datetime.now().isoformat(timespec="seconds"))
                 state_set("codal_last_error", "")
                 state_set("codal_last_poll_epoch", time.time())
+                resolve_alert("panel.collector.codal", "دریافت اطلاعیه‌های کدال به حالت عادی برگشت.")
             except Exception as exc:
                 state_set("codal_last_error", str(exc)[:500])
+                report_alert("panel.collector.codal", "دریافت اطلاعیه‌های کدال ناموفق است.",
+                             f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}")
                 # Back off briefly after a failed pass instead of hammering Codal.
                 state_set("codal_last_poll_epoch", time.time() - max(0, codal_interval - 60))
     try:
@@ -984,7 +997,13 @@ class MonitorWorker:
         state_set("monitor_last_error", "")
         while not self.stop_event.is_set():
             started = time.monotonic()
-            monitor_cycle()
+            try:
+                monitor_cycle()
+                resolve_alert("panel.monitor.crash", "چرخه پایش پنل دوباره اجرا شد.")
+            except Exception as exc:
+                state_set("monitor_last_error", sanitize_alert_detail(exc))
+                report_alert("panel.monitor.crash", "چرخه اصلی پایش پنل با خطای پیش‌بینی‌نشده روبه‌رو شد.",
+                             f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}", "CRITICAL")
             settings = get_settings()
             interval = max(20, min(600, int(settings.get("poll_interval", "45") or 45)))
             elapsed = time.monotonic() - started
@@ -2039,6 +2058,7 @@ class FullBackupTelegramScheduler:
                         datetime.now().isoformat(timespec="seconds"),
                     )
                     state_set("full_backup_last_error", "")
+                    resolve_alert("panel.full_backup.telegram", "ارسال بک‌آپ کامل دوباره موفق شد.")
                     state_set("full_backup_last_size_bytes", result["size_bytes"])
                     app.logger.info(
                         "Full backup sent to configured Telegram channel "
@@ -2054,6 +2074,8 @@ class FullBackupTelegramScheduler:
                     else:
                         error_text = "خطای داخلی " + type(exc).__name__
                     state_set("full_backup_last_error", error_text[:500])
+                    report_alert("panel.full_backup.telegram", "ارسال زمان‌بندی‌شده بک‌آپ کامل ناموفق است.",
+                                 f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(error_text)}")
                     app.logger.warning(
                         "Scheduled full backup failed (error_type=%s)",
                         type(exc).__name__,
@@ -2516,9 +2538,15 @@ def user_bot_service(action):
             "disable": "غیرفعال‌سازی شروع خودکار",
         }
         flash(f"درخواست «{labels[action]}» برای سرویس مستقل ربات اجرا شد.", "success")
+        state_set("alerts_user_bot_expected_running", action in {"start", "restart", "enable"})
+        state_set("alerts_user_bot_expected_since", time.time())
+        if action in {"start", "restart", "enable"}:
+            resolve_alert("userbot.service", "درخواست راه‌اندازی ربات کاربران انجام شد.")
     except (UserBotConfigurationError, ValueError) as exc:
         flash(str(exc), "error")
     except Exception as exc:
+        report_alert("userbot.service_control", "عملیات مدیریت سرویس ربات کاربران ناموفق است.",
+                     f"عملیات: {action}\nنوع خطا: {type(exc).__name__}")
         app.logger.warning(
             "User-bot service action failed (action=%s, type=%s)",
             action,
@@ -2672,9 +2700,18 @@ def bad_request(exc):
     return str(getattr(exc, "description", "درخواست نامعتبر است.")), 400
 
 
+@app.errorhandler(500)
+def internal_server_error(exc):
+    original = getattr(exc, "original_exception", None)
+    detail = f"نوع خطا: {type(original).__name__}" if original else "خطای داخلی بدون جزئیات بیشتر."
+    report_alert("panel.http.500", "خطای داخلی در پنل وب رخ داده است.", detail, "CRITICAL")
+    return "خطای داخلی سرور رخ داد؛ رخداد برای بررسی ثبت شد.", 500
+
+
 init_db()
 if os.environ.get("IRANSTOCK_DISABLE_BACKGROUND_WORKERS") != "1":
     full_backup_telegram_scheduler.start()
+    alert_outbox_worker.start()
 if state_get("monitor_enabled", False):
     get_worker().start()
 
