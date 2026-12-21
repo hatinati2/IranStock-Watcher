@@ -499,6 +499,43 @@ class UserBot:
                     raise
         return self.api.send_message(chat_id, text, reply_markup)
 
+    def _send_new_symbol_flow(
+        self, user_id: int, chat_id: int, text: str,
+        reply_markup: dict | None = None,
+    ) -> int | None:
+        """Reply with a fresh message below the user's latest symbol query.
+
+        Retire the previous flow message's inline keyboard first so old search
+        results cannot be selected after a newer query has been submitted.
+        """
+        previous_id = self._symbol_flow_message_id(user_id)
+        if previous_id is not None:
+            try:
+                self.api.edit_message_reply_markup(
+                    chat_id, previous_id, {"inline_keyboard": []}
+                )
+            except TelegramAPIError as exc:
+                description = str(exc.description or "").casefold()
+                recoverable = (
+                    "message is not modified",
+                    "message to edit not found",
+                    "message can't be edited",
+                    "message can not be edited",
+                    "message_id_invalid",
+                )
+                if exc.error_code != 400 or not any(
+                    marker in description for marker in recoverable
+                ):
+                    raise
+
+        result = self.api.send_message(chat_id, text, reply_markup)
+        saved_id = result.get("message_id") if isinstance(result, dict) else None
+        if saved_id is None:
+            self.db.clear_user_state(user_id, "symbol_flow_message_id")
+            return None
+        self.db.set_user_state(user_id, "symbol_flow_message_id", str(saved_id))
+        return int(saved_id)
+
     def _symbol_flow_message_id(self, user_id: int) -> int | None:
         raw = self.db.get_user_state(user_id, "symbol_flow_message_id")
         try:
@@ -607,7 +644,7 @@ class UserBot:
                 user_id=user_id, correlation_id=correlation_id,
                 details={"query_length": len(query)},
             )
-            self._show_symbol_flow(
+            self._send_new_symbol_flow(
                 user_id,
                 chat_id,
                 "عبارت جست‌وجو باید بین ۲ تا ۴۰ نویسه باشد. "
@@ -626,7 +663,7 @@ class UserBot:
                     "duration_ms": round((time.monotonic() - started_at) * 1000),
                 },
             )
-            self._show_symbol_flow(
+            self._send_new_symbol_flow(
                 user_id,
                 chat_id,
                 "جست‌وجوی نماد فعلاً با خطا روبه‌رو شد. "
@@ -646,7 +683,7 @@ class UserBot:
             },
         )
         if not results:
-            self._show_symbol_flow(
+            self._send_new_symbol_flow(
                 user_id,
                 chat_id,
                 "نمادی مطابق جست‌وجو پیدا نشد. نام نماد دیگری را بفرست.",
@@ -668,7 +705,7 @@ class UserBot:
             }])
         keyboard.append([{"text": "✅ اتمام و مشاهده فهرست", "callback_data": "symbol:finish"}])
         keyboard.append([{"text": "📋 فهرست نمادهای من", "callback_data": "symbols:list"}])
-        self._show_symbol_flow(
+        self._send_new_symbol_flow(
             user_id,
             chat_id,
             "نتیجه جست‌وجو را انتخاب کن. بعد از انتخاب، می‌توانی نماد بعدی را بدون شروع دوباره جست‌وجو اضافه کنی:",
