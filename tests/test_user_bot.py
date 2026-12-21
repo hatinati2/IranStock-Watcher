@@ -353,7 +353,10 @@ class UserBotIsolationTests(unittest.TestCase):
         fallback.start()
         time.sleep(0.03)
         observer.start()
-        time.sleep(0.03)
+        deadline = time.monotonic() + 1
+        while gate._high_priority_waiters == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(gate._high_priority_waiters, 1)
         release_first.set()
 
         for thread in (first, fallback, observer):
