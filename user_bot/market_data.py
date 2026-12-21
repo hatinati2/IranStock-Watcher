@@ -208,28 +208,51 @@ class CodalRateLimitError(RuntimeError):
 
 
 class TSETMCRequestGate:
-    """Serialize TSETMC CDN requests shared by the independent collectors."""
+    """Serialize TSETMC CDN requests and prioritize market-supervisor polling."""
 
     def __init__(self, *, minimum_interval_seconds: float = 0.35):
         self.minimum_interval_seconds = max(0.0, float(minimum_interval_seconds))
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
+        self._request_in_progress = False
+        self._high_priority_waiters = 0
         self._next_request_at = 0.0
 
-    def get(self, session, url: str, **kwargs):
-        # Separate collector sessions avoid cross-thread Session sharing. This
-        # gate only coordinates request timing to the shared TSETMC endpoints.
-        with self._lock:
-            delay = self._next_request_at - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+    def get(self, session, url: str, *, priority: str = "normal", **kwargs):
+        # TSETMC message collection is high priority. Codal's prepared-data
+        # fallback is lower priority, so a busy fallback cannot repeatedly
+        # get ahead of the actual market-supervisor collector.
+        high_priority = priority == "high"
+        with self._condition:
+            if high_priority:
+                self._high_priority_waiters += 1
             try:
-                return session.get(url, **kwargs)
+                while True:
+                    delay = self._next_request_at - time.monotonic()
+                    can_start = (
+                        not self._request_in_progress
+                        and delay <= 0
+                        and (high_priority or self._high_priority_waiters == 0)
+                    )
+                    if can_start:
+                        self._request_in_progress = True
+                        break
+                    self._condition.wait(timeout=delay if delay > 0 else None)
             finally:
+                if high_priority:
+                    self._high_priority_waiters -= 1
+                    self._condition.notify_all()
+
+        try:
+            return session.get(url, **kwargs)
+        finally:
+            with self._condition:
                 # Also throttle after failures so concurrent fallback retries
                 # cannot create a burst against the same CDN host.
+                self._request_in_progress = False
                 self._next_request_at = (
                     time.monotonic() + self.minimum_interval_seconds
                 )
+                self._condition.notify_all()
 
 
 class UserMarketCollector:
@@ -293,9 +316,13 @@ class UserMarketCollector:
             close()
 
     def _get_json(self, url: str) -> dict:
+        priority = (
+            "high" if "/Msg/GetMsgByInsCode/" in url else "normal"
+        )
         response = self.tsetmc_request_gate.get(
             self.session,
             url,
+            priority=priority,
             timeout=20,
             headers={
                 "User-Agent": USER_AGENT,
