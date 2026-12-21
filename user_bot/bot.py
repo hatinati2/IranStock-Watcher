@@ -789,8 +789,18 @@ class UserBot:
             self._begin_symbol_search(user_id, chat_id, message_id=message_id)
             return
         if data == "symbol:finish":
+            # Keep the final list as the newest chat message, after the user's
+            # last typed symbol. Close the older interactive flow message first.
+            flow_message_id = message_id or self._symbol_flow_message_id(user_id)
             self._clear_symbol_flow(user_id)
-            self._send_symbol_list(user_id, chat_id, message_id=message_id)
+            if flow_message_id is not None:
+                self._send_or_edit_message(
+                    chat_id,
+                    "✅ فرایند افزودن نمادها پایان یافت.",
+                    {"inline_keyboard": []},
+                    message_id=flow_message_id,
+                )
+            self._send_symbol_list(user_id, chat_id)
             return
 
         if data.startswith("symbol:add:"):
