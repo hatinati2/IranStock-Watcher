@@ -790,8 +790,8 @@ class UserMarketCollector:
                     symbol=str(instrument.get("symbol", "")),
                     error_type=type(exc).__name__,
                 )
-            if self.tsetmc_pause_seconds:
-                time.sleep(self.tsetmc_pause_seconds)
+            # The shared request gate enforces the inter-request pause and
+            # lets the next high-priority observer request queue immediately.
         self._log(
             "INFO" if summary["errors"] == 0 else "WARNING",
             "tsetmc_collector", "poll_cycle_completed",
