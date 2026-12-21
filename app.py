@@ -775,6 +775,9 @@ def dispatch_outbox():
                     WHERE d.destination=? AND d.status='pending' AND d.next_attempt<=?
                     ORDER BY d.id LIMIT 30
                 """, (target, time.time())).fetchall()
+            delivery_alert_key = "panel.telegram.delivery." + hashlib.sha256(
+                str(target).encode("utf-8")
+            ).hexdigest()[:12]
             for row in rows:
                 text = notification_text(dict(row))
                 try:
@@ -784,10 +787,10 @@ def dispatch_outbox():
                             "UPDATE deliveries SET status='sent', attempts=attempts+1, last_error='', sent_at=? WHERE id=?",
                             (datetime.now().isoformat(timespec="seconds"), row["delivery_id"]),
                         )
-                    resolve_alert("panel.telegram.delivery", "ارسال اعلان‌های تلگرام پنل دوباره موفق شد.")
+                    resolve_alert(delivery_alert_key, "ارسال اعلان‌های تلگرام پنل دوباره موفق شد.")
                 except Exception as exc:
                     report_alert(
-                        "panel.telegram.delivery",
+                        delivery_alert_key,
                         "ارسال اعلان تلگرام پنل ناموفق است.",
                         f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}",
                     )
@@ -1770,12 +1773,12 @@ def report_alert(event_key: str, title: str, detail: str = "", severity: str = "
         with _alert_state_lock:
             previous = state_get(key, {}) or {}
             active = bool(previous.get("active"))
-            count = int(previous.get("count", 0) or 0) + 1
-            last_notified = float(previous.get("last_notified_epoch", 0) or 0)
+            count = int(previous.get("count", 0) or 0) + 1 if active else 1
+            last_notified = float(previous.get("last_notified_epoch", 0) or 0) if active else 0.0
             should_notify = (not active) or (now - last_notified >= ALERT_TELEGRAM_COOLDOWN_SECONDS)
             state = {
                 "active": True,
-                "first_seen_epoch": float(previous.get("first_seen_epoch", now) or now),
+                "first_seen_epoch": float(previous.get("first_seen_epoch", now) or now) if active else now,
                 "last_seen_epoch": now,
                 "last_notified_epoch": last_notified,
                 "count": count,
@@ -2541,7 +2544,7 @@ def user_bot_service(action):
             "disable": "غیرفعال‌سازی شروع خودکار",
         }
         flash(f"درخواست «{labels[action]}» برای سرویس مستقل ربات اجرا شد.", "success")
-        state_set("alerts_user_bot_expected_running", action in {"start", "restart", "enable"})
+        state_set("alerts_user_bot_expected_running", action in {"start", "restart"})
         state_set("alerts_user_bot_expected_since", time.time())
         if action in {"start", "restart", "enable"}:
             resolve_alert("userbot.service", "درخواست راه‌اندازی ربات کاربران انجام شد.")
