@@ -207,6 +207,54 @@ class CodalRateLimitError(RuntimeError):
         super().__init__("Codal rate limit cooldown is active.")
 
 
+class TSETMCRequestGate:
+    """Serialize TSETMC CDN requests and prioritize market-supervisor polling."""
+
+    def __init__(self, *, minimum_interval_seconds: float = 0.35):
+        self.minimum_interval_seconds = max(0.0, float(minimum_interval_seconds))
+        self._condition = threading.Condition()
+        self._request_in_progress = False
+        self._high_priority_waiters = 0
+        self._next_request_at = 0.0
+
+    def get(self, session, url: str, *, priority: str = "normal", **kwargs):
+        # TSETMC message collection is high priority. Codal's prepared-data
+        # fallback is lower priority, so a busy fallback cannot repeatedly
+        # get ahead of the actual market-supervisor collector.
+        high_priority = priority == "high"
+        with self._condition:
+            if high_priority:
+                self._high_priority_waiters += 1
+            try:
+                while True:
+                    delay = self._next_request_at - time.monotonic()
+                    can_start = (
+                        not self._request_in_progress
+                        and delay <= 0
+                        and (high_priority or self._high_priority_waiters == 0)
+                    )
+                    if can_start:
+                        self._request_in_progress = True
+                        break
+                    self._condition.wait(timeout=delay if delay > 0 else None)
+            finally:
+                if high_priority:
+                    self._high_priority_waiters -= 1
+                    self._condition.notify_all()
+
+        try:
+            return session.get(url, **kwargs)
+        finally:
+            with self._condition:
+                # Also throttle after failures so concurrent fallback retries
+                # cannot create a burst against the same CDN host.
+                self._request_in_progress = False
+                self._next_request_at = (
+                    time.monotonic() + self.minimum_interval_seconds
+                )
+                self._condition.notify_all()
+
+
 class UserMarketCollector:
     def __init__(
         self,
@@ -215,11 +263,18 @@ class UserMarketCollector:
         session=None,
         tsetmc_pause_seconds: float = 0.35,
         codal_pause_seconds: float = 4.0,
+        tsetmc_request_gate: TSETMCRequestGate | None = None,
     ):
         self.db = database
         self.session = session or requests.Session()
         self.tsetmc_pause_seconds = max(0.0, float(tsetmc_pause_seconds))
         self.codal_pause_seconds = max(1.0, float(codal_pause_seconds))
+        self.tsetmc_request_gate = (
+            tsetmc_request_gate
+            or TSETMCRequestGate(
+                minimum_interval_seconds=self.tsetmc_pause_seconds
+            )
+        )
         self._codal_lock = threading.Lock()
         self._last_codal_request = 0.0
         self._codal_cooldown_until = 0.0
@@ -255,9 +310,19 @@ class UserMarketCollector:
             details=details,
         )
 
+    def close(self):
+        close = getattr(self.session, "close", None)
+        if callable(close):
+            close()
+
     def _get_json(self, url: str) -> dict:
-        response = self.session.get(
+        priority = (
+            "high" if "/Msg/GetMsgByInsCode/" in url else "normal"
+        )
+        response = self.tsetmc_request_gate.get(
+            self.session,
             url,
+            priority=priority,
             timeout=20,
             headers={
                 "User-Agent": USER_AGENT,
@@ -725,8 +790,8 @@ class UserMarketCollector:
                     symbol=str(instrument.get("symbol", "")),
                     error_type=type(exc).__name__,
                 )
-            if self.tsetmc_pause_seconds:
-                time.sleep(self.tsetmc_pause_seconds)
+            # The shared request gate enforces the inter-request pause and
+            # lets the next high-priority observer request queue immediately.
         self._log(
             "INFO" if summary["errors"] == 0 else "WARNING",
             "tsetmc_collector", "poll_cycle_completed",

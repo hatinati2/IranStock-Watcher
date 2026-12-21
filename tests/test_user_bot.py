@@ -18,6 +18,7 @@ from user_bot.market_data import (
     codal_published_epoch,
     codal_datetime_text,
     jalali_datetime_text,
+    TSETMCRequestGate,
 )
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
@@ -174,6 +175,13 @@ class UserBotIsolationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_user_database_uses_wal_for_concurrent_workers(self):
+        with self.db.connect() as con:
+            self.assertEqual(
+                str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower(),
+                "wal",
+            )
+
     def test_user_database_is_physically_separate_from_manager_database(self):
         self.assertNotEqual(self.manager_db_path.resolve(), self.user_db_path.resolve())
         import sqlite3
@@ -220,6 +228,144 @@ class UserBotIsolationTests(unittest.TestCase):
             [x["symbol"] for x in self.db.get_user_symbols(20202)],
             ["خودرو"],
         )
+
+    def test_tsetmc_worker_runs_while_codal_worker_is_blocked(self):
+        codal_started = threading.Event()
+        release_codal = threading.Event()
+        tsetmc_polled = threading.Event()
+
+        class FakeCollector:
+            def __init__(self, poll):
+                self.poll = poll
+                self.closed = False
+
+            def poll_tsetmc(self):
+                return self.poll()
+
+            def poll_codal_with_fallback(self):
+                return self.poll()
+
+            def close(self):
+                self.closed = True
+
+        def blocked_codal_poll():
+            codal_started.set()
+            release_codal.wait(2)
+
+        self.bot.tsetmc_collector = FakeCollector(
+            lambda: tsetmc_polled.set()
+        )
+        self.bot.codal_collector = FakeCollector(blocked_codal_poll)
+        stop_event = threading.Event()
+
+        codal_thread = threading.Thread(
+            target=self.bot._codal_worker_loop, args=(stop_event,)
+        )
+        tsetmc_thread = threading.Thread(
+            target=self.bot._tsetmc_worker_loop, args=(stop_event,)
+        )
+        codal_thread.start()
+        self.assertTrue(codal_started.wait(1))
+        tsetmc_thread.start()
+
+        self.assertTrue(
+            tsetmc_polled.wait(1),
+            "TSETMC must poll while the independent Codal worker is blocked",
+        )
+        release_codal.set()
+        stop_event.set()
+        codal_thread.join(2)
+        tsetmc_thread.join(2)
+
+        self.assertFalse(codal_thread.is_alive())
+        self.assertFalse(tsetmc_thread.is_alive())
+        self.assertTrue(self.bot.tsetmc_collector.closed)
+        self.assertTrue(self.bot.codal_collector.closed)
+
+    def test_shared_tsetmc_request_gate_serializes_concurrent_sessions(self):
+        gate = TSETMCRequestGate(minimum_interval_seconds=0)
+        state_lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        class FakeSession:
+            def get(self, url, **kwargs):
+                nonlocal active, max_active
+                with state_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.03)
+                with state_lock:
+                    active -= 1
+                return {"url": url}
+
+        session = FakeSession()
+        threads = [
+            threading.Thread(
+                target=gate.get,
+                args=(session, f"https://tsetmc.test/{index}"),
+            )
+            for index in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(2)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(max_active, 1)
+
+    def test_tsetmc_request_gate_prioritizes_observer_over_codal_fallback(self):
+        gate = TSETMCRequestGate(minimum_interval_seconds=0)
+        first_started = threading.Event()
+        release_first = threading.Event()
+        order = []
+
+        class FakeSession:
+            def get(self, url, **kwargs):
+                name = url.rsplit("/", 1)[-1]
+                order.append(name)
+                if name == "first":
+                    first_started.set()
+                    release_first.wait(2)
+                return {"name": name}
+
+        session = FakeSession()
+        first = threading.Thread(
+            target=gate.get,
+            args=(session, "https://tsetmc.test/first"),
+        )
+        fallback = threading.Thread(
+            target=gate.get,
+            args=(session, "https://tsetmc.test/fallback"),
+        )
+        observer = threading.Thread(
+            target=gate.get,
+            kwargs={
+                "session": session,
+                "url": "https://tsetmc.test/observer",
+                "priority": "high",
+            },
+        )
+
+        first.start()
+        self.assertTrue(first_started.wait(1))
+        fallback.start()
+        time.sleep(0.03)
+        observer.start()
+        deadline = time.monotonic() + 1
+        while gate._high_priority_waiters == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(gate._high_priority_waiters, 1)
+        release_first.set()
+
+        for thread in (first, fallback, observer):
+            thread.join(2)
+
+        self.assertTrue(
+            all(not thread.is_alive() for thread in (first, fallback, observer))
+        )
+        self.assertEqual(order, ["first", "observer", "fallback"])
 
     def test_startup_registers_persistent_telegram_command_menu(self):
         stop_event = threading.Event()
@@ -548,7 +694,10 @@ class UserBotIsolationTests(unittest.TestCase):
 
         api = PollingAPI()
         bot = UserBot(self.config, self.db, api)
-        bot._market_worker_loop = lambda event: event.wait(1)
+        bot._initialize_market_collectors = lambda: None
+        bot._tsetmc_worker_loop = lambda event: event.wait(1)
+        bot._codal_worker_loop = lambda event: event.wait(1)
+        bot._delivery_worker_loop = lambda event: event.wait(1)
 
         with self.assertLogs("iranstock_user_bot", level="INFO"):
             bot.run(stop_event)
@@ -868,6 +1017,34 @@ class UserBotIsolationTests(unittest.TestCase):
                 "SELECT status,COUNT(*) AS count FROM user_bot_deliveries GROUP BY status"
             ).fetchall()
         self.assertEqual({row["status"]: row["count"] for row in status}, {"sent": 2})
+
+    def test_dispatch_uses_separate_delivery_api_for_membership_and_send(self):
+        delivery_api = FakeTelegramAPI()
+        bot = UserBot(
+            self.config, self.db, self.api, delivery_api=delivery_api
+        )
+        user_id = 43434
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=user_id, ins_code="ins-delivery", symbol="نماد")
+        self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="separate-delivery-api",
+            ins_code="ins-delivery",
+            symbol="نماد",
+            title="آزمایش کلاینت مستقل ارسال",
+            published_epoch=time.time() + 10,
+        )
+
+        summary = bot.dispatch_pending()
+
+        self.assertEqual(summary["sent"], 1)
+        self.assertEqual(self.api.member_calls, [])
+        self.assertEqual(
+            delivery_api.member_calls,
+            [("@required_channel", user_id)],
+        )
+        self.assertEqual(self.api.messages, [])
+        self.assertEqual(len(delivery_api.messages), 1)
 
     def test_dispatch_skips_delivery_when_channel_membership_is_not_valid(self):
         self.api.member = {"status": "left"}
