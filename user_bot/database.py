@@ -59,7 +59,6 @@ class UserBotDatabase:
         try:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys=ON")
-            con.execute("PRAGMA journal_mode=WAL")
             yield con
             con.commit()
         except Exception:
@@ -70,6 +69,10 @@ class UserBotDatabase:
 
     def initialize(self) -> None:
         with self.connect() as con:
+            # WAL mode is persistent for the database file. Enable it once at
+            # startup rather than attempting to change it on every connection
+            # opened concurrently by the collector and delivery workers.
+            con.execute("PRAGMA journal_mode=WAL")
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS user_bot_users (
                     telegram_user_id INTEGER PRIMARY KEY,
