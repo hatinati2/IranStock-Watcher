@@ -1315,9 +1315,10 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(config["chat_id"], "99887766")
         self.assertTrue(config["enabled"])
         self.assertEqual(os.stat(watcher.ALERT_TELEGRAM_CONFIG_PATH).st_mode & 0o777, 0o600)
+        watcher.save_settings({"telegram_token": token})
         with self.assertRaisesRegex(ValueError, "مستقل"):
             watcher.save_alert_telegram_config({
-                "bot_token": watcher.get_settings()["telegram_token"],
+                "bot_token": token,
                 "chat_id": "99887766",
                 "enabled": "on",
             })
