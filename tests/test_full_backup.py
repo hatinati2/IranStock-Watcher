@@ -275,5 +275,53 @@ def stat_mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
+    def test_restore_suppresses_stale_alerts_and_user_bot_running_expectation(self):
+        with sqlite3.connect(self.manager_source) as con:
+            con.executescript("""
+                CREATE TABLE alert_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    event_key TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt REAL NOT NULL DEFAULT 0,
+                    sent_at TEXT DEFAULT '',
+                    last_error TEXT DEFAULT ''
+                );
+                INSERT INTO state(key,value) VALUES('alerts_user_bot_expected_running','true');
+                INSERT INTO alert_outbox
+                    (created_at,event_key,severity,title,detail,status,attempts,next_attempt)
+                    VALUES('2026-12-22T01:00:00','test.event','ERROR','old alert','old detail','pending',0,0);
+            """)
+        backup = self.make_backup()
+        recovery_dir = self.target / "restore-with-alerts"
+        restore_full_backup(
+            backup,
+            manager_db_path=self.target / "manager-alerts.sqlite3",
+            user_bot_db_path=self.target / "user-alerts.sqlite3",
+            user_bot_config_path=self.target / "user-alerts.env",
+            recovery_dir=recovery_dir,
+            current_environment=self.environment,
+        )
+        staged = recovery_dir / "restore-manager.sqlite3"
+        with sqlite3.connect(staged) as con:
+            self.assertEqual(
+                con.execute(
+                    "SELECT value FROM state WHERE key='alerts_user_bot_expected_running'"
+                ).fetchone()[0],
+                "false",
+            )
+            row = con.execute(
+                "SELECT status,attempts,last_error FROM alert_outbox"
+            ).fetchone()
+        self.assertEqual(row[0], "skipped")
+        self.assertEqual(row[1], 1)
+        self.assertIn("suppressed", row[2])
+
+
+
 if __name__ == "__main__":
     unittest.main()
