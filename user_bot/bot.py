@@ -19,7 +19,7 @@ from user_bot.configuration import decode_telegram_proxy_b64
 from user_bot.proxy import TelegramProxyManager
 from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.tsetmc import search_symbols as search_tsetmc_symbols
-from user_bot.market_data import UserMarketCollector
+from user_bot.market_data import TSETMCRequestGate, UserMarketCollector
 
 LOGGER = logging.getLogger("iranstock_user_bot")
 MEMBERSHIP_CACHE_SECONDS = 300
@@ -78,13 +78,36 @@ class UserBot:
         api: TelegramBotAPI,
         *,
         symbol_search=None,
+        delivery_api=None,
     ):
         self.config = config
         self.db = database
         self.api = api
+        # The long-polling client remains on the update thread. A separate
+        # client/session handles delivery-worker requests in production.
+        self.delivery_api = delivery_api or api
         self.symbol_search = symbol_search or search_tsetmc_symbols
-        self.market_collector = UserMarketCollector(database)
+        self.market_collector = None
+        self.tsetmc_collector = None
+        self.codal_collector = None
+        self.tsetmc_request_gate = None
         self._running = False
+
+    def _initialize_market_collectors(self):
+        # Both collectors use separate requests.Session instances. Only their
+        # TSETMC HTTP requests share this gate, including Codal fallback calls.
+        self.tsetmc_request_gate = TSETMCRequestGate(
+            minimum_interval_seconds=0.35
+        )
+        self.tsetmc_collector = UserMarketCollector(
+            self.db, tsetmc_request_gate=self.tsetmc_request_gate
+        )
+        self.codal_collector = UserMarketCollector(
+            self.db, tsetmc_request_gate=self.tsetmc_request_gate
+        )
+        # Keep the old attribute as a compatibility alias for integrations
+        # that inspect the primary market collector.
+        self.market_collector = self.tsetmc_collector
 
     def _log(self, level, component, event, result, *, user_id=None, correlation_id="", details=None):
         log_details = details or {}
@@ -176,10 +199,18 @@ class UserBot:
             self._membership_keyboard(),
         )
 
-    def refresh_membership(self, user_id: int, chat_id: int, correlation_id: str = "") -> bool | None:
+    def refresh_membership(
+        self,
+        user_id: int,
+        chat_id: int,
+        correlation_id: str = "",
+        *,
+        api=None,
+    ) -> bool | None:
         started_at = time.monotonic()
+        active_api = api or self.api
         try:
-            member = self.api.get_chat_member(self.config.required_channel, user_id)
+            member = active_api.get_chat_member(self.config.required_channel, user_id)
             if not isinstance(member, dict):
                 raise TelegramAPIError(None, "Telegram returned an invalid membership response.")
             is_member = self._is_member(member)
@@ -281,7 +312,10 @@ class UserBot:
 
             if not self._has_access(user_id):
                 membership = self.refresh_membership(
-                    user_id, int(item["chat_id"]), correlation_id
+                    user_id,
+                    int(item["chat_id"]),
+                    correlation_id,
+                    api=self.delivery_api,
                 )
                 if membership is None:
                     delay = 60
@@ -310,7 +344,7 @@ class UserBot:
                     continue
 
             try:
-                self.api.send_message(
+                self.delivery_api.send_message(
                     int(item["chat_id"]),
                     self._notification_text(item),
                 )
@@ -368,38 +402,78 @@ class UserBot:
             )
         return summary
 
-    def _market_worker_loop(self, stop_event):
-        last_tsetmc = 0.0
-        last_codal = 0.0
+    def _run_periodic_collector(
+        self,
+        stop_event,
+        *,
+        collector,
+        poll_method,
+        interval_seconds: int,
+        component: str,
+    ):
+        # Schedule the next poll from completion of the previous poll, matching
+        # the previous interval semantics without coupling the two collectors.
+        next_poll_at = 0.0
         while not stop_event.is_set():
             now = time.monotonic()
-            if now - last_tsetmc >= self.config.tsetmc_interval_seconds:
-                try:
-                    self.market_collector.poll_tsetmc()
-                except Exception as exc:
-                    self._log(
-                        "ERROR", "tsetmc_collector", "poll_cycle_crashed", "error",
-                        details={"error_type": type(exc).__name__},
-                    )
-                last_tsetmc = time.monotonic()
-            now = time.monotonic()
-            if now - last_codal >= self.config.codal_interval_seconds:
-                try:
-                    self.market_collector.poll_codal_with_fallback()
-                except Exception as exc:
-                    self._log(
-                        "ERROR", "codal_collector", "poll_cycle_crashed", "error",
-                        details={"error_type": type(exc).__name__},
-                    )
-                last_codal = time.monotonic()
+            if now < next_poll_at:
+                if stop_event.wait(min(1.0, next_poll_at - now)):
+                    break
+                continue
             try:
-                self.dispatch_pending(limit=10)
+                poll_method()
             except Exception as exc:
                 self._log(
-                    "ERROR", "delivery_queue", "dispatch_cycle_crashed", "error",
+                    "ERROR", component, "poll_cycle_crashed", "error",
                     details={"error_type": type(exc).__name__},
                 )
-            stop_event.wait(3)
+            next_poll_at = time.monotonic() + max(1, int(interval_seconds))
+
+    def _tsetmc_worker_loop(self, stop_event):
+        collector = self.tsetmc_collector
+        self._log("INFO", "worker_health", "tsetmc_worker_started", "ok")
+        try:
+            self._run_periodic_collector(
+                stop_event,
+                collector=collector,
+                poll_method=collector.poll_tsetmc,
+                interval_seconds=self.config.tsetmc_interval_seconds,
+                component="tsetmc_collector",
+            )
+        finally:
+            collector.close()
+            self._log("INFO", "worker_health", "tsetmc_worker_stopped", "ok")
+
+    def _codal_worker_loop(self, stop_event):
+        collector = self.codal_collector
+        self._log("INFO", "worker_health", "codal_worker_started", "ok")
+        try:
+            self._run_periodic_collector(
+                stop_event,
+                collector=collector,
+                poll_method=collector.poll_codal_with_fallback,
+                interval_seconds=self.config.codal_interval_seconds,
+                component="codal_collector",
+            )
+        finally:
+            collector.close()
+            self._log("INFO", "worker_health", "codal_worker_stopped", "ok")
+
+    def _delivery_worker_loop(self, stop_event):
+        self._log("INFO", "worker_health", "delivery_worker_started", "ok")
+        try:
+            while not stop_event.is_set():
+                try:
+                    self.dispatch_pending(limit=10)
+                except Exception as exc:
+                    self._log(
+                        "ERROR", "delivery_queue", "dispatch_cycle_crashed", "error",
+                        details={"error_type": type(exc).__name__},
+                    )
+                if stop_event.wait(3):
+                    break
+        finally:
+            self._log("INFO", "worker_health", "delivery_worker_stopped", "ok")
 
     def process_update(self, update: dict) -> bool:
         update_id = update.get("update_id")
@@ -928,14 +1002,29 @@ class UserBot:
                 },
             )
         self._log("INFO", "worker_health", "bot_started", "ok")
-        market_thread = threading.Thread(
-            target=self._market_worker_loop,
-            args=(stop_event,),
-            name="iranstock-userbot-market-worker",
-            daemon=True,
-        )
-        market_thread.start()
-        self._log("INFO", "worker_health", "market_worker_started", "ok")
+        self._initialize_market_collectors()
+        workers = [
+            threading.Thread(
+                target=self._tsetmc_worker_loop,
+                args=(stop_event,),
+                name="iranstock-userbot-tsetmc-worker",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._codal_worker_loop,
+                args=(stop_event,),
+                name="iranstock-userbot-codal-worker",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._delivery_worker_loop,
+                args=(stop_event,),
+                name="iranstock-userbot-delivery-worker",
+                daemon=True,
+            ),
+        ]
+        for worker in workers:
+            worker.start()
         # Let Telegram's pending-update queue be the source of truth.
         # A persistent local MAX(update_id) is unsafe when old bot-token epochs
         # or Telegram's one-week random-ID reset share the same SQLite history.
@@ -990,7 +1079,13 @@ class UserBot:
                     stop_event.wait(3)
         finally:
             stop_event.set()
-            market_thread.join(timeout=8)
+            for worker in workers:
+                worker.join(timeout=35)
+                if worker.is_alive():
+                    self._log(
+                        "WARNING", "worker_health", "worker_stop_timeout", "warning",
+                        details={"worker": worker.name},
+                    )
             self._running = False
             self._log("INFO", "worker_health", "bot_stopped", "ok")
 
@@ -1011,14 +1106,19 @@ def main():
     db = UserBotDatabase(config.database_path)
     proxy = TelegramProxyManager(config.telegram_proxy)
     api = None
+    delivery_api = None
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
     try:
-        api = TelegramBotAPI(config.token, proxy_url=proxy.start())
-        UserBot(config, db, api).run(_STOP_EVENT)
+        proxy_url = proxy.start()
+        api = TelegramBotAPI(config.token, proxy_url=proxy_url)
+        delivery_api = TelegramBotAPI(config.token, proxy_url=proxy_url)
+        UserBot(config, db, api, delivery_api=delivery_api).run(_STOP_EVENT)
     finally:
         if api is not None:
             api.close()
+        if delivery_api is not None:
+            delivery_api.close()
         proxy.close()
 
 
