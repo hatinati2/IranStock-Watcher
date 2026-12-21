@@ -60,6 +60,9 @@ USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-
 USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
 FULL_BACKUP_RESTORE_DIR = DATA_DIR / "full-backup-restore"
 FULL_BACKUP_TELEGRAM_CONFIG_PATH = DATA_DIR / "full-backup-telegram.json"
+ALERT_TELEGRAM_CONFIG_PATH = DATA_DIR / "alerts-telegram.json"
+ALERT_TELEGRAM_COOLDOWN_SECONDS = 900
+ALERT_TELEGRAM_MAX_RETRY_SECONDS = 1800
 FULL_BACKUP_TELEGRAM_MAX_BYTES = 50 * 1024 * 1024
 FULL_BACKUP_TELEGRAM_MIN_INTERVAL_MINUTES = 15
 FULL_BACKUP_TELEGRAM_MAX_INTERVAL_MINUTES = 10080
@@ -173,6 +176,21 @@ def init_db():
         );
         CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(id DESC);
         CREATE INDEX IF NOT EXISTS idx_deliveries_pending ON deliveries(status, next_attempt);
+        CREATE TABLE IF NOT EXISTS alert_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            event_key TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt REAL NOT NULL DEFAULT 0,
+            sent_at TEXT DEFAULT '',
+            last_error TEXT DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_outbox_pending
+            ON alert_outbox(status, next_attempt, id);
         """)
         for key, value in DEFAULTS.items():
             con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
