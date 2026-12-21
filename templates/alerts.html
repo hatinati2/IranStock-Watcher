@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>هشدارهای تلگرام | دیده‌بان بورس ایران</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">IRAN STOCK WATCHER · ALERTS</div>
+        <h1>هشدارهای تلگرام</h1>
+        <p class="muted">گزارش خطاها و رخدادهای مهم سرور به یک ربات مستقل</p>
+      </div>
+      <div class="topbar-actions">
+        <a class="ghost nav-link" href="{{ url_for('panel.dashboard') }}">داشبورد اصلی</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.user_bot_settings') }}">تنظیمات ربات کاربران</a>
+        <a class="ghost nav-link" href="{{ url_for('panel.full_backup_page') }}">بک‌آپ کامل</a>
+      </div>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <div class="user-bot-config-layout">
+      <main class="main-column">
+        <section class="panel">
+          <div class="config-panel-heading"><h2>تنظیم ربات هشدار</h2></div>
+          <div class="panel-body">
+            <p>یک ربات مستقل از BotFather بساز. توکن این ربات با ربات مدیر، ربات کاربران و ربات بک‌آپ باید متفاوت باشد.</p>
+            <form method="post" action="{{ url_for('panel.alerts_save') }}" class="settings-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label for="alert-bot-token">توکن ربات هشدار</label>
+              <input id="alert-bot-token" name="bot_token" type="password" value="" autocomplete="new-password"
+                     placeholder="{% if config.token_saved %}توکن ذخیره شده؛ برای حفظ آن خالی بگذار{% else %}توکن دریافتی از BotFather{% endif %}">
+              <label for="alert-chat-id">شناسه چت مقصد (Chat ID)</label>
+              <input id="alert-chat-id" name="chat_id" value="{{ config.chat_id }}" dir="ltr"
+                     placeholder="شناسه عددی چت شخصی یا @ChannelUsername">
+              <label class="checkbox-row">
+                <input type="checkbox" name="enabled" value="on" {% if config.enabled %}checked{% endif %}>
+                فعال‌سازی ارسال هشدارها
+              </label>
+              {% if config.token_saved %}
+              <label class="checkbox-row">
+                <input type="checkbox" name="clear_token" value="on">
+                حذف توکن ذخیره‌شده
+              </label>
+              {% endif %}
+              <button class="primary full" type="submit">ذخیره تنظیمات هشدار</button>
+            </form>
+
+            <form method="post" action="{{ url_for('panel.alerts_test') }}" style="margin-top:12px">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="secondary full" type="submit">ارسال پیام آزمایشی</button>
+            </form>
+            <p class="note">
+              نکته مهم: برای این ربات هیچ پراکسی مستقلی وجود ندارد. توکن و مقصد اختصاصی‌اند، اما مسیر شبکه دقیقاً از
+              همان پراکسی عمومی بخش «تلگرام و پروکسی» پنل و تنظیمات API ID / API Hash همان بخش استفاده می‌کند.
+              تغییر پراکسی عمومی، مسیر ارسال هشدارها را هم تغییر می‌دهد.
+            </p>
+            <p class="note">
+              ربات را در گفت‌وگوی خصوصی باز کن و Start بزن؛ برای کانال نیز باید ربات را به کانال اضافه کنی و دسترسی ارسال پیام بدهی.
+              شناسه چت خصوصی معمولاً عددی است؛ برای کانال عمومی می‌توانی از @ChannelUsername استفاده کنی.
+            </p>
+            <p class="note">
+              توکن در فایل خصوصی سرور با مجوز محدود ذخیره می‌شود و داخل بک‌آپ ZIP قرار نمی‌گیرد؛ پس از بازیابی سرور باید آن را دوباره وارد کنی.
+              چون پنل فعلی با HTTP کار می‌کند، توکن را فقط از شبکه مطمئن وارد کن و برای دسترسی عمومی ابتدا HTTPS را فعال کن.
+            </p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="config-panel-heading"><h2>چه رخدادهایی گزارش می‌شوند؟</h2></div>
+          <div class="panel-body">
+            <ul>
+              <li>خطاهای دریافت اطلاعات TSETMC و اطلاعیه‌های کدال، همراه با پیام رفع مشکل پس از موفقیت دوباره.</li>
+              <li>خطاهای ارسال اعلان‌های تلگرام پنل و شکست چرخه اصلی پایش.</li>
+              <li>خطاهای زمان‌بندی و ارسال بک‌آپ کامل.</li>
+              <li>رخدادهای ERROR و CRITICAL ثبت‌شده در لاگ ربات کاربران و از دسترس خارج شدن سرویس آن، در صورتی که انتظار اجرای آن ثبت شده باشد.</li>
+            </ul>
+            <p class="note">
+              برای جلوگیری از اسپم، خطای تکراری هر بخش حداکثر هر ۱۵ دقیقه یک بار گزارش می‌شود و تعداد تکرارها در پیام درج می‌شود.
+              اعلان‌ها ابتدا در صف محلی ذخیره می‌شوند و در صورت قطع موقت پراکسی عمومی، پس از برقراری مجدد اتصال دوباره ارسال خواهند شد.
+              اگر خود پراکسی عمومی یا دسترسی تلگرام قطع باشد، ارسال هشدار تا زمان برگشت همان مسیر ممکن نیست.
+            </p>
+          </div>
+        </section>
+      </main>
+
+      <aside class="side-column">
+        <section class="panel">
+          <div class="config-panel-heading"><h2>وضعیت هشدارها</h2></div>
+          <div class="panel-body diagnostics">
+            <div><span>فعال‌سازی</span><strong>{{ "فعال" if config.enabled else "غیرفعال" }}</strong></div>
+            <div><span>توکن ذخیره‌شده</span><strong>{{ "بله" if config.token_saved else "خیر" }}</strong></div>
+            <div><span>Chat ID</span><strong dir="ltr">{{ config.chat_id or "تنظیم نشده" }}</strong></div>
+            <div><span>پیام‌های در صف</span><strong>{{ config.pending_count }}</strong></div>
+            <div><span>آخرین ارسال موفق</span><strong dir="ltr">{{ config.last_sent_at or "هنوز ارسال نشده" }}</strong></div>
+            <div><span>آخرین رخداد</span><strong>{{ config.last_event_title or "رخدادی ثبت نشده" }}</strong></div>
+            <div><span>زمان آخرین رخداد</span><strong dir="ltr">{{ config.last_event_at or "-" }}</strong></div>
+            {% if config.last_event_error %}
+            <div><span>آخرین خطای ارسال هشدار</span><strong>{{ config.last_event_error }}</strong></div>
+            {% endif %}
+          </div>
+        </section>
+      </aside>
+    </div>
+    <footer>IranStock Watcher · ربات هشدار مستقل · پراکسی مشترک پنل</footer>
+  </div>
+</body>
+</html>
