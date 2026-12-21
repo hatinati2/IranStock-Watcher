@@ -688,10 +688,20 @@ class UserBotIsolationTests(unittest.TestCase):
         )
         self.assertEqual(self.db.get_user_state(10111, "pending_action"), "search_symbol")
 
+        messages_before_finish = len(self.api.messages)
         self.press_callback(10111, 30, "symbol:finish", message_id=900)
         self.assertEqual(self.db.get_user_state(10111, "pending_action"), "")
         self.assertEqual(self.db.get_user_state(10111, "symbol_flow_message_id"), "")
-        self.assertIn("نمادهای انتخابی شما", self.api.edits[-1][2])
+        # The old inline flow is closed in place, then the final list is sent
+        # as a new message so it appears after the user's last typed symbol.
+        self.assertEqual(len(self.api.messages), messages_before_finish + 1)
+        self.assertEqual(
+            self.api.edits[-1],
+            (10111, 900, "✅ فرایند افزودن نمادها پایان یافت.", {"inline_keyboard": []}),
+        )
+        self.assertIn("نمادهای انتخابی شما", self.api.messages[-1][1])
+        self.assertIn("فولاد", self.api.messages[-1][1])
+        self.assertIn("فملی", self.api.messages[-1][1])
         self.assertTrue(all(item[1] == 900 for item in self.api.edits))
 
     def test_user_cannot_add_another_users_search_candidate(self):
