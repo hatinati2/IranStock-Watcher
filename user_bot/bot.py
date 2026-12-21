@@ -1020,19 +1020,21 @@ class UserBot:
                 daemon=True,
             ),
         ]
-        for worker in workers:
-            worker.start()
+        started_workers = []
         # Let Telegram's pending-update queue be the source of truth.
         # A persistent local MAX(update_id) is unsafe when old bot-token epochs
         # or Telegram's one-week random-ID reset share the same SQLite history.
         offset = 0
         last_update_received_at = time.monotonic()
-        self._log(
-            "INFO", "bot_updates", "poll_cursor_loaded", "ok",
-            details={"offset": offset, "source": "telegram_unconfirmed_queue"},
-        )
-        self._running = True
         try:
+            for worker in workers:
+                worker.start()
+                started_workers.append(worker)
+            self._log(
+                "INFO", "bot_updates", "poll_cursor_loaded", "ok",
+                details={"offset": offset, "source": "telegram_unconfirmed_queue"},
+            )
+            self._running = True
             while not stop_event.is_set():
                 try:
                     # Telegram may choose a random update_id after a week without
@@ -1077,7 +1079,7 @@ class UserBot:
         finally:
             stop_event.set()
             shutdown_deadline = time.monotonic() + 45
-            for worker in workers:
+            for worker in started_workers:
                 remaining = max(0.0, shutdown_deadline - time.monotonic())
                 if remaining > 0:
                     worker.join(timeout=remaining)
