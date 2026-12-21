@@ -1728,6 +1728,7 @@ def alert_telegram_summary() -> dict:
 def sanitize_alert_detail(value) -> str:
     text = str(value or "")
     text = re.sub(r"(?i)bot[0-9]{6,}:[A-Za-z0-9_-]{20,}", "bot[توکن مخفی]", text)
+    text = re.sub(r"(?<![A-Za-z0-9_])[0-9]{6,}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_])", "[توکن مخفی]", text)
     text = re.sub(
         r"(?i)(token|api[_-]?hash|password|secret|authorization)(\s*[=:]\s*)[^\s,;]+",
         r"\1\2[مخفی]", text,
