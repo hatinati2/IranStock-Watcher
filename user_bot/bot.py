@@ -1076,8 +1076,11 @@ class UserBot:
                     stop_event.wait(3)
         finally:
             stop_event.set()
+            shutdown_deadline = time.monotonic() + 45
             for worker in workers:
-                worker.join(timeout=35)
+                remaining = max(0.0, shutdown_deadline - time.monotonic())
+                if remaining > 0:
+                    worker.join(timeout=remaining)
                 if worker.is_alive():
                     self._log(
                         "WARNING", "worker_health", "worker_stop_timeout", "warning",
