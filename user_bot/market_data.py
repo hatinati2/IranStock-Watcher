@@ -207,6 +207,31 @@ class CodalRateLimitError(RuntimeError):
         super().__init__("Codal rate limit cooldown is active.")
 
 
+class TSETMCRequestGate:
+    """Serialize TSETMC CDN requests shared by the independent collectors."""
+
+    def __init__(self, *, minimum_interval_seconds: float = 0.35):
+        self.minimum_interval_seconds = max(0.0, float(minimum_interval_seconds))
+        self._lock = threading.Lock()
+        self._next_request_at = 0.0
+
+    def get(self, session, url: str, **kwargs):
+        # Separate collector sessions avoid cross-thread Session sharing. This
+        # gate only coordinates request timing to the shared TSETMC endpoints.
+        with self._lock:
+            delay = self._next_request_at - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                return session.get(url, **kwargs)
+            finally:
+                # Also throttle after failures so concurrent fallback retries
+                # cannot create a burst against the same CDN host.
+                self._next_request_at = (
+                    time.monotonic() + self.minimum_interval_seconds
+                )
+
+
 class UserMarketCollector:
     def __init__(
         self,
@@ -215,11 +240,18 @@ class UserMarketCollector:
         session=None,
         tsetmc_pause_seconds: float = 0.35,
         codal_pause_seconds: float = 4.0,
+        tsetmc_request_gate: TSETMCRequestGate | None = None,
     ):
         self.db = database
         self.session = session or requests.Session()
         self.tsetmc_pause_seconds = max(0.0, float(tsetmc_pause_seconds))
         self.codal_pause_seconds = max(1.0, float(codal_pause_seconds))
+        self.tsetmc_request_gate = (
+            tsetmc_request_gate
+            or TSETMCRequestGate(
+                minimum_interval_seconds=self.tsetmc_pause_seconds
+            )
+        )
         self._codal_lock = threading.Lock()
         self._last_codal_request = 0.0
         self._codal_cooldown_until = 0.0
@@ -255,8 +287,14 @@ class UserMarketCollector:
             details=details,
         )
 
+    def close(self):
+        close = getattr(self.session, "close", None)
+        if callable(close):
+            close()
+
     def _get_json(self, url: str) -> dict:
-        response = self.session.get(
+        response = self.tsetmc_request_gate.get(
+            self.session,
             url,
             timeout=20,
             headers={
