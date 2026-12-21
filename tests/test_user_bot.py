@@ -175,6 +175,13 @@ class UserBotIsolationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_user_database_uses_wal_for_concurrent_workers(self):
+        with self.db.connect() as con:
+            self.assertEqual(
+                str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower(),
+                "wal",
+            )
+
     def test_user_database_is_physically_separate_from_manager_database(self):
         self.assertNotEqual(self.manager_db_path.resolve(), self.user_db_path.resolve())
         import sqlite3
