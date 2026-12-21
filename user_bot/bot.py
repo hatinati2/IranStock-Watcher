@@ -406,7 +406,6 @@ class UserBot:
         self,
         stop_event,
         *,
-        collector,
         poll_method,
         interval_seconds: int,
         component: str,
@@ -435,7 +434,6 @@ class UserBot:
         try:
             self._run_periodic_collector(
                 stop_event,
-                collector=collector,
                 poll_method=collector.poll_tsetmc,
                 interval_seconds=self.config.tsetmc_interval_seconds,
                 component="tsetmc_collector",
@@ -450,7 +448,6 @@ class UserBot:
         try:
             self._run_periodic_collector(
                 stop_event,
-                collector=collector,
                 poll_method=collector.poll_codal_with_fallback,
                 interval_seconds=self.config.codal_interval_seconds,
                 component="codal_collector",
