@@ -31,6 +31,7 @@ class WatcherWebTests(unittest.TestCase):
             con.execute("DELETE FROM messages")
             con.execute("DELETE FROM watchlist")
             con.execute("DELETE FROM state")
+            con.execute("DELETE FROM alert_outbox")
             con.execute("DELETE FROM settings")
         for key, value in watcher.DEFAULTS.items():
             watcher.save_settings({key: value})
@@ -44,6 +45,7 @@ class WatcherWebTests(unittest.TestCase):
         })
         watcher.USER_BOT_CONFIG_PATH.unlink(missing_ok=True)
         watcher.FULL_BACKUP_TELEGRAM_CONFIG_PATH.unlink(missing_ok=True)
+        watcher.ALERT_TELEGRAM_CONFIG_PATH.unlink(missing_ok=True)
         self.client = watcher.app.test_client()
 
     def login(self):
@@ -1285,6 +1287,107 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         page = self.client.get(watcher.PANEL_PATH + "/full-backup")
         self.assertIn("inactive و disabled", page.get_data(as_text=True))
+
+
+    def test_alerts_page_is_authenticated_and_mentions_shared_proxy(self):
+        response = self.client.get(watcher.PANEL_PATH + "/alerts")
+        self.assertEqual(response.status_code, 302)
+        self.login()
+        response = self.client.get(watcher.PANEL_PATH + "/alerts")
+        self.assertEqual(response.status_code, 200)
+        page = response.get_data(as_text=True)
+        self.assertIn("هشدارهای تلگرام", page)
+        self.assertIn("پراکسی عمومی", page)
+        self.assertNotIn('name="telegram_proxy"', page)
+
+    def test_alert_bot_configuration_is_private_and_separate(self):
+        self.login()
+        page = self.client.get(watcher.PANEL_PATH + "/alerts")
+        csrf = re.search(rb'name="csrf" value="([^"]+)"', page.data).group(1).decode()
+        token = "7654321:AlertBotToken_abcdefghijklmnopqrstuvwxyz"
+        response = self.client.post(
+            watcher.PANEL_PATH + "/alerts/save",
+            data={"csrf": csrf, "bot_token": token, "chat_id": "99887766", "enabled": "on"},
+        )
+        self.assertEqual(response.status_code, 302)
+        config = watcher.read_alert_telegram_config()
+        self.assertEqual(config["bot_token"], token)
+        self.assertEqual(config["chat_id"], "99887766")
+        self.assertTrue(config["enabled"])
+        self.assertEqual(os.stat(watcher.ALERT_TELEGRAM_CONFIG_PATH).st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(ValueError, "مستقل"):
+            watcher.save_alert_telegram_config({
+                "bot_token": watcher.get_settings()["telegram_token"],
+                "chat_id": "99887766",
+                "enabled": "on",
+            })
+
+    def test_alert_bot_test_message_uses_only_the_shared_panel_proxy(self):
+        token = "7654321:AlertBotToken_abcdefghijklmnopqrstuvwxyz"
+        watcher.save_alert_telegram_config({
+            "bot_token": token, "chat_id": "99887766", "enabled": "on",
+        })
+        shared_proxy = "hysteria2://shared-proxy.example:443?auth=sample"
+        watcher.save_settings({
+            "telegram_proxy": shared_proxy,
+            "telegram_api_id": "123456",
+            "telegram_api_hash": "shared-api-hash",
+        })
+        with patch.object(watcher, "send_telegram_batch") as sender:
+            watcher.send_alert_test_message()
+        settings, destination, messages = sender.call_args.args
+        self.assertEqual(settings["telegram_token"], token)
+        self.assertEqual(settings["telegram_proxy"], shared_proxy)
+        self.assertEqual(settings["telegram_api_id"], "123456")
+        self.assertEqual(settings["telegram_api_hash"], "shared-api-hash")
+        self.assertEqual(destination, "99887766")
+        self.assertIn("پراکسی", messages[0])
+
+    def test_alert_deduplication_and_recovery_are_persisted(self):
+        watcher.save_alert_telegram_config({
+            "bot_token": "7654321:AlertBotToken_abcdefghijklmnopqrstuvwxyz",
+            "chat_id": "99887766",
+            "enabled": "on",
+        })
+        watcher.report_alert("test.problem", "خطای آزمایشی", "نمونه خطا")
+        watcher.report_alert("test.problem", "خطای آزمایشی", "تکرار خطا")
+        with watcher.db_connect() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0], 1)
+        watcher.resolve_alert("test.problem", "مشکل آزمایشی رفع شد.")
+        with watcher.db_connect() as con:
+            rows = con.execute(
+                "SELECT severity,title FROM alert_outbox ORDER BY id"
+            ).fetchall()
+        self.assertEqual([row["severity"] for row in rows], ["ERROR", "RECOVERY"])
+        self.assertIn("رفع شد", rows[-1]["title"])
+
+    def test_alert_outbox_retries_and_uses_shared_proxy_after_failure(self):
+        token = "7654321:AlertBotToken_abcdefghijklmnopqrstuvwxyz"
+        watcher.save_alert_telegram_config({
+            "bot_token": token, "chat_id": "99887766", "enabled": "on",
+        })
+        shared_proxy = "socks5h://shared-proxy.example:1080"
+        watcher.save_settings({"telegram_proxy": shared_proxy})
+        watcher.enqueue_alert_message("test.retry", "ERROR", "هشدار آزمایشی", "جزئیات")
+        with patch.object(watcher, "send_telegram_batch", side_effect=RuntimeError("network down")) as sender:
+            watcher.alert_outbox_worker.deliver_one()
+        first_settings = sender.call_args.args[0]
+        self.assertEqual(first_settings["telegram_token"], token)
+        self.assertEqual(first_settings["telegram_proxy"], shared_proxy)
+        with watcher.db_connect() as con:
+            row = con.execute("SELECT status,attempts FROM alert_outbox").fetchone()
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["attempts"], 1)
+            con.execute("UPDATE alert_outbox SET next_attempt=0")
+        with patch.object(watcher, "send_telegram_batch") as sender:
+            watcher.alert_outbox_worker.deliver_one()
+        second_settings = sender.call_args.args[0]
+        self.assertEqual(second_settings["telegram_token"], token)
+        self.assertEqual(second_settings["telegram_proxy"], shared_proxy)
+        with watcher.db_connect() as con:
+            row = con.execute("SELECT status FROM alert_outbox").fetchone()
+            self.assertEqual(row["status"], "sent")
+
 
 
 if __name__ == "__main__":
