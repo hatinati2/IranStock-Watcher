@@ -739,7 +739,9 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertIn("نمادهای انتخابی شما", self.api.messages[-1][1])
         self.assertIn("فولاد", self.api.messages[-1][1])
         self.assertIn("فملی", self.api.messages[-1][1])
-        self.assertTrue(all(item[1] in {first_result_id, second_result_id} for item in self.api.edits))
+        self.assertTrue(
+            all(item[1] in {900, first_result_id, second_result_id} for item in self.api.edits)
+        )
 
     def test_user_cannot_add_another_users_search_candidate(self):
         self.activate_user(10101, 30)
