@@ -60,6 +60,9 @@ USER_BOT_DB_PATH = Path(os.environ.get("USER_BOT_DB_PATH", str(DATA_DIR / "user-
 USER_BOT_CONFIG_PATH = DATA_DIR / "user-bot.env"
 FULL_BACKUP_RESTORE_DIR = DATA_DIR / "full-backup-restore"
 FULL_BACKUP_TELEGRAM_CONFIG_PATH = DATA_DIR / "full-backup-telegram.json"
+ALERT_TELEGRAM_CONFIG_PATH = DATA_DIR / "alerts-telegram.json"
+ALERT_TELEGRAM_COOLDOWN_SECONDS = 900
+ALERT_TELEGRAM_MAX_RETRY_SECONDS = 1800
 FULL_BACKUP_TELEGRAM_MAX_BYTES = 50 * 1024 * 1024
 FULL_BACKUP_TELEGRAM_MIN_INTERVAL_MINUTES = 15
 FULL_BACKUP_TELEGRAM_MAX_INTERVAL_MINUTES = 10080
@@ -173,6 +176,21 @@ def init_db():
         );
         CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(id DESC);
         CREATE INDEX IF NOT EXISTS idx_deliveries_pending ON deliveries(status, next_attempt);
+        CREATE TABLE IF NOT EXISTS alert_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            event_key TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt REAL NOT NULL DEFAULT 0,
+            sent_at TEXT DEFAULT '',
+            last_error TEXT DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_outbox_pending
+            ON alert_outbox(status, next_attempt, id);
         """)
         for key, value in DEFAULTS.items():
             con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
@@ -757,6 +775,9 @@ def dispatch_outbox():
                     WHERE d.destination=? AND d.status='pending' AND d.next_attempt<=?
                     ORDER BY d.id LIMIT 30
                 """, (target, time.time())).fetchall()
+            delivery_alert_key = "panel.telegram.delivery." + hashlib.sha256(
+                str(target).encode("utf-8")
+            ).hexdigest()[:12]
             for row in rows:
                 text = notification_text(dict(row))
                 try:
@@ -766,7 +787,13 @@ def dispatch_outbox():
                             "UPDATE deliveries SET status='sent', attempts=attempts+1, last_error='', sent_at=? WHERE id=?",
                             (datetime.now().isoformat(timespec="seconds"), row["delivery_id"]),
                         )
+                    resolve_alert(delivery_alert_key, "ارسال اعلان‌های تلگرام پنل دوباره موفق شد.")
                 except Exception as exc:
+                    report_alert(
+                        delivery_alert_key,
+                        "ارسال اعلان تلگرام پنل ناموفق است.",
+                        f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}",
+                    )
                     attempts = int(row["attempts"]) + 1
                     delay = min(900, max(10, 2 ** min(attempts, 9)))
                     retry_match = re.search(r"محدودیت تلگرام؛\\s*(\\d+)\\s*ثانیه", str(exc))
@@ -920,6 +947,10 @@ def monitor_cycle():
         state_set("tsetmc_last_error", "")
     except Exception as exc:
         state_set("tsetmc_last_error", str(exc)[:500])
+        report_alert("panel.collector.tsetmc", "دریافت اطلاعات TSETMC ناموفق است.",
+                     f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}")
+    else:
+        resolve_alert("panel.collector.tsetmc", "دریافت اطلاعات TSETMC به حالت عادی برگشت.")
     if settings.get("codal_enabled") == "1":
         last_codal = float(state_get("codal_last_poll_epoch", 0) or 0)
         codal_interval = max(60, min(1800, int(settings.get("codal_interval", "120") or 120)))
@@ -929,15 +960,21 @@ def monitor_cycle():
                 state_set("codal_last_ok", datetime.now().isoformat(timespec="seconds"))
                 state_set("codal_last_error", "")
                 state_set("codal_last_poll_epoch", time.time())
+                resolve_alert("panel.collector.codal", "دریافت اطلاعیه‌های کدال به حالت عادی برگشت.")
             except Exception as exc:
                 state_set("codal_last_error", str(exc)[:500])
+                report_alert("panel.collector.codal", "دریافت اطلاعیه‌های کدال ناموفق است.",
+                             f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}")
                 # Back off briefly after a failed pass instead of hammering Codal.
                 state_set("codal_last_poll_epoch", time.time() - max(0, codal_interval - 60))
     try:
         dispatch_outbox()
         state_set("telegram_last_error", "")
+        resolve_alert("panel.telegram.dispatch", "چرخه ارسال پیام‌های تلگرام پنل دوباره موفق شد.")
     except Exception as exc:
         state_set("telegram_last_error", str(exc)[:500])
+        report_alert("panel.telegram.dispatch", "چرخه ارسال پیام‌های تلگرام پنل با خطا روبه‌رو شد.",
+                     f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}")
 
 
 class MonitorWorker:
@@ -966,7 +1003,13 @@ class MonitorWorker:
         state_set("monitor_last_error", "")
         while not self.stop_event.is_set():
             started = time.monotonic()
-            monitor_cycle()
+            try:
+                monitor_cycle()
+                resolve_alert("panel.monitor.crash", "چرخه پایش پنل دوباره اجرا شد.")
+            except Exception as exc:
+                state_set("monitor_last_error", sanitize_alert_detail(exc))
+                report_alert("panel.monitor.crash", "چرخه اصلی پایش پنل با خطای پیش‌بینی‌نشده روبه‌رو شد.",
+                             f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}", "CRITICAL")
             settings = get_settings()
             interval = max(20, min(600, int(settings.get("poll_interval", "45") or 45)))
             elapsed = time.monotonic() - started
@@ -1583,6 +1626,391 @@ def verify_full_backup_telegram_config() -> None:
         proxy_manager.close()
 
 
+
+
+def read_alert_telegram_config() -> dict:
+    defaults = {"bot_token": "", "chat_id": "", "enabled": False}
+    path = ALERT_TELEGRAM_CONFIG_PATH
+    if path.is_symlink():
+        raise ValueError("فایل تنظیمات ربات هشدار نباید پیوند نمادین باشد.")
+    if not path.exists():
+        return defaults
+    if not path.is_file() or path.stat().st_size > 16 * 1024:
+        raise ValueError("فایل تنظیمات ربات هشدار معتبر نیست.")
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("خواندن تنظیمات ربات هشدار ناموفق بود.") from exc
+    if not isinstance(stored, dict) or set(stored) - set(defaults):
+        raise ValueError("ساختار تنظیمات ربات هشدار معتبر نیست.")
+    result = dict(defaults)
+    result.update(stored)
+    result["bot_token"] = str(result.get("bot_token") or "").strip()
+    result["chat_id"] = str(result.get("chat_id") or "").strip()
+    result["enabled"] = bool(result.get("enabled"))
+    return result
+
+
+def _valid_alert_chat_id(value: str) -> bool:
+    return bool(re.fullmatch(r"-?[0-9]{5,}", value) or re.fullmatch(r"@[A-Za-z0-9_]{5,32}", value))
+
+
+def save_alert_telegram_config(form) -> dict:
+    current = read_alert_telegram_config()
+    submitted = str(form.get("bot_token", "") or "").strip()
+    token = "" if form.get("clear_token") == "on" else (submitted or current["bot_token"])
+    chat_id = str(form.get("chat_id", "") or "").strip()
+    enabled = form.get("enabled") == "on"
+    if token and not re.fullmatch(r"[0-9]{6,}:[A-Za-z0-9_-]{20,}", token):
+        raise ValueError("توکن ربات هشدار معتبر نیست.")
+    if chat_id and not _valid_alert_chat_id(chat_id):
+        raise ValueError("شناسه مقصد باید عددی یا به شکل @ChannelUsername باشد.")
+    if enabled and (not token or not chat_id):
+        raise ValueError("برای فعال‌کردن هشدارها، توکن ربات و شناسه مقصد لازم است.")
+    if token:
+        existing = [get_settings().get("telegram_token", "")]
+        try:
+            existing.append(read_user_bot_configuration(USER_BOT_CONFIG_PATH)["token"])
+        except Exception:
+            pass
+        try:
+            existing.append(read_full_backup_telegram_config()["bot_token"])
+        except Exception:
+            pass
+        if any(value and hmac.compare_digest(token, str(value)) for value in existing):
+            raise ValueError("توکن هشدار باید از ربات مدیر، کاربران و بک‌آپ مستقل باشد.")
+    values = {"bot_token": token, "chat_id": chat_id, "enabled": enabled}
+    path = ALERT_TELEGRAM_CONFIG_PATH
+    if path.is_symlink():
+        raise ValueError("فایل تنظیمات ربات هشدار نباید پیوند نمادین باشد.")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".alerts-telegram-", dir=str(DATA_DIR))
+    temp_path = Path(temp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(values, stream, ensure_ascii=False, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        temp_path.unlink(missing_ok=True)
+        raise
+    return values
+
+
+def alert_telegram_summary() -> dict:
+    config = read_alert_telegram_config()
+    with db_connect() as con:
+        pending = int(con.execute("SELECT COUNT(*) FROM alert_outbox WHERE status='pending'").fetchone()[0])
+        last = con.execute(
+            "SELECT created_at,status,last_error,title FROM alert_outbox ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return {
+        "token_saved": bool(config["bot_token"]),
+        "chat_id": config["chat_id"],
+        "enabled": config["enabled"],
+        "pending_count": pending,
+        "last_event_at": last["created_at"] if last else "",
+        "last_event_status": last["status"] if last else "",
+        "last_event_error": last["last_error"] if last else "",
+        "last_event_title": last["title"] if last else "",
+        "last_sent_at": state_get("alerts_last_sent_at", ""),
+    }
+
+
+def sanitize_alert_detail(value) -> str:
+    text = str(value or "")
+    text = re.sub(r"(?i)bot[0-9]{6,}:[A-Za-z0-9_-]{20,}", "bot[توکن مخفی]", text)
+    text = re.sub(r"(?<![A-Za-z0-9_])[0-9]{6,}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_])", "[توکن مخفی]", text)
+    text = re.sub(
+        r"(?i)(token|api[_-]?hash|password|secret|authorization)(\s*[=:]\s*)[^\s,;]+",
+        r"\1\2[مخفی]", text,
+    )
+    text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1[اطلاعات ورود مخفی]@", text)
+    text = re.sub(r"(?i)(/bot)[0-9]{6,}:[A-Za-z0-9_-]+", r"\1[توکن مخفی]", text)
+    return text[:700]
+
+
+_alert_state_lock = threading.RLock()
+
+
+def _alert_state_key(event_key: str) -> str:
+    return "alert_event_" + hashlib.sha256(str(event_key).encode("utf-8")).hexdigest()[:32]
+
+
+def enqueue_alert_message(event_key: str, severity: str, title: str, detail: str = "") -> bool:
+    config = read_alert_telegram_config()
+    if not config["enabled"] or not config["bot_token"] or not config["chat_id"]:
+        return False
+    with db_connect() as con:
+        con.execute(
+            """INSERT INTO alert_outbox
+               (created_at,event_key,severity,title,detail,status,attempts,next_attempt)
+               VALUES(?,?,?,?,?,'pending',0,?)""",
+            (
+                datetime.now().isoformat(timespec="seconds"), str(event_key)[:160],
+                str(severity or "ERROR")[:16].upper(),
+                sanitize_alert_detail(title)[:180], sanitize_alert_detail(detail), time.time(),
+            ),
+        )
+        con.execute("DELETE FROM alert_outbox WHERE status='sent' AND sent_at < datetime('now','-30 days')")
+    return True
+
+
+def report_alert(event_key: str, title: str, detail: str = "", severity: str = "ERROR") -> None:
+    try:
+        config = read_alert_telegram_config()
+        if not config["enabled"]:
+            return
+        now = time.time()
+        key = _alert_state_key(event_key)
+        with _alert_state_lock:
+            previous = state_get(key, {}) or {}
+            active = bool(previous.get("active"))
+            count = int(previous.get("count", 0) or 0) + 1 if active else 1
+            last_notified = float(previous.get("last_notified_epoch", 0) or 0) if active else 0.0
+            should_notify = (not active) or (now - last_notified >= ALERT_TELEGRAM_COOLDOWN_SECONDS)
+            state = {
+                "active": True,
+                "first_seen_epoch": float(previous.get("first_seen_epoch", now) or now) if active else now,
+                "last_seen_epoch": now,
+                "last_notified_epoch": last_notified,
+                "count": count,
+                "title": sanitize_alert_detail(title)[:180],
+                "detail": sanitize_alert_detail(detail),
+            }
+            if should_notify:
+                suffix = f"\nتکرار از آخرین هشدار: {count} بار" if count > 1 else ""
+                if enqueue_alert_message(str(event_key), severity, state["title"], state["detail"] + suffix):
+                    state["last_notified_epoch"] = now
+            state_set(key, state)
+    except Exception as exc:
+        app.logger.warning("Could not queue alert (type=%s)", type(exc).__name__)
+
+
+def resolve_alert(event_key: str, title: str = "") -> None:
+    try:
+        config = read_alert_telegram_config()
+        if not config["enabled"]:
+            return
+        key = _alert_state_key(event_key)
+        with _alert_state_lock:
+            previous = state_get(key, {}) or {}
+            if not previous.get("active"):
+                return
+            now = time.time()
+            first = float(previous.get("first_seen_epoch", now) or now)
+            detail = (
+                f"رخداد برطرف شد. تعداد دفعات ثبت‌شده: {int(previous.get('count', 1) or 1)}. "
+                f"مدت وضعیت: {max(0, int(now-first)) // 60} دقیقه."
+            )
+            enqueue_alert_message(
+                str(event_key) + ".recovered", "RECOVERY",
+                title or ("رفع مشکل: " + str(previous.get("title", "رخداد"))), detail,
+            )
+            previous.update({"active": False, "resolved_epoch": now})
+            state_set(key, previous)
+    except Exception as exc:
+        app.logger.warning("Could not queue alert recovery (type=%s)", type(exc).__name__)
+
+
+def send_alert_test_message() -> None:
+    config = read_alert_telegram_config()
+    if not config["bot_token"] or not config["chat_id"]:
+        raise ValueError("ابتدا توکن ربات هشدار و شناسه مقصد را ذخیره کن.")
+    # Token/recipient are alert-specific; network transport is inherited from panel settings.
+    settings = get_settings()
+    settings["telegram_token"] = config["bot_token"]
+    send_telegram_batch(settings, config["chat_id"], [
+        "✅ اتصال ربات هشدار پنل برقرار شد. پراکسی از تنظیمات عمومی پنل استفاده می‌شود."
+    ])
+
+
+class AlertOutboxWorker:
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.lock = threading.Lock()
+        self.last_user_bot_check = 0.0
+        self.last_service_check = 0.0
+
+    def start(self):
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return False
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self.run, name="iranstock-alert-dispatcher", daemon=True)
+            self.thread.start()
+            return True
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                self.check_user_bot_logs()
+                self.check_user_bot_service()
+                self.deliver_one()
+            except Exception as exc:
+                app.logger.warning("Alert dispatcher cycle failed (type=%s)", type(exc).__name__)
+            self.stop_event.wait(5)
+
+    def check_user_bot_logs(self):
+        if time.time() - self.last_user_bot_check < 15:
+            return
+        self.last_user_bot_check = time.time()
+        if not USER_BOT_DB_PATH.is_file() or USER_BOT_DB_PATH.is_symlink():
+            return
+        con = sqlite3.connect(str(USER_BOT_DB_PATH), timeout=3)
+        con.row_factory = sqlite3.Row
+        try:
+            cursor = state_get("alerts_user_bot_log_cursor", None)
+            if cursor is None:
+                maximum = con.execute("SELECT COALESCE(MAX(id),0) FROM user_bot_logs").fetchone()[0]
+                state_set("alerts_user_bot_log_cursor", int(maximum or 0))
+                return
+            rows = con.execute(
+                """SELECT id,timestamp,level,component,event,result,user_ref_masked,details_json
+                   FROM user_bot_logs WHERE id>? ORDER BY id LIMIT 250""",
+                (int(cursor),),
+            ).fetchall()
+        except sqlite3.Error:
+            return
+        finally:
+            con.close()
+        if not rows:
+            return
+        for row in rows:
+            if str(row["level"]).upper() not in {"ERROR", "CRITICAL"}:
+                continue
+            try:
+                details = json.loads(row["details_json"] or "{}")
+            except (TypeError, ValueError):
+                details = {}
+            context = {
+                "component": row["component"], "event": row["event"], "result": row["result"],
+                "user": row["user_ref_masked"], "details": details, "timestamp": row["timestamp"],
+            }
+            event_key = "userbot." + str(row["component"]) + "." + str(row["event"])
+            report_alert(
+                event_key,
+                "خطای ربات کاربران: " + str(row["component"]) + " / " + str(row["event"]),
+                json.dumps(context, ensure_ascii=False, sort_keys=True),
+                str(row["level"]).upper(),
+            )
+        state_set("alerts_user_bot_log_cursor", int(rows[-1]["id"]))
+
+    def check_user_bot_service(self):
+        if time.time() - self.last_service_check < 30:
+            return
+        self.last_service_check = time.time()
+        expected = state_get("alerts_user_bot_expected_running", None)
+        if expected is None:
+            status = user_bot_service_status()
+            expected = bool(status.get("active"))
+            state_set("alerts_user_bot_expected_running", expected)
+            state_set("alerts_user_bot_expected_since", time.time() - 120 if expected else time.time())
+        if not expected:
+            return
+        status = user_bot_service_status()
+        if status.get("active"):
+            resolve_alert("userbot.service", "سرویس ربات کاربران دوباره فعال شد.")
+            state_set("alerts_user_bot_expected_since", time.time())
+            return
+        since = float(state_get("alerts_user_bot_expected_since", time.time()) or time.time())
+        if time.time() - since >= 120:
+            report_alert(
+                "userbot.service", "سرویس ربات کاربران متوقف یا غیر‌فعال شده است.",
+                "وضعیت systemd: " + str(status.get("active_state", "نامشخص")), "CRITICAL",
+            )
+
+    def deliver_one(self):
+        config = read_alert_telegram_config()
+        if not config["enabled"] or not config["bot_token"] or not config["chat_id"]:
+            return
+        with db_connect() as con:
+            row = con.execute(
+                """SELECT * FROM alert_outbox
+                   WHERE status='pending' AND next_attempt<=? ORDER BY id LIMIT 1""",
+                (time.time(),),
+            ).fetchone()
+        if not row:
+            return
+        settings = get_settings()
+        # Shared global proxy and MTProxy options are reused here, never a separate alert proxy.
+        settings["telegram_token"] = config["bot_token"]
+        labels = {"CRITICAL": "بحرانی", "ERROR": "خطا", "WARNING": "هشدار", "RECOVERY": "رفع مشکل"}
+        message = (
+            "🚨 هشدار دیده‌بان بورس ایران\n"
+            f"سطح: {labels.get(row['severity'], row['severity'])}\n"
+            f"رویداد: {row['title']}\n"
+            f"زمان: {row['created_at']}\n"
+        )
+        if row["detail"]:
+            message += "\nجزئیات:\n" + str(row["detail"])
+        try:
+            send_telegram_batch(settings, config["chat_id"], [message[:3900]])
+            with db_connect() as con:
+                con.execute(
+                    "UPDATE alert_outbox SET status='sent',sent_at=?,last_error='' WHERE id=?",
+                    (datetime.now().isoformat(timespec="seconds"), row["id"]),
+                )
+            state_set("alerts_last_sent_at", datetime.now().isoformat(timespec="seconds"))
+        except Exception as exc:
+            attempts = int(row["attempts"]) + 1
+            delay = min(ALERT_TELEGRAM_MAX_RETRY_SECONDS, 15 * (2 ** min(attempts, 7)))
+            with db_connect() as con:
+                con.execute(
+                    "UPDATE alert_outbox SET attempts=?,next_attempt=?,last_error=? WHERE id=?",
+                    (attempts, time.time() + delay, type(exc).__name__, row["id"]),
+                )
+            app.logger.warning(
+                "Telegram alert delivery failed (type=%s; retry_seconds=%s)",
+                type(exc).__name__, delay,
+            )
+
+
+alert_outbox_worker = AlertOutboxWorker()
+
+
+@bp.route("/alerts")
+@login_required
+def alerts_page():
+    return render_template(
+        "alerts.html", csrf=csrf_token(), panel_path=PANEL_PATH,
+        config=alert_telegram_summary(),
+    )
+
+
+@bp.route("/alerts/save", methods=["POST"])
+@login_required
+def alerts_save():
+    try:
+        save_alert_telegram_config(request.form)
+        flash("تنظیمات ربات هشدار ذخیره شد.", "success")
+    except Exception as exc:
+        app.logger.warning("Alert-bot settings save failed (type=%s)", type(exc).__name__)
+        flash("ذخیره تنظیمات ربات هشدار ناموفق بود: " + str(exc), "error")
+    return redirect(url_for("panel.alerts_page"))
+
+
+@bp.route("/alerts/test", methods=["POST"])
+@login_required
+def alerts_test():
+    try:
+        send_alert_test_message()
+        flash("پیام آزمایشی با موفقیت ارسال شد؛ ربات از پراکسی عمومی پنل استفاده کرد.", "success")
+    except Exception as exc:
+        app.logger.warning("Alert-bot test failed (type=%s)", type(exc).__name__)
+        flash("ارسال آزمایشی ناموفق بود: " + sanitize_alert_detail(exc), "error")
+    return redirect(url_for("panel.alerts_page"))
+
+
 class FullBackupTelegramScheduler:
     """Run scheduled and manually requested full backups in the panel process."""
 
@@ -1637,6 +2065,7 @@ class FullBackupTelegramScheduler:
                         datetime.now().isoformat(timespec="seconds"),
                     )
                     state_set("full_backup_last_error", "")
+                    resolve_alert("panel.full_backup.telegram", "ارسال بک‌آپ کامل دوباره موفق شد.")
                     state_set("full_backup_last_size_bytes", result["size_bytes"])
                     app.logger.info(
                         "Full backup sent to configured Telegram channel "
@@ -1652,6 +2081,8 @@ class FullBackupTelegramScheduler:
                     else:
                         error_text = "خطای داخلی " + type(exc).__name__
                     state_set("full_backup_last_error", error_text[:500])
+                    report_alert("panel.full_backup.telegram", "ارسال زمان‌بندی‌شده بک‌آپ کامل ناموفق است.",
+                                 f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(error_text)}")
                     app.logger.warning(
                         "Scheduled full backup failed (error_type=%s)",
                         type(exc).__name__,
@@ -2114,9 +2545,15 @@ def user_bot_service(action):
             "disable": "غیرفعال‌سازی شروع خودکار",
         }
         flash(f"درخواست «{labels[action]}» برای سرویس مستقل ربات اجرا شد.", "success")
+        state_set("alerts_user_bot_expected_running", action in {"start", "restart"})
+        state_set("alerts_user_bot_expected_since", time.time())
+        if action in {"start", "restart", "enable"}:
+            resolve_alert("userbot.service", "درخواست راه‌اندازی ربات کاربران انجام شد.")
     except (UserBotConfigurationError, ValueError) as exc:
         flash(str(exc), "error")
     except Exception as exc:
+        report_alert("userbot.service_control", "عملیات مدیریت سرویس ربات کاربران ناموفق است.",
+                     f"عملیات: {action}\nنوع خطا: {type(exc).__name__}")
         app.logger.warning(
             "User-bot service action failed (action=%s, type=%s)",
             action,
@@ -2270,9 +2707,18 @@ def bad_request(exc):
     return str(getattr(exc, "description", "درخواست نامعتبر است.")), 400
 
 
+@app.errorhandler(500)
+def internal_server_error(exc):
+    original = getattr(exc, "original_exception", None)
+    detail = f"نوع خطا: {type(original).__name__}" if original else "خطای داخلی بدون جزئیات بیشتر."
+    report_alert("panel.http.500", "خطای داخلی در پنل وب رخ داده است.", detail, "CRITICAL")
+    return "خطای داخلی سرور رخ داد؛ رخداد برای بررسی ثبت شد.", 500
+
+
 init_db()
 if os.environ.get("IRANSTOCK_DISABLE_BACKGROUND_WORKERS") != "1":
     full_backup_telegram_scheduler.start()
+    alert_outbox_worker.start()
 if state_get("monitor_enabled", False):
     get_worker().start()
 

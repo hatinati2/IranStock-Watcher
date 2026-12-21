@@ -340,6 +340,22 @@ def _prepare_manager_database(data: bytes, path: Path) -> bytes:
                 """INSERT INTO state(key,value) VALUES('monitor_enabled','false')
                    ON CONFLICT(key) DO UPDATE SET value='false'"""
             )
+            con.execute(
+                """INSERT INTO state(key,value) VALUES('alerts_user_bot_expected_running','false')
+                   ON CONFLICT(key) DO UPDATE SET value='false'"""
+            )
+            manager_tables = {
+                row[0] for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "alert_outbox" in manager_tables:
+                con.execute(
+                    """UPDATE alert_outbox
+                       SET status='skipped', attempts=attempts+1, next_attempt=0,
+                           last_error='Pending alert suppressed during full restore.'
+                       WHERE status='pending'"""
+                )
             con.commit()
             con.execute("PRAGMA journal_mode=DELETE")
         finally:
