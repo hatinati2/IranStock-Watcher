@@ -39,6 +39,7 @@ class FakeTelegramAPI:
         self.member_error = member_error
         self.messages = []
         self.edits = []
+        self.markup_edits = []
         self.callbacks = []
         self.member_calls = []
         self.send_error = None
@@ -70,6 +71,10 @@ class FakeTelegramAPI:
 
     def edit_message_text(self, chat_id, message_id, text, reply_markup=None):
         self.edits.append((chat_id, int(message_id), text, reply_markup))
+        return {"message_id": int(message_id)}
+
+    def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        self.markup_edits.append((chat_id, int(message_id), reply_markup))
         return {"message_id": int(message_id)}
 
     def answer_callback_query(self, callback_query_id, text=""):
@@ -428,6 +433,23 @@ class UserBotIsolationTests(unittest.TestCase):
             "reply_markup": markup,
         })
 
+    def test_edit_message_reply_markup_disables_old_inline_keyboard(self):
+        session = FakeTelegramSession({"ok": False, "error_code": 400, "description": "test"})
+        api = TelegramBotAPI("123456:TEST_TOKEN", session=session)
+        markup = {"inline_keyboard": []}
+
+        with self.assertRaises(TelegramAPIError) as raised:
+            api.edit_message_reply_markup(10101, 77, markup)
+
+        self.assertEqual(raised.exception.method, "editMessageReplyMarkup")
+        url, options = session.calls[0]
+        self.assertTrue(url.endswith("/editMessageReplyMarkup"))
+        self.assertEqual(options["json"], {
+            "chat_id": 10101,
+            "message_id": 77,
+            "reply_markup": markup,
+        })
+
     def test_send_document_uses_configured_proxy_and_multipart_upload(self):
         class DocumentResponse:
             status_code = 200
@@ -666,21 +688,36 @@ class UserBotIsolationTests(unittest.TestCase):
         }
         self.bot.symbol_search = lambda query: results.get(query, [])
 
-        # Keep one bot message for the complete add-symbol flow.
+        # Search responses are fresh bot messages sent after each user query.
         self.press_callback(10111, 25, "symbols:search", message_id=900)
         self.send_private_text(10111, 26, "فولاد")
-        self.assertEqual(self.api.edits[-1][1], 900)
-        self.assertIn("نتیجه جست‌وجو", self.api.edits[-1][2])
+        first_result_id = self.bot._symbol_flow_message_id(10111)
+        self.assertIsNotNone(first_result_id)
+        self.assertIn("نتیجه جست‌وجو", self.api.messages[-1][1])
+        self.assertEqual(
+            self.api.markup_edits[-1],
+            (10111, 900, {"inline_keyboard": []}),
+        )
 
-        self.press_callback(10111, 27, "symbol:add:ins-multi-1", message_id=900)
+        self.press_callback(
+            10111, 27, "symbol:add:ins-multi-1", message_id=first_result_id
+        )
         self.assertEqual(self.db.get_user_state(10111, "pending_action"), "search_symbol")
         self.assertIn("نماد بعدی", self.api.edits[-1][2])
 
-        # The next symbol can be sent directly without reopening Search.
+        # A second query disables the previous result buttons and gets a new
+        # response below the newly typed text, rather than editing old text.
         self.send_private_text(10111, 28, "فملی")
-        self.assertEqual(self.api.edits[-1][1], 900)
-        self.assertIn("نتیجه جست‌وجو", self.api.edits[-1][2])
-        self.press_callback(10111, 29, "symbol:add:ins-multi-2", message_id=900)
+        second_result_id = self.bot._symbol_flow_message_id(10111)
+        self.assertNotEqual(second_result_id, first_result_id)
+        self.assertIn("نتیجه جست‌وجو", self.api.messages[-1][1])
+        self.assertEqual(
+            self.api.markup_edits[-1],
+            (10111, first_result_id, {"inline_keyboard": []}),
+        )
+        self.press_callback(
+            10111, 29, "symbol:add:ins-multi-2", message_id=second_result_id
+        )
 
         self.assertEqual(
             {item["symbol"] for item in self.db.get_user_symbols(10111)},
@@ -689,7 +726,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(self.db.get_user_state(10111, "pending_action"), "search_symbol")
 
         messages_before_finish = len(self.api.messages)
-        self.press_callback(10111, 30, "symbol:finish", message_id=900)
+        self.press_callback(10111, 30, "symbol:finish", message_id=second_result_id)
         self.assertEqual(self.db.get_user_state(10111, "pending_action"), "")
         self.assertEqual(self.db.get_user_state(10111, "symbol_flow_message_id"), "")
         # The old inline flow is closed in place, then the final list is sent
@@ -697,12 +734,12 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(len(self.api.messages), messages_before_finish + 1)
         self.assertEqual(
             self.api.edits[-1],
-            (10111, 900, "✅ فرایند افزودن نمادها پایان یافت.", {"inline_keyboard": []}),
+            (10111, second_result_id, "✅ فرایند افزودن نمادها پایان یافت.", {"inline_keyboard": []}),
         )
         self.assertIn("نمادهای انتخابی شما", self.api.messages[-1][1])
         self.assertIn("فولاد", self.api.messages[-1][1])
         self.assertIn("فملی", self.api.messages[-1][1])
-        self.assertTrue(all(item[1] == 900 for item in self.api.edits))
+        self.assertTrue(all(item[1] in {first_result_id, second_result_id} for item in self.api.edits))
 
     def test_user_cannot_add_another_users_search_candidate(self):
         self.activate_user(10101, 30)
