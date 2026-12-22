@@ -259,6 +259,88 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
             "اطلاعیه تازه در صفحه دوم",
         )
 
+    def test_known_fifth_head_page_does_not_consume_extra_catchup_quota(self):
+        old_time = datetime.now(TEHRAN_TZ) - timedelta(seconds=90)
+        known_records = [
+            _api_record(f"known-{index}", "فولاد", f"اطلاعیه دیده‌شده {index}", old_time)
+            for index in range(100)
+        ]
+        self.db.set_state("brsapi_codal_baseline_epoch", time.time() - 300)
+        self.db.set_state(
+            "brsapi_codal_seen_ids",
+            [item["tracing_no"] for item in known_records],
+        )
+        pages = {}
+        for page_number in range(1, 6):
+            start = (page_number - 1) * 20
+            pages[page_number] = _api_payload(
+                known_records[start:start + 20],
+                page=page_number,
+                count_pages=8,
+                used=page_number,
+            )
+        # These later pages exist, but must not be fetched after the fifth
+        # head page has reached the already-seen boundary.
+        for page_number in range(6, 9):
+            pages[page_number] = _api_payload(
+                [], page=page_number, count_pages=8, used=page_number
+            )
+        session = FakeBrsApiSession(pages)
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        result = collector.poll_brsapi_codal()
+
+        self.assertEqual(result["pages_read"], 5)
+        self.assertFalse(result["backfill_pending"])
+        self.assertEqual(
+            [int(call[1]["params"]["page"]) for call in session.calls],
+            [1, 2, 3, 4, 5],
+        )
+
+    def test_genuinely_new_fifth_head_page_triggers_bounded_catchup(self):
+        publish_time = datetime.now(TEHRAN_TZ) + timedelta(seconds=90)
+        records = [
+            _api_record(f"burst-{index}", "فولاد", f"اطلاعیه تازه {index}", publish_time)
+            for index in range(150)
+        ]
+        self.db.set_state("brsapi_codal_baseline_epoch", time.time() - 300)
+        pages = {}
+        for page_number in range(1, 9):
+            start = (page_number - 1) * 20
+            pages[page_number] = _api_payload(
+                records[start:start + 20],
+                page=page_number,
+                count_pages=8,
+                used=page_number,
+            )
+        session = FakeBrsApiSession(pages)
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        result = collector.poll_brsapi_codal()
+
+        self.assertEqual(result["pages_read"], 8)
+        self.assertEqual(result["new_reports"], 150)
+        self.assertEqual(result["deliveries_queued"], 150)
+        self.assertFalse(result["backfill_pending"])
+        self.assertEqual(
+            [int(call[1]["params"]["page"]) for call in session.calls],
+            list(range(1, 9)),
+        )
+
     def test_request_parameters_use_jalali_publish_filter_and_hide_secret_from_url(self):
         future_record = _api_record(
             "20001", "فولاد", "اطلاعیه آزمایش", datetime.now(TEHRAN_TZ) + timedelta(seconds=60)
