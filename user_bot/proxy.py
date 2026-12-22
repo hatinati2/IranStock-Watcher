@@ -22,6 +22,8 @@ import urllib.parse
 
 import uuid
 
+import requests
+
 from pathlib import Path
 
 
@@ -154,7 +156,7 @@ def parse_tuic(raw):
 
 def parse_telegram_proxy(raw: str):
     raw = (raw or "").strip()
-    if not raw:
+    if not raw or raw.lower() == "direct":
         return {"kind": "direct"}
     if raw.startswith(("t.me/proxy", "https://t.me/proxy", "http://t.me/proxy", "tg://proxy")):
         parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
@@ -575,3 +577,283 @@ class TelegramProxyManager:
             self._proxy_url = None
             self._started = False
 
+
+
+
+MAX_TELEGRAM_PROXY_POOL_SIZE = 8
+TELEGRAM_PROXY_FAILURE_COOLDOWN_SECONDS = 300
+TELEGRAM_TRANSIENT_HTTP_STATUSES = {408, 425, 500, 502, 503, 504}
+
+
+def parse_telegram_proxy_pool(raw: str) -> list[str]:
+    """Parse and validate a priority-ordered list of Telegram proxy URIs.
+
+    One URI per line is accepted. Blank lines and comment lines are ignored.
+    An empty list means direct connection. MTProxy remains a legacy,
+    single-entry transport and cannot be mixed with HTTP Bot API proxies.
+    """
+    value = str(raw or "")
+    if len(value) > 32768:
+        raise ValueError("مجموع تنظیمات پراکسی تلگرام بیش از اندازه مجاز است.")
+    entries = []
+    for line in value.splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise ValueError("هر لینک پراکسی باید در یک خط و بدون فاصله اضافی باشد.")
+        entries.append(item)
+    if not entries:
+        return [""]
+    if len(entries) > MAX_TELEGRAM_PROXY_POOL_SIZE:
+        raise ValueError(
+            f"حداکثر {MAX_TELEGRAM_PROXY_POOL_SIZE} پراکسی تلگرام قابل تعریف است."
+        )
+    seen = set()
+    parsed = []
+    for item in entries:
+        if item in seen:
+            raise ValueError("لینک تکراری در فهرست پراکسی تلگرام وجود دارد.")
+        seen.add(item)
+        parsed.append(parse_telegram_proxy(item))
+    if len(entries) > 1 and any(item.get("kind") == "mtproto" for item in parsed):
+        raise ValueError(
+            "MTProxy فقط به‌صورت تک‌مسیر قابل استفاده است و نمی‌تواند با پراکسی‌های Bot API ترکیب شود."
+        )
+    return entries
+
+
+def telegram_proxy_pool_summary(raw: str) -> list[dict[str, str]]:
+    """Return labels safe to display; never include hostnames or credentials."""
+    items = parse_telegram_proxy_pool(raw)
+    result = []
+    for index, item in enumerate(items, start=1):
+        parsed = parse_telegram_proxy(item)
+        kind = parsed.get("kind", "unknown")
+        if kind == "direct":
+            label = "اتصال مستقیم"
+        elif kind == "http":
+            try:
+                label = urllib.parse.urlsplit(parsed.get("url", "")).scheme.upper()
+            except Exception:
+                label = "HTTP/SOCKS"
+        elif kind == "mtproto":
+            label = "MTProxy"
+        else:
+            label = str(parsed.get("protocol") or kind).upper()
+        result.append({"index": str(index), "label": label})
+    return result
+
+
+class TelegramProxyPoolManager:
+    """Priority-ordered proxy pool with request-level failover.
+
+    Failed routes are cooled down for five minutes. Once the cooldown expires,
+    priority order is probed again automatically, allowing recovered routes to
+    become primary without restarting the bot.
+    """
+
+    def __init__(self, raw: str, *, data_dir: str | Path | None = None):
+        self.raw = str(raw or "")
+        self.entries = parse_telegram_proxy_pool(self.raw)
+        self.data_dir = data_dir
+        self._lock = threading.RLock()
+        self._started = False
+        self._active_index = 0
+        self._items = []
+        self._ready_indexes = []
+
+    @property
+    def count(self) -> int:
+        return len(self.entries)
+
+    @property
+    def ready_count(self) -> int:
+        with self._lock:
+            return len(self._ready_indexes)
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            started = []
+            for index, raw in enumerate(self.entries):
+                parsed = parse_telegram_proxy(raw)
+                kind = parsed.get("kind")
+                item = {
+                    "index": index,
+                    "raw": raw,
+                    "protocol": (
+                        "direct" if kind == "direct"
+                        else parsed.get("protocol") or (
+                            urllib.parse.urlsplit(parsed.get("url", "")).scheme.upper()
+                            if kind == "http" else str(kind).upper()
+                        )
+                    ),
+                    "manager": None,
+                    "proxy_url": None,
+                    "cooldown_until": 0.0,
+                    "failures": 0,
+                    "last_error": "",
+                    "last_success": None,
+                    "startup_error": "",
+                }
+                if kind == "mtproto":
+                    item["startup_error"] = "MTProxy is not an HTTP Bot API transport."
+                    self._items.append(item)
+                    continue
+                manager = TelegramProxyManager(raw, data_dir=self.data_dir)
+                item["manager"] = manager
+                try:
+                    item["proxy_url"] = manager.start()
+                    started.append(index)
+                except Exception as exc:
+                    item["startup_error"] = type(exc).__name__
+                    manager.close()
+                self._items.append(item)
+            self._ready_indexes = started
+            self._started = True
+            if not self._ready_indexes:
+                self.close()
+                raise TelegramProxyError(
+                    "هیچ‌کدام از پراکسی‌های فهرست‌شده قابل راه‌اندازی نیستند."
+                )
+            self._active_index = self._ready_indexes[0]
+
+    def _choose_index(self, exclude=None) -> int:
+        excluded = set(exclude or ())
+        candidates = [
+            index for index in self._ready_indexes if index not in excluded
+        ]
+        if not candidates:
+            raise TelegramProxyError("پراکسی آماده دیگری برای تلاش مجدد وجود ندارد.")
+        now = time.monotonic()
+        available = [
+            index for index in candidates
+            if self._items[index]["cooldown_until"] <= now
+        ]
+        if available:
+            return available[0]
+        return min(
+            candidates,
+            key=lambda index: self._items[index]["cooldown_until"],
+        )
+
+    def current(self, exclude=None) -> tuple[int, str | None]:
+        with self._lock:
+            if not self._started:
+                raise TelegramProxyError("مجموعه پراکسی هنوز راه‌اندازی نشده است.")
+            index = self._choose_index(exclude)
+            self._active_index = index
+            return index, self._items[index]["proxy_url"]
+
+    def select(self, index: int) -> str | None:
+        """Select one ready route, primarily for explicit per-route diagnostics."""
+        with self._lock:
+            if index not in self._ready_indexes:
+                raise TelegramProxyError("این پراکسی آماده استفاده نیست.")
+            self._active_index = index
+            return self._items[index]["proxy_url"]
+
+    def mark_failure(self, index: int, error_type: str) -> None:
+        with self._lock:
+            if index not in self._ready_indexes:
+                return
+            item = self._items[index]
+            item["failures"] += 1
+            item["last_error"] = str(error_type or "connection_error")[:64]
+            item["cooldown_until"] = (
+                time.monotonic() + TELEGRAM_PROXY_FAILURE_COOLDOWN_SECONDS
+            )
+            try:
+                self._active_index = self._choose_index({index})
+            except TelegramProxyError:
+                self._active_index = index
+
+    def mark_success(self, index: int) -> None:
+        with self._lock:
+            if index not in self._ready_indexes:
+                return
+            item = self._items[index]
+            item["failures"] = 0
+            item["last_error"] = ""
+            item["cooldown_until"] = 0.0
+            item["last_success"] = time.time()
+            self._active_index = index
+
+    def request(
+        self,
+        session,
+        url: str,
+        *,
+        retry_safe: bool = False,
+        **request_options,
+    ):
+        """POST through the current route; only retry operations known safe.
+
+        Telegram Bot API calls use POST even for reads. Replaying a sendMessage
+        or sendDocument after a lost response could duplicate user-visible
+        messages, so unsafe operations rotate the pool but are left to the
+        existing delivery retry mechanism for their next attempt.
+        """
+        if not self._started:
+            self.start()
+        tried = set()
+        last_error = None
+        attempts = len(self._ready_indexes)
+        for _ in range(attempts):
+            index, proxy_url = self.current(exclude=tried)
+            tried.add(index)
+            options = dict(request_options)
+            options["proxies"] = (
+                {"http": proxy_url, "https": proxy_url} if proxy_url else {}
+            )
+            try:
+                response = session.post(url, **options)
+            except requests.RequestException as exc:
+                self.mark_failure(index, type(exc).__name__)
+                last_error = exc
+                if retry_safe:
+                    continue
+                raise
+            if response.status_code in TELEGRAM_TRANSIENT_HTTP_STATUSES:
+                error = requests.RequestException(
+                    f"Telegram route returned HTTP {response.status_code}",
+                    response=response,
+                )
+                self.mark_failure(index, f"HTTP_{response.status_code}")
+                last_error = error
+                if retry_safe:
+                    continue
+                raise error
+            self.mark_success(index)
+            return response
+        if last_error is not None:
+            raise last_error
+        raise TelegramProxyError("هیچ مسیر پراکسی برای درخواست تلگرام باقی نمانده است.")
+
+    def status(self) -> list[dict[str, object]]:
+        with self._lock:
+            active = self._active_index
+            return [
+                {
+                    "index": item["index"] + 1,
+                    "protocol": item["protocol"],
+                    "ready": item["index"] in self._ready_indexes,
+                    "active": item["index"] == active,
+                    "failures": item["failures"],
+                    "last_error": item["last_error"] or item["startup_error"],
+                    "last_success": item["last_success"],
+                }
+                for item in self._items
+            ]
+
+    def close(self) -> None:
+        with self._lock:
+            for item in self._items:
+                manager = item.get("manager")
+                if manager is not None:
+                    manager.close()
+            self._items = []
+            self._ready_indexes = []
+            self._started = False
