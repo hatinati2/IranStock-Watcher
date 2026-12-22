@@ -217,6 +217,46 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
         self.assertEqual(repeated["deliveries_queued"], 0)
         self.assertEqual(len(self.db.get_pending_deliveries(limit=10)), 1)
 
+    def test_head_scan_continues_after_known_ids_on_the_first_page(self):
+        old_time = datetime.now(TEHRAN_TZ) - timedelta(seconds=90)
+        known_records = [
+            _api_record(f"old-{index}", "فولاد", f"اطلاعیه قبلی {index}", old_time)
+            for index in range(20)
+        ]
+        new_record = _api_record(
+            "30001",
+            "فولاد",
+            "اطلاعیه تازه در صفحه دوم",
+            datetime.now(TEHRAN_TZ) + timedelta(seconds=90),
+        )
+        self.db.set_state("brsapi_codal_baseline_epoch", time.time() - 300)
+        self.db.set_state(
+            "brsapi_codal_seen_ids",
+            [item["tracing_no"] for item in known_records],
+        )
+        session = FakeBrsApiSession({
+            1: _api_payload(known_records, page=1, count_pages=2),
+            2: _api_payload([new_record], page=2, count_pages=2, used=2),
+        })
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        result = collector.poll_brsapi_codal()
+
+        self.assertEqual(result["pages_read"], 2)
+        self.assertEqual(result["new_reports"], 1)
+        self.assertEqual(result["deliveries_queued"], 1)
+        self.assertEqual(
+            self.db.get_pending_deliveries(limit=10)[0]["title"],
+            "اطلاعیه تازه در صفحه دوم",
+        )
+
     def test_request_parameters_use_jalali_publish_filter_and_hide_secret_from_url(self):
         future_record = _api_record(
             "20001", "فولاد", "اطلاعیه آزمایش", datetime.now(TEHRAN_TZ) + timedelta(seconds=60)
