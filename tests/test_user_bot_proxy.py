@@ -175,7 +175,7 @@ class UserBotProxyTests(unittest.TestCase):
         pool = TelegramProxyPoolManager(
             "socks5h://first.example:1080\\nhttp://second.example:8080"
         )
-        with unittest.mock.patch(
+        with patch(
             "user_bot.proxy.TelegramProxyManager.start",
             side_effect=["socks5h://127.0.0.1:12001", "socks5h://127.0.0.1:12002"],
         ):
@@ -207,7 +207,7 @@ class UserBotProxyTests(unittest.TestCase):
         pool = TelegramProxyPoolManager(
             "socks5h://first.example:1080\\nhttp://second.example:8080"
         )
-        with unittest.mock.patch(
+        with patch(
             "user_bot.proxy.TelegramProxyManager.start",
             side_effect=["socks5h://127.0.0.1:12001", "socks5h://127.0.0.1:12002"],
         ):
