@@ -1139,6 +1139,7 @@ def poll_manager_brsapi_codal(settings, watchlist, provider_settings):
         and len(first_payload.get("data", [])) == 20
         and total_pages > 1
     ):
+        head_next_page = 2
         last_head_page = min(total_pages, head_page_budget)
         for page_number in range(2, last_head_page + 1):
             if not _manager_brsapi_quota_allows_request(latest_payload):
