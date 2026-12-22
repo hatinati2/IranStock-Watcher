@@ -3219,6 +3219,60 @@ def test_telegram():
     return redirect(url_for("panel.dashboard"))
 
 
+@bp.route("/test/telegram/proxies", methods=["POST"])
+@login_required
+def test_telegram_proxies():
+    cfg = get_settings()
+    token = str(cfg.get("telegram_token", "") or "").strip()
+    try:
+        if not token:
+            raise RuntimeError("ابتدا توکن ربات مدیر را در تنظیمات تلگرام ذخیره کن.")
+        raw = telegram_proxy_pool_text(cfg)
+        entries = parse_telegram_proxy_pool(raw)
+        labels = telegram_proxy_pool_summary(raw)
+        results = []
+        healthy = 0
+        for index, proxy_raw in enumerate(entries):
+            label = labels[index]["label"]
+            parsed = parse_telegram_proxy(proxy_raw)
+            if parsed.get("kind") == "mtproto":
+                results.append(f"مسیر {index + 1} ({label}): نیازمند آزمون اختصاصی MTProto")
+                continue
+            manager = TelegramProxyManager(proxy_raw, data_dir=DATA_DIR)
+            api = None
+            try:
+                proxy_url = manager.start()
+                api = TelegramBotAPI(
+                    token,
+                    proxy_url=proxy_url,
+                    timeout=(6, 15),
+                )
+                identity = api.get_me()
+                if not isinstance(identity, dict) or not identity.get("id") or not identity.get("is_bot"):
+                    raise RuntimeError("invalid_bot_identity")
+                healthy += 1
+                results.append(f"مسیر {index + 1} ({label}): سالم")
+            except Exception as exc:
+                results.append(
+                    f"مسیر {index + 1} ({label}): ناموفق ({type(exc).__name__})"
+                )
+            finally:
+                if api is not None:
+                    api.close()
+                manager.close()
+        detail = " | ".join(results)
+        if healthy:
+            flash(
+                f"آزمایش مسیرها تمام شد؛ {healthy} از {len(entries)} مسیر سالم بود. {detail}",
+                "success" if healthy == len(entries) else "warning",
+            )
+        else:
+            flash("هیچ مسیر Bot API سالمی پیدا نشد. " + detail, "error")
+    except Exception as exc:
+        flash("آزمایش پراکسی‌ها ناموفق بود: " + str(exc), "error")
+    return redirect(url_for("panel.dashboard"))
+
+
 @bp.route("/test/codal", methods=["POST"])
 @login_required
 def test_codal():
