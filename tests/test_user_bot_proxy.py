@@ -136,9 +136,9 @@ class UserBotProxyTests(unittest.TestCase):
 
     def test_proxy_pool_parser_preserves_priority_and_accepts_direct_fallback(self):
         raw = (
-            "socks5h://127.0.0.1:1080\\n"
-            "# fallback\\n"
-            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls\\n"
+            "socks5h://127.0.0.1:1080\n"
+            "# fallback\n"
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls\n"
             "direct"
         )
         entries = parse_telegram_proxy_pool(raw)
@@ -150,15 +150,15 @@ class UserBotProxyTests(unittest.TestCase):
     def test_proxy_pool_parser_rejects_duplicates_too_many_and_mixed_mtproto(self):
         with self.assertRaisesRegex(ValueError, "تکراری"):
             parse_telegram_proxy_pool(
-                "socks5h://127.0.0.1:1080\\nsocks5h://127.0.0.1:1080"
+                "socks5h://127.0.0.1:1080\nsocks5h://127.0.0.1:1080"
             )
         with self.assertRaisesRegex(ValueError, "حداکثر"):
             parse_telegram_proxy_pool(
-                "\\n".join(f"http://proxy{i}.example:8080" for i in range(9))
+                "\n".join(f"http://proxy{i}.example:8080" for i in range(9))
             )
         mtproto = "https://t.me/proxy?server=proxy.example.com&port=443&secret=abcdef"
         with self.assertRaisesRegex(ValueError, "MTProxy"):
-            parse_telegram_proxy_pool(mtproto + "\\nsocks5h://127.0.0.1:1080")
+            parse_telegram_proxy_pool(mtproto + "\nsocks5h://127.0.0.1:1080")
 
     def test_proxy_pool_retries_safe_api_calls_on_next_route(self):
         class SequenceSession(FakeSession):
@@ -176,7 +176,7 @@ class UserBotProxyTests(unittest.TestCase):
 
         session = SequenceSession()
         pool = TelegramProxyPoolManager(
-            "socks5h://first.example:1080\\nhttp://second.example:8080"
+            "socks5h://first.example:1080\nhttp://second.example:8080"
         )
         with patch(
             "user_bot.proxy.TelegramProxyManager.start",
@@ -208,7 +208,7 @@ class UserBotProxyTests(unittest.TestCase):
 
         session = FailedSendSession()
         pool = TelegramProxyPoolManager(
-            "socks5h://first.example:1080\\nhttp://second.example:8080"
+            "socks5h://first.example:1080\nhttp://second.example:8080"
         )
         with patch(
             "user_bot.proxy.TelegramProxyManager.start",
@@ -231,7 +231,7 @@ class UserBotProxyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "user-bot.env"
             shared = (
-                "socks5h://user:pass@example.com:1080\\n"
+                "socks5h://user:pass@example.com:1080\n"
                 "vless://11111111-1111-4111-8111-111111111111@example.net:443?security=tls"
             )
             save_user_bot_configuration(
