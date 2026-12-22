@@ -565,11 +565,17 @@ def add_delivery_log(message, delivery, status, error=""):
 
 
 def telegram_proxy_pool_text(settings):
-    """Return the new pool setting, falling back to the legacy single URI."""
+    """Return a normalized pool, falling back to the legacy single URI."""
     raw = settings.get("telegram_proxy_pool")
     if raw is None or not str(raw).strip():
         raw = settings.get("telegram_proxy", "")
-    return str(raw or "").strip()
+    value = str(raw or "").strip()
+    try:
+        return "\\n".join(parse_telegram_proxy_pool(value))
+    except Exception:
+        # Keep invalid input visible to the admin so the save/test action can
+        # report the precise validation error instead of silently discarding it.
+        return value
 
 
 def telegram_proxy(settings):
