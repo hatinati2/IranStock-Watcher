@@ -107,6 +107,10 @@ class FakeBrsApiResponse:
     def json(self):
         return self.payload
 
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
 
 class FakeBrsApiSession:
     def __init__(self, pages):
@@ -253,6 +257,68 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
         self.assertEqual(result["fallback_source"], "brsapi_codal")
         self.assertEqual(len(session.calls), 1)
 
+    def test_reordered_providers_only_retry_symbols_left_pending(self):
+        db = UserBotDatabase(self.root / "ordered-user-bot.sqlite3")
+        db.initialize()
+        db.upsert_user(user_id=18181, chat_id=18181)
+        db.add_symbol(user_id=18181, ins_code="ins-A", symbol="A")
+        db.upsert_user(user_id=18182, chat_id=18182)
+        db.add_symbol(user_id=18182, ins_code="ins-B", symbol="B")
+
+        save_api_provider_settings(
+            self.api_config,
+            codal_order=[
+                "tsetmc_prepared_symbol",
+                "codal_search",
+                "tsetmc_prepared_global",
+                "brsapi_codal",
+            ],
+            codal_enabled=[
+                "tsetmc_prepared_symbol",
+                "codal_search",
+                "tsetmc_prepared_global",
+            ],
+        )
+
+        class OrderedFallbackSession:
+            def __init__(self):
+                self.prepared_ins_codes = []
+                self.codal_symbols = []
+
+            def get(self, url, **kwargs):
+                if "GetPreparedDataByInsCode/" in url:
+                    ins_code = url.rstrip("/").split("/")[-1]
+                    self.prepared_ins_codes.append(ins_code)
+                    if ins_code == "ins-B":
+                        return FakeBrsApiResponse({}, status_code=503)
+                    return FakeBrsApiResponse({"preparedData": []})
+                if "search.codal.ir" in url:
+                    symbol = kwargs["params"]["Symbol"]
+                    self.codal_symbols.append(symbol)
+                    return FakeBrsApiResponse({"Letters": [], "Total": "0"})
+                raise AssertionError("Unexpected fallback URL: " + url)
+
+        session = OrderedFallbackSession()
+        collector = UserMarketCollector(
+            db,
+            session=session,
+            api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "ordered-brsapi-request.lock"),
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+        result = collector.poll_codal_with_fallback()
+
+        self.assertEqual(session.prepared_ins_codes, ["ins-A", "ins-B"])
+        self.assertEqual(session.codal_symbols, ["B"])
+        self.assertEqual(
+            [item["provider"] for item in result["provider_attempts"]],
+            ["tsetmc_prepared_symbol", "codal_search"],
+        )
+        self.assertEqual(result["failed_symbols"], ["B"])
+        self.assertEqual(result["unresolved_symbols"], [])
+        self.assertEqual(result["fallback_errors"], 0)
+
     def test_provider_requests_are_separated_by_at_least_360_milliseconds(self):
         session = FakeBrsApiSession({
             1: _api_payload([], page=1, count_pages=2),
@@ -272,7 +338,16 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
             date_start="1405-09-28",
             date_end="1405-10-01",
         )
-        collector._brsapi_get_page(
+        # A second collector instance shares the same on-disk request gate.
+        second_collector = UserMarketCollector(
+            self.db,
+            session=session,
+            api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+        second_collector._brsapi_get_page(
             api_key="local-test-key-123456",
             page=2,
             date_start="1405-09-28",
