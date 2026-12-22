@@ -46,6 +46,7 @@ from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
 from user_bot.api_providers import (
     BRsAPI_CODAL_URL,
+    brsapi_request_slot,
     ApiProviderConfigurationError,
     read_api_provider_settings,
     save_api_provider_settings,
@@ -2154,12 +2155,13 @@ def brsapi_connection_test() -> dict:
     if not api_key:
         raise ApiProviderConfigurationError("ابتدا کلید BrsApi را ذخیره کن.")
     try:
-        response = requests.get(
-            BRsAPI_CODAL_URL,
-            params={"key": api_key, "page": 1, "date_field": "date_publish"},
-            timeout=15,
-            headers={"Accept": "application/json"},
-        )
+        with brsapi_request_slot():
+            response = requests.get(
+                BRsAPI_CODAL_URL,
+                params={"key": api_key, "page": 1, "date_field": "date_publish"},
+                timeout=15,
+                headers={"Accept": "application/json"},
+            )
     except requests.RequestException as exc:
         raise RuntimeError("ارتباط با BrsApi برقرار نشد (" + type(exc).__name__ + ").") from None
     try:
