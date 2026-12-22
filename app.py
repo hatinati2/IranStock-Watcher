@@ -2238,6 +2238,7 @@ def api_providers_save():
             codal_enabled=enabled,
             brsapi_api_key=request.form.get("brsapi_api_key", ""),
             clear_brsapi_api_key=request.form.get("clear_brsapi_api_key") == "on",
+            brsapi_pages_per_cycle=request.form.get("brsapi_pages_per_cycle", "10"),
         )
         flash("تنظیمات APIها با موفقیت ذخیره شد؛ در چرخهٔ بعدی جمع‌آوری کدال اعمال می‌شود.", "success")
     except ApiProviderConfigurationError as exc:
