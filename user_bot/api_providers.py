@@ -5,10 +5,13 @@ server-side in this owner-only JSON file and are never exposed to templates.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_API_PROVIDERS_PATH = Path(
@@ -18,6 +21,8 @@ DEFAULT_API_PROVIDERS_PATH = Path(
     )
 )
 BRsAPI_CODAL_URL = "https://api.brsapi.ir/Codal/v2/Announcement.php"
+BRsAPI_MIN_REQUEST_GAP_SECONDS = 0.36
+BRsAPI_REQUEST_GATE_PATH = DEFAULT_API_PROVIDERS_PATH.with_name("brsapi-request-gate.lock")
 
 CODAL_PROVIDER_IDS = (
     "brsapi_codal",
@@ -63,6 +68,64 @@ DEFAULT_SETTINGS = {
     ],
     "brsapi_api_key": "",
 }
+
+
+@contextmanager
+def brsapi_request_slot(
+    path: str | Path = BRsAPI_REQUEST_GATE_PATH,
+    *,
+    minimum_gap_seconds: float = BRsAPI_MIN_REQUEST_GAP_SECONDS,
+):
+    """Serialize BrsApi requests across the panel and user-bot processes.
+
+    The lock file stores only the timestamp of the last completed request. It
+    contains no API key or request data and is created with mode 0600.
+    """
+    gate_path = Path(path)
+    gate_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    if gate_path.is_symlink():
+        raise ApiProviderConfigurationError("فایل قفل درخواست BrsApi نباید پیوند نمادین باشد.")
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(gate_path, flags, 0o600)
+    except OSError as exc:
+        raise ApiProviderConfigurationError("ساخت قفل مشترک درخواست BrsApi ناموفق بود.") from exc
+
+    try:
+        if not __import__("stat").S_ISREG(os.fstat(fd).st_mode):
+            raise ApiProviderConfigurationError("مسیر قفل درخواست BrsApi باید فایل عادی باشد.")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "r+", encoding="ascii") as handle:
+            fd = -1
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                handle.seek(0)
+                raw_timestamp = handle.read(64).strip()
+                try:
+                    last_finished = float(raw_timestamp) if raw_timestamp else 0.0
+                except ValueError:
+                    last_finished = 0.0
+                remaining = max(
+                    0.0,
+                    float(minimum_gap_seconds) - (time.time() - last_finished),
+                )
+                if remaining:
+                    time.sleep(remaining)
+                try:
+                    yield
+                finally:
+                    handle.seek(0)
+                    handle.truncate()
+                    handle.write(f"{time.time():.6f}\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 class ApiProviderConfigurationError(ValueError):
