@@ -1464,9 +1464,9 @@ class UserMarketCollector:
             "provider_attempts": [],
         }
         first_successful_provider = None
-        failed_provider_count = 0
         primary_provider = order[0] if order else None
         fallback_candidate_keys = set()
+        fallback_provider_ids = []
         fallback_provider_used = False
         fallback_new_reports = 0
         fallback_deliveries_queued = 0
@@ -1480,6 +1480,8 @@ class UserMarketCollector:
         for provider_id in order:
             if not pending_keys:
                 break
+            if provider_id != primary_provider:
+                fallback_provider_ids.append(provider_id)
             pending_instruments = [
                 instrument for key, instrument in unique_by_symbol.items()
                 if key in pending_keys
@@ -1505,7 +1507,6 @@ class UserMarketCollector:
                     fallback_source = provider_id
                     pending_keys.clear()
                 except Exception as exc:
-                    failed_provider_count += 1
                     summary["errors"] += 1
                     summary["provider_attempts"].append({
                         "provider": provider_id,
@@ -1522,7 +1523,6 @@ class UserMarketCollector:
                 try:
                     result = self.poll_codal(target_symbols=pending_keys)
                 except Exception as exc:
-                    failed_provider_count += 1
                     summary["errors"] += 1
                     summary["provider_attempts"].append({
                         "provider": provider_id,
@@ -1678,13 +1678,25 @@ class UserMarketCollector:
             if key in unique_by_symbol
         ]
         summary["fallback_used"] = fallback_provider_used
-        summary["fallback_source"] = (
-            "tsetmc_by_inscode+global"
-            if tsetmc_symbol_used and tsetmc_global_used
-            else "tsetmc_by_inscode" if tsetmc_symbol_used
-            else "tsetmc_global" if tsetmc_global_used
-            else fallback_source or first_successful_provider or "none"
-        )
+        provider_labels = {
+            "tsetmc_prepared_symbol": "tsetmc_by_inscode",
+            "tsetmc_prepared_global": "global",
+        }
+        if fallback_provider_ids:
+            source_labels = [
+                provider_labels.get(value, value)
+                for value in fallback_provider_ids
+            ]
+            summary["fallback_source"] = (
+                "tsetmc_by_inscode+global"
+                if source_labels == ["tsetmc_by_inscode", "global"]
+                else "+".join(source_labels)
+            )
+        else:
+            summary["fallback_source"] = provider_labels.get(
+                first_successful_provider or primary_provider,
+                first_successful_provider or primary_provider or "none",
+            )
         summary["fallback_new_reports"] = fallback_new_reports
         summary["fallback_deliveries_queued"] = fallback_deliveries_queued
         summary["fallback_errors"] = len(pending_keys)
