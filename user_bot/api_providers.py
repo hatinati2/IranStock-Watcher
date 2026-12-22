@@ -76,7 +76,7 @@ def _validate_api_key(value: str) -> str:
     if (
         len(key) > 512
         or any(ord(char) < 33 or ord(char) > 126 for char in key)
-        or any(char in key for char in "\\"'\r\n\x00#")
+        or any(ord(char) in {34, 35, 39, 92} for char in key)
     ):
         raise ApiProviderConfigurationError("قالب کلید API معتبر نیست.")
     return key
