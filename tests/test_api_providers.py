@@ -57,8 +57,8 @@ class ApiProviderSettingsTests(unittest.TestCase):
             read_api_provider_settings(self.path)["brsapi_pages_per_cycle"], 25
         )
 
-    def test_brsapi_pages_per_cycle_must_be_between_one_and_one_hundred(self):
-        for value in (0, 101):
+    def test_brsapi_pages_per_cycle_must_be_between_two_and_one_hundred(self):
+        for value in (0, 1, 101):
             with self.subTest(value=value):
                 with self.assertRaises(ApiProviderConfigurationError):
                     save_api_provider_settings(
