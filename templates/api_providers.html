@@ -133,6 +133,15 @@
           <p class="note">برای یافتن نماد و کد معاملاتی در مسیر افزودن نماد استفاده می‌شود؛ ورودی جایگزین هم‌نوعی در پیکربندی فعلی ندارد.</p>
           <span class="user-bot-state member">فعال در جست‌وجوی نماد</span>
         </div>
+        <div class="provider-row">
+          <strong>Telegram Bot API</strong>
+          <p class="note">برای دریافت پیام‌های ربات، بررسی عضویت کاربران و ارسال اعلان‌ها و فایل‌ها استفاده می‌شود. توکن‌های ربات مدیر، کاربران و هشدارها در صفحات تنظیمات تلگرام خودشان مدیریت می‌شوند؛ این سرویس منبع دادهٔ بازار نیست و در زنجیرهٔ جایگزین کدال قرار نمی‌گیرد.</p>
+          <span class="user-bot-state member">فعال در ارتباطات تلگرام</span>
+          <div class="link-stack">
+            <a href="{{ url_for('panel.user_bot_settings') }}">تنظیمات ربات کاربران</a>
+            <a href="{{ url_for('panel.alerts_page') }}">تنظیمات هشدار تلگرام</a>
+          </div>
+        </div>
       </div>
     </section>
 
