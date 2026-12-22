@@ -1202,7 +1202,7 @@ class UserMarketCollector:
         api_key = settings.get("brsapi_api_key", "")
         if not api_key:
             raise RuntimeError("BrsApi API key is not configured.")
-        page_budget = max(1, min(100, int(settings.get("brsapi_pages_per_cycle", 10) or 10)))
+        page_budget = max(2, min(100, int(settings.get("brsapi_pages_per_cycle", 10) or 10)))
         head_page_budget = (page_budget + 1) // 2
         backfill_page_budget = page_budget - head_page_budget
 
