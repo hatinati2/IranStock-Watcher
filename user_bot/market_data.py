@@ -1270,7 +1270,7 @@ class UserMarketCollector:
             latest_payload = payload
             page_data = payload.get("data", [])
             summary["reports_seen"] += len(page_data)
-            page_has_known = False
+            known_flags = []
             newly_seen = 0
             page_ids = []
             for item in page_data:
@@ -1288,8 +1288,8 @@ class UserMarketCollector:
                         source="codal", external_id=external_id
                     )
                 )
+                known_flags.append(known)
                 if known:
-                    page_has_known = True
                     continue
                 seen_ids.add(external_id)
                 newly_seen += 1
@@ -1325,9 +1325,10 @@ class UserMarketCollector:
                 "brsapi_codal_seen_ids",
                 list(dict.fromkeys(page_ids + list(seen_ids)))[:10000],
             )
-            return page_has_known, newly_seen, len(page_data)
+            page_all_known = bool(known_flags) and all(known_flags)
+            return page_all_known, newly_seen, len(page_data)
 
-        page_has_known, newly_seen, page_length = process_loaded_page(first_payload)
+        page_all_known, newly_seen, page_length = process_loaded_page(first_payload)
         head_new_ids += newly_seen
         head_next_page = None
         head_truncated = False
@@ -1335,7 +1336,6 @@ class UserMarketCollector:
             first_payload.get("status") != "no_data"
             and first_payload.get("successful") is True
             and page_length == BRSAPI_PAGE_SIZE
-            and not page_has_known
             and total_pages > 1
         ):
             head_next_page = 2
@@ -1352,9 +1352,9 @@ class UserMarketCollector:
                     date_end=date_end,
                 )
                 summary["pages_read"] += 1
-                page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
+                page_all_known, newly_seen, page_length = process_loaded_page(page_payload)
                 head_new_ids += newly_seen
-                if page_has_known or page_length < BRSAPI_PAGE_SIZE:
+                if page_length < BRSAPI_PAGE_SIZE:
                     head_next_page = None
                     break
                 head_next_page = page_number + 1
@@ -1395,8 +1395,8 @@ class UserMarketCollector:
                 latest_payload = page_payload
                 summary["pages_read"] += 1
                 backfill_pages += 1
-                page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
-                if page_has_known or page_length < BRSAPI_PAGE_SIZE:
+                page_all_known, newly_seen, page_length = process_loaded_page(page_payload)
+                if page_all_known or page_length < BRSAPI_PAGE_SIZE:
                     next_pending = None
                     break
                 page_number += 1
