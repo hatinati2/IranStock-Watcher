@@ -11,7 +11,9 @@ from user_bot.configuration import (
 from user_bot.proxy import (
     TelegramProxyError,
     TelegramProxyManager,
+    TelegramProxyPoolManager,
     parse_telegram_proxy,
+    parse_telegram_proxy_pool,
 )
 from user_bot.telegram_api import TelegramBotAPI
 
@@ -128,6 +130,120 @@ class UserBotProxyTests(unittest.TestCase):
             "?security=tls&sni=example.com&type=xhttp"
         )
         self.assertEqual(xhttp["kind"], "xray")
+
+    def test_proxy_pool_parser_preserves_priority_and_accepts_direct_fallback(self):
+        raw = (
+            "socks5h://127.0.0.1:1080\\n"
+            "# fallback\\n"
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls\\n"
+            "direct"
+        )
+        entries = parse_telegram_proxy_pool(raw)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0], "socks5h://127.0.0.1:1080")
+        self.assertEqual(entries[2], "direct")
+        self.assertEqual(parse_telegram_proxy_pool(""), [""])
+
+    def test_proxy_pool_parser_rejects_duplicates_too_many_and_mixed_mtproto(self):
+        with self.assertRaisesRegex(ValueError, "تکراری"):
+            parse_telegram_proxy_pool(
+                "socks5h://127.0.0.1:1080\\nsocks5h://127.0.0.1:1080"
+            )
+        with self.assertRaisesRegex(ValueError, "حداکثر"):
+            parse_telegram_proxy_pool(
+                "\\n".join(f"http://proxy{i}.example:8080" for i in range(9))
+            )
+        mtproto = "https://t.me/proxy?server=proxy.example.com&port=443&secret=abcdef"
+        with self.assertRaisesRegex(ValueError, "MTProxy"):
+            parse_telegram_proxy_pool(mtproto + "\\nsocks5h://127.0.0.1:1080")
+
+    def test_proxy_pool_retries_safe_api_calls_on_next_route(self):
+        class SequenceSession(FakeSession):
+            def __init__(self):
+                super().__init__()
+                self.attempt = 0
+
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                self.attempt += 1
+                if self.attempt == 1:
+                    import requests
+                    raise requests.ConnectionError("route unavailable")
+                return FakeResponse()
+
+        session = SequenceSession()
+        pool = TelegramProxyPoolManager(
+            "socks5h://first.example:1080\\nhttp://second.example:8080"
+        )
+        with unittest.mock.patch(
+            "user_bot.proxy.TelegramProxyManager.start",
+            side_effect=["socks5h://127.0.0.1:12001", "socks5h://127.0.0.1:12002"],
+        ):
+            pool.start()
+            api = TelegramBotAPI("123456:TEST_TOKEN", session=session, proxy_pool=pool)
+            api.get_me()
+            self.assertEqual(len(session.calls), 2)
+            self.assertEqual(
+                session.calls[0][1]["proxies"]["https"],
+                "socks5h://127.0.0.1:12001",
+            )
+            self.assertEqual(
+                session.calls[1][1]["proxies"]["https"],
+                "socks5h://127.0.0.1:12002",
+            )
+            self.assertEqual(pool.status()[0]["failures"], 1)
+            self.assertTrue(pool.status()[1]["active"])
+            api.close()
+            pool.close()
+
+    def test_proxy_pool_rotates_after_send_failure_without_replaying_message(self):
+        class FailedSendSession(FakeSession):
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                import requests
+                raise requests.ConnectionError("response state unknown")
+
+        session = FailedSendSession()
+        pool = TelegramProxyPoolManager(
+            "socks5h://first.example:1080\\nhttp://second.example:8080"
+        )
+        with unittest.mock.patch(
+            "user_bot.proxy.TelegramProxyManager.start",
+            side_effect=["socks5h://127.0.0.1:12001", "socks5h://127.0.0.1:12002"],
+        ):
+            pool.start()
+            api = TelegramBotAPI("123456:TEST_TOKEN", session=session, proxy_pool=pool)
+            with self.assertRaises(Exception):
+                api.send_message(123, "do not duplicate")
+            self.assertEqual(len(session.calls), 1)
+            self.assertEqual(
+                session.calls[0][1]["proxies"]["https"],
+                "socks5h://127.0.0.1:12001",
+            )
+            self.assertEqual(pool.current()[0], 1)
+            api.close()
+            pool.close()
+
+    def test_multiline_proxy_snapshot_is_private_and_round_trips(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "user-bot.env"
+            shared = (
+                "socks5h://user:pass@example.com:1080\\n"
+                "vless://11111111-1111-4111-8111-111111111111@example.net:443?security=tls"
+            )
+            save_user_bot_configuration(
+                path,
+                token="123456:TEST_TOKEN",
+                required_channel="@required_channel",
+                join_url="https://t.me/required_channel",
+                tsetmc_interval="45",
+                codal_interval="180",
+                telegram_proxy=shared,
+            )
+            stored = path.read_text(encoding="utf-8")
+            self.assertNotIn("socks5h://", stored)
+            values = read_user_bot_configuration(path)
+            self.assertEqual(values["telegram_proxy"], shared)
 
     def test_bot_api_rejects_mtproto_proxy_with_clear_reason(self):
         manager = TelegramProxyManager(
