@@ -1017,6 +1017,36 @@ def _manager_brsapi_quota_allows_request(payload, reserve=20):
     return True
 
 
+def manager_codal_provider_baseline_epoch():
+    key = "manager_codal_provider_baseline_epoch"
+    stored = state_get(key, None)
+    if stored is not None:
+        try:
+            return float(stored)
+        except (TypeError, ValueError):
+            pass
+    baseline = 0.0
+    last_ok = state_get("codal_last_ok", "")
+    if last_ok:
+        try:
+            baseline = datetime.fromisoformat(str(last_ok)).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            baseline = 0.0
+    if baseline <= 0:
+        baseline = time.time()
+    state_set(key, baseline)
+    return baseline
+
+
+def store_manager_prepared_codal(symbol, report, settings):
+    baseline = manager_codal_provider_baseline_epoch()
+    published_epoch = codal_published_epoch(report)
+    if published_epoch is None or published_epoch <= baseline:
+        return False
+    store_codal(symbol, report, settings)
+    return True
+
+
 def poll_manager_brsapi_codal(settings, watchlist, provider_settings):
     """Collect manager-watchlist Codal notices from BrsApi with a bounded cursor."""
     api_key = provider_settings.get("brsapi_api_key", "")
@@ -1035,15 +1065,7 @@ def poll_manager_brsapi_codal(settings, watchlist, provider_settings):
     head_page_budget = (page_budget + 1) // 2
     backfill_page_budget = page_budget - head_page_budget
 
-    baseline_key = "manager_brsapi_codal_baseline_epoch"
-    baseline_epoch = state_get(baseline_key, None)
-    if baseline_epoch is None:
-        baseline_epoch = time.time()
-        state_set(baseline_key, baseline_epoch)
-    try:
-        baseline_epoch = float(baseline_epoch)
-    except (TypeError, ValueError):
-        baseline_epoch = time.time()
+    baseline_epoch = manager_codal_provider_baseline_epoch()
 
     raw_seen = state_get("manager_brsapi_codal_seen_ids", []) or []
     seen_ids = set(str(value) for value in raw_seen) if isinstance(raw_seen, list) else set()
@@ -1222,8 +1244,8 @@ def poll_manager_tsetmc_prepared_symbol(settings, watchlist):
             raise RuntimeError("فهرست آمادهٔ اطلاعیه‌های کدال برای نماد معتبر نیست.")
         for report in reports:
             if isinstance(report, dict):
-                store_codal(instrument["symbol"], report, settings)
-                reports_seen += 1
+                if store_manager_prepared_codal(instrument["symbol"], report, settings):
+                    reports_seen += 1
         time.sleep(0.35)
     return {"provider": "tsetmc_prepared_symbol", "reports_seen": reports_seen}
 
@@ -1243,8 +1265,8 @@ def poll_manager_tsetmc_prepared_global(settings, watchlist):
         instrument = symbols.get(normalize_symbol(symbol))
         if instrument is None:
             continue
-        store_codal(instrument["symbol"], report, settings)
-        reports_seen += 1
+        if store_manager_prepared_codal(instrument["symbol"], report, settings):
+            reports_seen += 1
     return {"provider": "tsetmc_prepared_global", "reports_seen": reports_seen}
 
 
@@ -1259,6 +1281,7 @@ def poll_codal(settings, watchlist):
     if not order:
         raise RuntimeError("هیچ منبع فعالی برای دریافت اطلاعیه‌های کدال تنظیم نشده است.")
 
+    manager_codal_provider_baseline_epoch()
     attempts = []
     for provider_id in order:
         try:
