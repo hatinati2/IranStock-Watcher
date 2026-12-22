@@ -12,6 +12,7 @@ TEST_DATA = tempfile.mkdtemp(prefix="iranstock-test-")
 os.environ["DATA_DIR"] = TEST_DATA
 os.environ["DB_PATH"] = os.path.join(TEST_DATA, "test.db")
 os.environ["USER_BOT_DB_PATH"] = os.path.join(TEST_DATA, "user-bot.sqlite3")
+os.environ["IRANSTOCK_API_PROVIDERS_PATH"] = os.path.join(TEST_DATA, "api-providers.json")
 os.environ["APP_PORT"] = "19085"
 os.environ["PANEL_PATH"] = "test-panel-path"
 os.environ["ADMIN_USER"] = "testadmin"
