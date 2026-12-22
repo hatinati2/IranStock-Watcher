@@ -1485,110 +1485,228 @@ class UserMarketCollector:
         return summary
 
     def poll_codal_with_fallback(self) -> dict:
-        """Try Codal search, then per-instrument TSETMC, then global TSETMC."""
-        primary = self.poll_codal()
-        failed_keys = {
-            normalize_symbol(value)
-            for value in primary.get("failed_symbols", [])
-            if value
-        }
-        if not failed_keys:
-            primary.update({
-                "fallback_used": False,
-                "fallback_source": "codal_search",
-                "fallback_new_reports": 0,
-                "fallback_deliveries_queued": 0,
-                "fallback_errors": 0,
-            })
-            return primary
+        """Run enabled Codal providers in the admin-configured priority order."""
+        try:
+            settings = read_api_provider_settings(self.api_providers_config_path)
+        except Exception as exc:
+            self._log(
+                "ERROR", "codal_collector", "provider_configuration_invalid", "defaults_used",
+                error_type=type(exc).__name__,
+            )
+            settings = dict(DEFAULT_API_PROVIDER_SETTINGS)
+            settings["codal_order"] = list(DEFAULT_API_PROVIDER_SETTINGS["codal_order"])
+            settings["codal_enabled"] = list(DEFAULT_API_PROVIDER_SETTINGS["codal_enabled"])
 
+        order = [
+            provider_id for provider_id in settings["codal_order"]
+            if provider_id in set(settings["codal_enabled"])
+        ]
         all_instruments = self.db.get_subscribed_symbols()
         unique_by_symbol = {}
         for instrument in all_instruments:
             unique_by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
-        fallback_instruments = [
-            item for key, item in unique_by_symbol.items() if key in failed_keys
+        pending_keys = set(unique_by_symbol)
+        summary = {
+            "symbols": len(unique_by_symbol),
+            "new_reports": 0,
+            "deliveries_queued": 0,
+            "errors": 0,
+            "pagination_truncated_symbols": 0,
+            "rate_limited": False,
+            "cooldown_seconds": 0,
+            "symbols_skipped_rate_limit": 0,
+            "failed_symbols": [],
+            "fallback_used": False,
+            "fallback_source": "",
+            "fallback_new_reports": 0,
+            "fallback_deliveries_queued": 0,
+            "fallback_errors": 0,
+            "provider_order": list(order),
+            "provider_attempts": [],
+        }
+        first_successful_provider = None
+        failed_provider_count = 0
+
+        for provider_id in order:
+            if not pending_keys:
+                break
+            pending_instruments = [
+                instrument for key, instrument in unique_by_symbol.items()
+                if key in pending_keys
+            ]
+            if provider_id == "brsapi_codal":
+                try:
+                    result = self.poll_brsapi_codal(target_symbols=pending_keys)
+                    summary["new_reports"] += result["new_reports"]
+                    summary["deliveries_queued"] += result["deliveries_queued"]
+                    summary["provider_attempts"].append({
+                        "provider": provider_id,
+                        "result": "ok",
+                        "pages_read": result["pages_read"],
+                        "backfill_pending": result["backfill_pending"],
+                        "quota_limited": result["quota_limited"],
+                    })
+                    if first_successful_provider is None:
+                        first_successful_provider = provider_id
+                    pending_keys.clear()
+                except Exception as exc:
+                    failed_provider_count += 1
+                    summary["errors"] += 1
+                    summary["provider_attempts"].append({
+                        "provider": provider_id,
+                        "result": "error",
+                        "error_type": type(exc).__name__,
+                    })
+                    self._log(
+                        "WARNING", "codal_fallback", "brsapi_provider_failed", "fallback",
+                        error_type=type(exc).__name__,
+                    )
+                continue
+
+            if provider_id == "codal_search":
+                try:
+                    result = self.poll_codal()
+                except Exception as exc:
+                    failed_provider_count += 1
+                    summary["errors"] += 1
+                    summary["provider_attempts"].append({
+                        "provider": provider_id,
+                        "result": "error",
+                        "error_type": type(exc).__name__,
+                    })
+                    self._log(
+                        "ERROR", "codal_collector", "direct_codal_provider_failed", "fallback",
+                        error_type=type(exc).__name__,
+                    )
+                    continue
+                summary["new_reports"] += result.get("new_reports", 0)
+                summary["deliveries_queued"] += result.get("deliveries_queued", 0)
+                summary["errors"] += result.get("errors", 0)
+                summary["pagination_truncated_symbols"] += result.get(
+                    "pagination_truncated_symbols", 0
+                )
+                summary["rate_limited"] = summary["rate_limited"] or result.get(
+                    "rate_limited", False
+                )
+                summary["cooldown_seconds"] = max(
+                    summary["cooldown_seconds"], result.get("cooldown_seconds", 0)
+                )
+                summary["symbols_skipped_rate_limit"] += result.get(
+                    "symbols_skipped_rate_limit", 0
+                )
+                pending_keys = {
+                    normalize_symbol(value)
+                    for value in result.get("failed_symbols", [])
+                    if value
+                }
+                summary["provider_attempts"].append({
+                    "provider": provider_id,
+                    "result": "partial" if pending_keys else "ok",
+                    "failed_symbols": len(pending_keys),
+                })
+                if first_successful_provider is None:
+                    first_successful_provider = provider_id
+                continue
+
+            if provider_id == "tsetmc_prepared_symbol":
+                failed = []
+                for instrument in pending_instruments:
+                    try:
+                        result = self._poll_codal_prepared_symbol(instrument)
+                        summary["new_reports"] += result["new_reports"]
+                        summary["deliveries_queued"] += result["deliveries_queued"]
+                        self._log(
+                            "INFO", "codal_fallback", "prepared_symbol_poll_completed",
+                            "baseline" if result["baseline"] else "ok",
+                            symbol=result["symbol"],
+                            reports_seen=result["reports_seen"],
+                            new_reports=result["new_reports"],
+                            deliveries_queued=result["deliveries_queued"],
+                        )
+                    except Exception as exc:
+                        failed.append(normalize_symbol(instrument["symbol"]))
+                        summary["errors"] += 1
+                        self._log(
+                            "WARNING", "codal_fallback", "prepared_symbol_poll_failed", "fallback",
+                            symbol=str(instrument.get("symbol", "")),
+                            error_type=type(exc).__name__,
+                            http_status=getattr(getattr(exc, "response", None), "status_code", None),
+                        )
+                    if self.tsetmc_pause_seconds:
+                        time.sleep(self.tsetmc_pause_seconds)
+                pending_keys = set(failed)
+                summary["provider_attempts"].append({
+                    "provider": provider_id,
+                    "result": "partial" if pending_keys else "ok",
+                    "failed_symbols": len(pending_keys),
+                })
+                if first_successful_provider is None:
+                    first_successful_provider = provider_id
+                continue
+
+            if provider_id == "tsetmc_prepared_global":
+                if not pending_instruments:
+                    pending_keys.clear()
+                    break
+                try:
+                    result = self._poll_codal_prepared_global(pending_instruments)
+                    summary["new_reports"] += result["new_reports"]
+                    summary["deliveries_queued"] += result["deliveries_queued"]
+                    summary["errors"] += result["errors"]
+                    if result["errors"] == 0:
+                        pending_keys.clear()
+                    summary["provider_attempts"].append({
+                        "provider": provider_id,
+                        "result": "partial" if pending_keys else "ok",
+                        "errors": result["errors"],
+                    })
+                    if first_successful_provider is None:
+                        first_successful_provider = provider_id
+                except Exception as exc:
+                    failed_provider_count += 1
+                    summary["errors"] += 1
+                    summary["provider_attempts"].append({
+                        "provider": provider_id,
+                        "result": "error",
+                        "error_type": type(exc).__name__,
+                    })
+                    self._log(
+                        "ERROR", "codal_fallback", "global_feed_failed", "error",
+                        error_type=type(exc).__name__,
+                    )
+                continue
+
+        summary["failed_symbols"] = [
+            unique_by_symbol[key]["symbol"]
+            for key in sorted(pending_keys)
+            if key in unique_by_symbol
         ]
-        per_symbol_failed = []
-        fallback_summary = {
-            "symbols": len(fallback_instruments),
-            "new_reports": 0,
-            "deliveries_queued": 0,
-            "errors": 0,
-        }
-
-        for instrument in fallback_instruments:
-            try:
-                result = self._poll_codal_prepared_symbol(instrument)
-                fallback_summary["new_reports"] += result["new_reports"]
-                fallback_summary["deliveries_queued"] += result["deliveries_queued"]
-                self._log(
-                    "INFO", "codal_fallback", "prepared_symbol_poll_completed",
-                    "baseline" if result["baseline"] else "ok",
-                    symbol=result["symbol"],
-                    reports_seen=result["reports_seen"],
-                    new_reports=result["new_reports"],
-                    deliveries_queued=result["deliveries_queued"],
-                )
-            except Exception as exc:
-                fallback_summary["errors"] += 1
-                per_symbol_failed.append(instrument)
-                self._log(
-                    "WARNING", "codal_fallback", "prepared_symbol_poll_failed", "fallback",
-                    symbol=str(instrument.get("symbol", "")),
-                    error_type=type(exc).__name__,
-                    http_status=getattr(getattr(exc, "response", None), "status_code", None),
-                )
-            if self.tsetmc_pause_seconds:
-                time.sleep(self.tsetmc_pause_seconds)
-
-        global_summary = {
-            "symbols": 0,
-            "reports_seen": 0,
-            "new_reports": 0,
-            "deliveries_queued": 0,
-            "errors": 0,
-        }
-        global_used = False
-        if per_symbol_failed:
-            try:
-                global_summary = self._poll_codal_prepared_global(per_symbol_failed)
-                global_used = True
-            except Exception as exc:
-                global_summary["errors"] = len(per_symbol_failed)
-                self._log(
-                    "ERROR", "codal_fallback", "global_feed_failed", "error",
-                    error_type=type(exc).__name__,
-                    http_status=getattr(getattr(exc, "response", None), "status_code", None),
-                )
-
-        primary.update({
-            "fallback_used": True,
-            "fallback_source": (
-                "tsetmc_by_inscode+global" if global_used
-                else "tsetmc_by_inscode"
-            ),
-            "fallback_new_reports": (
-                fallback_summary["new_reports"] + global_summary["new_reports"]
-            ),
-            "fallback_deliveries_queued": (
-                fallback_summary["deliveries_queued"] + global_summary["deliveries_queued"]
-            ),
-            "fallback_errors": global_summary["errors"] if global_used else fallback_summary["errors"],
-            "fallback_by_inscode_errors": fallback_summary["errors"],
-            "fallback_symbols": fallback_summary["symbols"],
-            "global_fallback_errors": global_summary["errors"],
-        })
+        summary["fallback_used"] = bool(
+            first_successful_provider and first_successful_provider != "codal_search"
+        )
+        summary["fallback_source"] = first_successful_provider or "none"
+        summary["fallback_new_reports"] = (
+            summary["new_reports"] if summary["fallback_used"] else 0
+        )
+        summary["fallback_deliveries_queued"] = (
+            summary["deliveries_queued"] if summary["fallback_used"] else 0
+        )
+        summary["fallback_errors"] = failed_provider_count + (
+            len(pending_keys)
+        )
+        partial = bool(pending_keys or summary["errors"] or summary["rate_limited"])
         self._log(
-            "WARNING" if primary.get("rate_limited") or primary.get("fallback_errors") else "INFO",
+            "WARNING" if partial else "INFO",
             "codal_fallback",
             "provider_chain_completed",
-            "partial" if primary.get("fallback_errors") else primary["fallback_source"],
-            primary_source_failed_symbols=sorted(failed_keys),
-            fallback_source=primary["fallback_source"],
-            fallback_new_reports=primary["fallback_new_reports"],
-            fallback_deliveries_queued=primary["fallback_deliveries_queued"],
-            fallback_errors=primary["fallback_errors"],
+            "partial" if partial else "ok",
+            provider_order=order,
+            provider_attempts=summary["provider_attempts"],
+            fallback_source=summary["fallback_source"],
+            new_reports=summary["new_reports"],
+            deliveries_queued=summary["deliveries_queued"],
+            failed_symbols=summary["failed_symbols"],
+            errors=summary["errors"],
+            rate_limited=summary["rate_limited"],
         )
-        return primary
-
+        return summary
