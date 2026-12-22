@@ -973,8 +973,9 @@ def monitor_cycle():
                 state_set("codal_last_error", str(exc)[:500])
                 report_alert("panel.collector.codal", "دریافت اطلاعیه‌های کدال ناموفق است.",
                              f"نوع خطا: {type(exc).__name__}\nجزئیات: {sanitize_alert_detail(exc)}")
-                # Back off briefly after a failed pass instead of hammering Codal.
-                state_set("codal_last_poll_epoch", time.time() - max(0, codal_interval - 60))
+                # Respect the configured polling interval after failures too.
+                # This prevents repeated timeouts from retrying every 60 seconds.
+                state_set("codal_last_poll_epoch", time.time())
     try:
         dispatch_outbox()
         state_set("telegram_last_error", "")
