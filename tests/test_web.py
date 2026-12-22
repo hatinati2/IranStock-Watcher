@@ -991,17 +991,13 @@ class WatcherWebTests(unittest.TestCase):
         })
         csrf = self._user_bot_csrf()
 
-        class MTProxyManager:
-            def __init__(self, raw):
-                self.raw = raw
-            def start(self):
-                raise watcher.TelegramProxyError(
-                    "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست."
-                )
-            def close(self):
-                return None
-
-        with patch.object(watcher, "TelegramProxyManager", MTProxyManager):
+        with patch.object(
+            watcher,
+            "get_panel_telegram_proxy_pool",
+            side_effect=watcher.TelegramProxyError(
+                "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست."
+            ),
+        ):
             response = self.client.post(
                 watcher.PANEL_PATH + "/user-bot/test",
                 data={"csrf": csrf},
@@ -1018,17 +1014,11 @@ class WatcherWebTests(unittest.TestCase):
         csrf = self._user_bot_csrf()
         seen = {}
 
-        class FakeProxyManager:
-            def __init__(self, raw):
-                seen["raw_proxy"] = raw
-            def start(self):
-                return "socks5h://127.0.0.1:18080"
-            def close(self):
-                seen["closed"] = True
+        fake_pool = object()
 
         class FakeAPI:
-            def __init__(self, token, proxy_url=None):
-                seen["api_proxy"] = proxy_url
+            def __init__(self, token, proxy_pool=None):
+                seen["api_pool"] = proxy_pool
             def get_me(self):
                 return {"id": 4242, "is_bot": True, "username": "sample_user_bot"}
             def get_chat_member(self, chat_id, user_id):
@@ -1036,16 +1026,14 @@ class WatcherWebTests(unittest.TestCase):
             def close(self):
                 seen["api_closed"] = True
 
-        with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+        with patch.object(watcher, "get_panel_telegram_proxy_pool", return_value=fake_pool):
             with patch.object(watcher, "TelegramBotAPI", FakeAPI):
                 response = self.client.post(
                     watcher.PANEL_PATH + "/user-bot/test",
                     data={"csrf": csrf},
                 )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(seen["raw_proxy"], shared_proxy)
-        self.assertEqual(seen["api_proxy"], "socks5h://127.0.0.1:18080")
-        self.assertTrue(seen["closed"])
+        self.assertEqual(seen["api_pool"], fake_pool)
         self.assertTrue(seen["api_closed"])
 
     def test_user_bot_saved_config_snapshots_shared_proxy_without_plaintext(self):
