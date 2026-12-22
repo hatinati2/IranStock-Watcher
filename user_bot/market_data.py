@@ -1268,7 +1268,7 @@ class UserMarketCollector:
         total_pages = max(0, int(first_payload.get("count_page", 0) or 0))
         # Process page one without issuing a second HTTP call.
         # The local helper below consumes already-fetched payloads from this point.
-        def process_loaded_page(payload: dict) -> tuple[bool, int, int]:
+        def process_loaded_page(payload: dict) -> tuple[bool, bool, int, int]:
             nonlocal latest_payload
             latest_payload = payload
             page_data = payload.get("data", [])
@@ -1331,9 +1331,10 @@ class UserMarketCollector:
                 list(dict.fromkeys(page_ids + list(seen_ids)))[:10000],
             )
             page_all_known = bool(known_flags) and all(known_flags)
-            return page_all_known, newly_seen, len(page_data)
+            page_has_known = any(known_flags)
+            return page_all_known, page_has_known, newly_seen, len(page_data)
 
-        page_all_known, newly_seen, page_length = process_loaded_page(first_payload)
+        page_all_known, page_has_known, newly_seen, page_length = process_loaded_page(first_payload)
         head_new_ids += newly_seen
         head_next_page = None
         head_truncated = False
@@ -1357,12 +1358,19 @@ class UserMarketCollector:
                     date_end=date_end,
                 )
                 summary["pages_read"] += 1
-                page_all_known, newly_seen, page_length = process_loaded_page(page_payload)
+                page_all_known, page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
                 head_new_ids += newly_seen
                 if page_length < BRSAPI_PAGE_SIZE:
                     head_next_page = None
                     break
                 head_next_page = page_number + 1
+                # Only continue beyond the five-page head window when its
+                # last page still contains no previously known IDs. Otherwise
+                # page five has reached the overlap boundary and the normal
+                # scan can resume next cycle without spending catch-up quota.
+                if page_number == last_head_page and page_has_known:
+                    head_next_page = None
+                    break
             if head_next_page is not None and head_next_page > total_pages:
                 head_next_page = None
             head_truncated = head_next_page is not None
@@ -1400,7 +1408,7 @@ class UserMarketCollector:
                 latest_payload = page_payload
                 summary["pages_read"] += 1
                 backfill_pages += 1
-                page_all_known, newly_seen, page_length = process_loaded_page(page_payload)
+                page_all_known, page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
                 if page_all_known or page_length < BRSAPI_PAGE_SIZE:
                     next_pending = None
                     break
