@@ -489,7 +489,7 @@ class WatcherWebTests(unittest.TestCase):
                     "usage_5min_limit": 300,
                 },
             }
-        watcher.state_set("manager_brsapi_codal_baseline_epoch", watcher.time.time() - 3600)
+        watcher.state_set("manager_codal_provider_baseline_epoch", watcher.time.time() - 3600)
         providers = {
             "brsapi_api_key": "test-key-not-real",
             "brsapi_pages_per_cycle": 12,
@@ -534,7 +534,7 @@ class WatcherWebTests(unittest.TestCase):
                 "usage_5min": 5, "usage_5min_limit": 300,
             },
         }
-        watcher.state_set("manager_brsapi_codal_baseline_epoch", watcher.time.time() - 3600)
+        watcher.state_set("manager_codal_provider_baseline_epoch", watcher.time.time() - 3600)
         providers = {
             "codal_order": [
                 "brsapi_codal", "codal_search",
