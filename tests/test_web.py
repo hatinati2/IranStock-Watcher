@@ -481,6 +481,26 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(watcher.get_settings()["start_date"], "1405/10/01")
 
 
+    def test_dashboard_codal_interval_accepts_values_up_to_9999(self):
+        self.login()
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        html = page.get_data(as_text=True)
+        self.assertRegex(html, r'name="codal_interval" type="number" min="60" max="9999"')
+
+        match = re.search(rb'name="csrf-token" content="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        response = self.client.post(watcher.PANEL_PATH + "/settings", data={
+            "csrf": csrf,
+            "start_date": "۱۴۰۵/۱۰/۰۱",
+            "poll_interval": "45",
+            "codal_interval": "9999",
+            "codal_enabled": "on",
+            "send_history": "on",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(watcher.get_settings()["codal_interval"], "9999")
+
     def test_dashboard_shows_active_monitor_and_disables_start_button(self):
         class ActiveWorker:
             running = True
