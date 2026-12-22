@@ -3067,6 +3067,15 @@ def user_bot_test():
             raise UserBotConfigurationError(
                 "ابتدا تنظیمات ربات را کامل و ذخیره کن."
             )
+        shared_routes = [
+            parse_telegram_proxy(item)
+            for item in parse_telegram_proxy_pool(telegram_proxy_pool_text(get_settings()))
+        ]
+        if any(route.get("kind") == "mtproto" for route in shared_routes):
+            raise TelegramProxyError(
+                "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست؛ "
+                "برای ربات کاربران از HTTP/SOCKS5 یا VLESS استفاده کن."
+            )
         proxy_pool = get_panel_telegram_proxy_pool()
         api = None
         try:
