@@ -817,11 +817,17 @@ class UserMarketCollector:
         )
         return summary
 
-    def poll_codal(self) -> dict:
+    def poll_codal(self, target_symbols: set[str] | None = None) -> dict:
         instruments = self.db.get_subscribed_symbols()
         unique_by_symbol = {}
         for instrument in instruments:
             unique_by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
+        if target_symbols is not None:
+            allowed_symbols = {normalize_symbol(value) for value in target_symbols}
+            unique_by_symbol = {
+                key: value for key, value in unique_by_symbol.items()
+                if key in allowed_symbols
+            }
         instruments = list(unique_by_symbol.values())
         summary = {
             "symbols": len(instruments),
@@ -1515,7 +1521,7 @@ class UserMarketCollector:
 
             if provider_id == "codal_search":
                 try:
-                    result = self.poll_codal()
+                    result = self.poll_codal(target_symbols=pending_keys)
                 except Exception as exc:
                     failed_provider_count += 1
                     summary["errors"] += 1
