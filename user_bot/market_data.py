@@ -1461,6 +1461,7 @@ class UserMarketCollector:
         first_successful_provider = None
         failed_provider_count = 0
         primary_provider = order[0] if order else None
+        fallback_candidate_keys = set()
         fallback_provider_used = False
         fallback_new_reports = 0
         fallback_deliveries_queued = 0
@@ -1548,6 +1549,7 @@ class UserMarketCollector:
                     for value in result.get("failed_symbols", [])
                     if value
                 }
+                fallback_candidate_keys.update(pending_keys)
                 summary["provider_attempts"].append({
                     "provider": provider_id,
                     "result": "partial" if pending_keys else "ok",
@@ -1591,6 +1593,7 @@ class UserMarketCollector:
                     if self.tsetmc_pause_seconds:
                         time.sleep(self.tsetmc_pause_seconds)
                 pending_keys = set(failed)
+                fallback_candidate_keys.update(pending_keys)
                 fallback_symbols = len(pending_instruments)
                 fallback_by_inscode_errors = len(failed)
                 tsetmc_symbol_used = True
@@ -1656,9 +1659,17 @@ class UserMarketCollector:
                     )
                 continue
 
-        summary["failed_symbols"] = [
+        summary["unresolved_symbols"] = [
             unique_by_symbol[key]["symbol"]
             for key in sorted(pending_keys)
+            if key in unique_by_symbol
+        ]
+        # Backwards-compatible field: list symbols that needed an alternate
+        # source, even when that fallback successfully recovered them.
+        reported_failed_keys = fallback_candidate_keys | pending_keys
+        summary["failed_symbols"] = [
+            unique_by_symbol[key]["symbol"]
+            for key in sorted(reported_failed_keys)
             if key in unique_by_symbol
         ]
         summary["fallback_used"] = fallback_provider_used
