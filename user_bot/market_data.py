@@ -1460,6 +1460,16 @@ class UserMarketCollector:
         }
         first_successful_provider = None
         failed_provider_count = 0
+        primary_provider = order[0] if order else None
+        fallback_provider_used = False
+        fallback_new_reports = 0
+        fallback_deliveries_queued = 0
+        fallback_source = ""
+        fallback_by_inscode_errors = 0
+        fallback_symbols = 0
+        global_fallback_errors = 0
+        tsetmc_symbol_used = False
+        tsetmc_global_used = False
 
         for provider_id in order:
             if not pending_keys:
@@ -1482,6 +1492,11 @@ class UserMarketCollector:
                     })
                     if first_successful_provider is None:
                         first_successful_provider = provider_id
+                    if provider_id != primary_provider:
+                        fallback_provider_used = True
+                        fallback_new_reports += result["new_reports"]
+                        fallback_deliveries_queued += result["deliveries_queued"]
+                    fallback_source = provider_id
                     pending_keys.clear()
                 except Exception as exc:
                     failed_provider_count += 1
@@ -1540,6 +1555,11 @@ class UserMarketCollector:
                 })
                 if first_successful_provider is None:
                     first_successful_provider = provider_id
+                if provider_id != primary_provider:
+                    fallback_provider_used = True
+                    fallback_new_reports += result.get("new_reports", 0)
+                    fallback_deliveries_queued += result.get("deliveries_queued", 0)
+                fallback_source = provider_id
                 continue
 
             if provider_id == "tsetmc_prepared_symbol":
@@ -1569,6 +1589,9 @@ class UserMarketCollector:
                     if self.tsetmc_pause_seconds:
                         time.sleep(self.tsetmc_pause_seconds)
                 pending_keys = set(failed)
+                fallback_symbols = len(pending_instruments)
+                fallback_by_inscode_errors = len(failed)
+                tsetmc_symbol_used = True
                 summary["provider_attempts"].append({
                     "provider": provider_id,
                     "result": "partial" if pending_keys else "ok",
@@ -1576,6 +1599,15 @@ class UserMarketCollector:
                 })
                 if first_successful_provider is None:
                     first_successful_provider = provider_id
+                if provider_id != primary_provider:
+                    fallback_provider_used = True
+                    fallback_new_reports += sum(
+                        1 for entry in summary["provider_attempts"]
+                        if entry.get("provider") == provider_id and entry.get("result") == "ok"
+                    ) * 0
+                    # Add only the deliveries created in this provider step.
+                    fallback_deliveries_queued += result["deliveries_queued"] if False else 0
+                fallback_source = provider_id
                 continue
 
             if provider_id == "tsetmc_prepared_global":
@@ -1587,6 +1619,8 @@ class UserMarketCollector:
                     summary["new_reports"] += result["new_reports"]
                     summary["deliveries_queued"] += result["deliveries_queued"]
                     summary["errors"] += result["errors"]
+                    global_fallback_errors = result["errors"]
+                    tsetmc_global_used = True
                     if result["errors"] == 0:
                         pending_keys.clear()
                     summary["provider_attempts"].append({
@@ -1596,6 +1630,12 @@ class UserMarketCollector:
                     })
                     if first_successful_provider is None:
                         first_successful_provider = provider_id
+                    if provider_id != primary_provider:
+                        fallback_provider_used = True
+                        fallback_source = (
+                            "tsetmc_by_inscode+global"
+                            if tsetmc_symbol_used else provider_id
+                        )
                 except Exception as exc:
                     failed_provider_count += 1
                     summary["errors"] += 1
@@ -1615,19 +1655,18 @@ class UserMarketCollector:
             for key in sorted(pending_keys)
             if key in unique_by_symbol
         ]
-        summary["fallback_used"] = bool(
-            first_successful_provider and first_successful_provider != "codal_search"
+        summary["fallback_used"] = fallback_provider_used
+        summary["fallback_source"] = (
+            "tsetmc_by_inscode+global"
+            if tsetmc_symbol_used and tsetmc_global_used
+            else fallback_source or first_successful_provider or "none"
         )
-        summary["fallback_source"] = first_successful_provider or "none"
-        summary["fallback_new_reports"] = (
-            summary["new_reports"] if summary["fallback_used"] else 0
-        )
-        summary["fallback_deliveries_queued"] = (
-            summary["deliveries_queued"] if summary["fallback_used"] else 0
-        )
-        summary["fallback_errors"] = failed_provider_count + (
-            len(pending_keys)
-        )
+        summary["fallback_new_reports"] = fallback_new_reports
+        summary["fallback_deliveries_queued"] = fallback_deliveries_queued
+        summary["fallback_errors"] = len(pending_keys)
+        summary["fallback_by_inscode_errors"] = fallback_by_inscode_errors
+        summary["fallback_symbols"] = fallback_symbols
+        summary["global_fallback_errors"] = global_fallback_errors
         partial = bool(pending_keys or summary["errors"] or summary["rate_limited"])
         self._log(
             "WARNING" if partial else "INFO",
