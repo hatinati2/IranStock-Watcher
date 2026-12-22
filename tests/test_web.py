@@ -418,6 +418,89 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(ss["outbound"]["type"], "shadowsocks")
         self.assertEqual(ss["outbound"]["method"], "aes-128-gcm")
 
+    def test_manager_codal_uses_brsapi_global_feed_and_manager_watchlist(self):
+        with watcher.db_connect() as con:
+            con.execute(
+                "INSERT INTO watchlist(ins_code,symbol,name,flow,added_at) VALUES(?,?,?,?,?)",
+                ("ins-manager-1", "فولاد", "شرکت آزمایشی", "", "2026-12-16"),
+            )
+        settings = watcher.get_settings()
+        watchlist = watcher.get_watchlist()
+        tomorrow = watcher.jdatetime.date.today() + watcher.jdatetime.timedelta(days=1)
+        payload = {
+            "successful": True,
+            "status": "success",
+            "count_page": 1,
+            "data": [{
+                "tracing_no": "manager-brsapi-1001",
+                "l18": "فولاد",
+                "l30": "شرکت آزمایشی",
+                "title": "اطلاعیه آزمایشی مدیر",
+                "date_publish": tomorrow.strftime("%Y-%m-%d"),
+                "time_publish": "12:00:00",
+                "link": "https://www.codal.ir/ReportList.aspx?search&TracingNo=manager-brsapi-1001",
+            }],
+            "account": {
+                "usage_today": 50, "usage_today_limit": 1000,
+                "usage_5min": 5, "usage_5min_limit": 300,
+            },
+        }
+        watcher.state_set("manager_brsapi_codal_baseline_epoch", watcher.time.time() - 3600)
+        providers = {
+            "codal_order": list(watcher.read_api_provider_settings()["codal_order"]),
+            "codal_enabled": ["brsapi_codal", "codal_search"],
+            "brsapi_api_key": "test-key-not-real",
+            "brsapi_pages_per_cycle": 10,
+        }
+        with patch.object(watcher, "read_api_provider_settings", return_value=providers):
+            with patch.object(watcher, "_manager_brsapi_get_page", return_value=payload) as fetch:
+                result = watcher.poll_codal(settings, watchlist)
+
+        self.assertEqual(result["provider"], "brsapi_codal")
+        self.assertEqual(result["pages_read"], 1)
+        fetch.assert_called_once()
+        rows = watcher.get_message_rows()
+        self.assertTrue(any(
+            row["source"] == "codal"
+            and row["external_id"] == "manager-brsapi-1001"
+            and row["symbol"] == "فولاد"
+            for row in rows
+        ))
+
+    def test_manager_codal_provider_chain_falls_back_in_configured_order(self):
+        settings = watcher.get_settings()
+        watchlist = [{"ins_code": "ins-fallback", "symbol": "فولاد", "name": "", "flow": ""}]
+        providers = {
+            "codal_order": [
+                "brsapi_codal", "codal_search",
+                "tsetmc_prepared_symbol", "tsetmc_prepared_global",
+            ],
+            "codal_enabled": [
+                "brsapi_codal", "codal_search",
+                "tsetmc_prepared_symbol", "tsetmc_prepared_global",
+            ],
+            "brsapi_api_key": "test-key-not-real",
+            "brsapi_pages_per_cycle": 10,
+        }
+        with patch.object(watcher, "read_api_provider_settings", return_value=providers):
+            with patch.object(watcher, "poll_manager_brsapi_codal", side_effect=RuntimeError("brsapi down")):
+                with patch.object(watcher, "poll_codal_direct", side_effect=RuntimeError("codal timeout")):
+                    with patch.object(
+                        watcher, "poll_manager_tsetmc_prepared_symbol",
+                        return_value={"provider": "tsetmc_prepared_symbol", "reports_seen": 1},
+                    ) as prepared:
+                        with patch.object(watcher, "poll_manager_tsetmc_prepared_global") as global_feed:
+                            result = watcher.poll_codal(settings, watchlist)
+
+        self.assertEqual(result["provider"], "tsetmc_prepared_symbol")
+        prepared.assert_called_once()
+        global_feed.assert_not_called()
+        attempts = watcher.state_get("manager_codal_last_attempts", [])
+        self.assertEqual(
+            [item["provider"] for item in attempts],
+            ["brsapi_codal", "codal_search", "tsetmc_prepared_symbol"],
+        )
+
     def test_codal_archive_checks_page_one_for_each_selected_symbol(self):
         symbols = ["افق", "وگردش", "شپلی", "نور", "غفارس", "وسکاب"]
         with watcher.db_connect() as con:
