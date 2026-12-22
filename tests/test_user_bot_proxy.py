@@ -20,6 +20,8 @@ from user_bot.telegram_api import TelegramBotAPI
 
 
 class FakeResponse:
+    status_code = 200
+
     def json(self):
         return {"ok": True, "result": {"id": 123, "is_bot": True}}
 
