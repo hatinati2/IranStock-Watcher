@@ -1558,7 +1558,7 @@ def update_settings():
                 "telegram_proxy_pool", request.form.get("telegram_proxy", "")
             ).strip()
             parsed_proxy_pool = parse_telegram_proxy_pool(submitted_proxy_pool)
-            normalized_proxy_pool = "\\n".join(parsed_proxy_pool)
+            normalized_proxy_pool = "\n".join(parsed_proxy_pool)
             values = {
                 "telegram_token": request.form.get("telegram_token", "").strip(),
                 "telegram_chat_id": request.form.get("telegram_chat_id", "").strip(),
@@ -2582,7 +2582,7 @@ def full_backup_apply_command() -> str:
         ["sudo", "rm", "-f", "--", str(stage_manager), str(stage_user_bot),
          str(stage_config), str(stage_environment)],
     ]
-    return " && \\n".join(
+    return " && \n".join(
         " ".join(shlex.quote(part) for part in command)
         for command in commands
     )
