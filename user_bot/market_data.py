@@ -1254,83 +1254,6 @@ class UserMarketCollector:
         latest_payload = None
         cutoff = time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
 
-        def process_page(page_number: int) -> tuple[bool, int, int]:
-            nonlocal total_pages, latest_payload
-            payload = self._brsapi_get_page(
-                api_key=api_key,
-                page=page_number,
-                date_start=date_start,
-                date_end=date_end,
-            )
-            latest_payload = payload
-            summary["pages_read"] += 1
-            total_pages = max(
-                total_pages,
-                int(payload.get("count_page", 0) or 0),
-            )
-            page_data = payload.get("data", [])
-            summary["reports_seen"] += len(page_data)
-            page_has_known = False
-            newly_seen = 0
-            new_matching = 0
-            page_ids = []
-            for item in page_data:
-                if not isinstance(item, dict):
-                    continue
-                external_id = str(item.get("tracing_no") or "").strip()
-                if not external_id:
-                    continue
-                page_ids.append(external_id)
-                symbol = str(item.get("l18") or "").strip()
-                symbol_key = normalize_symbol(symbol)
-                known = (
-                    external_id in seen_ids
-                    or self.db.market_message_exists(
-                        source="codal", external_id=external_id
-                    )
-                )
-                if known:
-                    page_has_known = True
-                    continue
-                seen_ids.add(external_id)
-                newly_seen += 1
-                if symbol_key not in unique_by_symbol:
-                    continue
-                report = self._brsapi_to_codal_report(item)
-                published_epoch = codal_published_epoch(report)
-                if published_epoch is None or published_epoch < cutoff:
-                    continue
-                # The first scan is a quiet baseline. Existing Codal IDs from
-                # the legacy collector are still deduplicated by the database.
-                if baseline_epoch and published_epoch <= baseline_epoch:
-                    continue
-                link = str(item.get("link") or "").strip()
-                if not link:
-                    link = (
-                        "https://www.codal.ir/ReportList.aspx?search&TracingNo="
-                        + urllib.parse.quote(external_id, safe="")
-                    )
-                inserted, queued = self.db.enqueue_market_message(
-                    source="codal",
-                    external_id=external_id,
-                    ins_code=str(unique_by_symbol[symbol_key]["ins_code"]),
-                    symbol=symbol,
-                    title=str(item.get("title") or "اطلاعیه جدید کدال"),
-                    body=str(item.get("l30") or ""),
-                    published_at=codal_datetime_text(report),
-                    url=link,
-                    published_epoch=published_epoch,
-                )
-                if inserted:
-                    summary["new_reports"] += 1
-                    summary["deliveries_queued"] += queued
-                    new_matching += 1
-            self.db.set_state(
-                "brsapi_codal_seen_ids",
-                list(dict.fromkeys(page_ids + list(seen_ids)))[:10000],
-            )
-            return page_has_known, newly_seen, len(page_data)
-
         first_payload = self._brsapi_get_page(
             api_key=api_key,
             page=1,
@@ -1340,7 +1263,6 @@ class UserMarketCollector:
         latest_payload = first_payload
         summary["pages_read"] = 1
         total_pages = max(0, int(first_payload.get("count_page", 0) or 0))
-        first_data = first_payload.get("data", [])
         # Process page one without issuing a second HTTP call.
         # The local helper below consumes already-fetched payloads from this point.
         def process_loaded_page(payload: dict) -> tuple[bool, int, int]:
@@ -1407,33 +1329,45 @@ class UserMarketCollector:
 
         page_has_known, newly_seen, page_length = process_loaded_page(first_payload)
         head_new_ids += newly_seen
+        head_next_page = None
         head_truncated = False
-        if first_payload.get("status") != "no_data" and first_payload.get("successful") is True:
-            if page_length == BRSAPI_PAGE_SIZE and total_pages > 1 and not page_has_known:
-                for page_number in range(2, min(total_pages, BRSAPI_HEAD_PAGES_PER_CYCLE) + 1):
-                    if latest_payload and not self._brsapi_quota_allows_request(latest_payload):
-                        summary["quota_limited"] = True
-                        break
-                    page_payload = self._brsapi_get_page(
-                        api_key=api_key,
-                        page=page_number,
-                        date_start=date_start,
-                        date_end=date_end,
-                    )
-                    summary["pages_read"] += 1
-                    page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
-                    head_new_ids += newly_seen
-                    if page_has_known or page_length < BRSAPI_PAGE_SIZE:
-                        break
-                    if page_number == min(total_pages, BRSAPI_HEAD_PAGES_PER_CYCLE):
-                        head_truncated = total_pages > page_number
+        if (
+            first_payload.get("status") != "no_data"
+            and first_payload.get("successful") is True
+            and page_length == BRSAPI_PAGE_SIZE
+            and not page_has_known
+            and total_pages > 1
+        ):
+            head_next_page = 2
+            last_head_page = min(total_pages, BRSAPI_HEAD_PAGES_PER_CYCLE)
+            for page_number in range(2, last_head_page + 1):
+                if latest_payload and not self._brsapi_quota_allows_request(latest_payload):
+                    summary["quota_limited"] = True
+                    head_next_page = page_number
+                    break
+                page_payload = self._brsapi_get_page(
+                    api_key=api_key,
+                    page=page_number,
+                    date_start=date_start,
+                    date_end=date_end,
+                )
+                summary["pages_read"] += 1
+                page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
+                head_new_ids += newly_seen
+                if page_has_known or page_length < BRSAPI_PAGE_SIZE:
+                    head_next_page = None
+                    break
+                head_next_page = page_number + 1
+            if head_next_page is not None and head_next_page > total_pages:
+                head_next_page = None
+            head_truncated = head_next_page is not None
 
         shifted_pending = None
         if pending_page is not None:
             offset = (pending_page - 1) * BRSAPI_PAGE_SIZE + head_new_ids
             shifted_pending = offset // BRSAPI_PAGE_SIZE + 1
         if head_truncated and shifted_pending is None:
-            shifted_pending = BRSAPI_HEAD_PAGES_PER_CYCLE + 1
+            shifted_pending = head_next_page
         next_pending = shifted_pending
 
         if (
