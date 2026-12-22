@@ -99,7 +99,7 @@
               <label for="brsapi-api-key">API Key</label>
               <input id="brsapi-api-key" name="brsapi_api_key" type="password" value="" autocomplete="new-password"
                      placeholder="{{ 'برای حفظ کلید فعلی خالی بگذار' if config.brsapi_key_configured else 'کلید دریافتی از BrsApi را وارد کن' }}" dir="ltr">
-              <small class="note">کلید فقط روی سرور و در فایل محافظت‌شده ذخیره می‌شود؛ مقدار کامل آن نمایش داده نمی‌شود و در Git یا لاگ‌ها قرار نمی‌گیرد.</small>
+              <small class="note">کلید فقط روی سرور و در فایل محافظت‌شده ذخیره می‌شود؛ مقدار کامل آن نمایش داده نمی‌شود و در Git یا لاگ‌ها قرار نمی‌گیرد. چون پنل فعلاً با HTTP اجرا می‌شود، کلید را فقط هنگام دسترسی از VPN یا شبکهٔ مورداعتماد وارد کن؛ HTTP مسیر مرورگر تا سرور را رمزنگاری نمی‌کند.</small>
               {% if config.brsapi_key_configured %}
                 <label class="check-line"><input type="checkbox" name="clear_brsapi_api_key"> حذف کلید ذخیره‌شده</label>
               {% endif %}
