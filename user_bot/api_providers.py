@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -94,7 +95,7 @@ def brsapi_request_slot(
         raise ApiProviderConfigurationError("ساخت قفل مشترک درخواست BrsApi ناموفق بود.") from exc
 
     try:
-        if not __import__("stat").S_ISREG(os.fstat(fd).st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ApiProviderConfigurationError("مسیر قفل درخواست BrsApi باید فایل عادی باشد.")
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "r+", encoding="ascii") as handle:
