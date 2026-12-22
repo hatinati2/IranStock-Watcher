@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 import tempfile
@@ -103,6 +104,7 @@ class FakeBrsApiResponse:
     def __init__(self, payload, status_code=200):
         self.payload = payload
         self.status_code = status_code
+        self.content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     def json(self):
         return self.payload
