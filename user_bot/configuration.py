@@ -35,7 +35,7 @@ def _validate_proxy_snapshot(value: str) -> str:
         entries.append(item)
     if len(entries) > 8:
         raise UserBotConfigurationError("حداکثر ۸ پراکسی تلگرام قابل تعریف است.")
-    return "\\n".join(entries)
+    return "\n".join(entries)
 
 
 def decode_telegram_proxy_b64(value: str) -> str:
