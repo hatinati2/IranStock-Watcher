@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import hashlib
 import hmac
 import io
@@ -43,7 +44,10 @@ from user_bot.configuration import (
     save_user_bot_configuration,
 )
 from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
-from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
+from user_bot.proxy import (
+    TelegramProxyError, TelegramProxyManager, TelegramProxyPoolManager,
+    parse_telegram_proxy, parse_telegram_proxy_pool, telegram_proxy_pool_summary,
+)
 from user_bot.api_providers import (
     BRsAPI_CODAL_URL,
     BRsAPI_MIN_REQUEST_GAP_SECONDS,
@@ -111,6 +115,7 @@ DEFAULTS = {
     "telegram_tsetmc_channel_id": "",
     "telegram_codal_channel_id": "",
     "telegram_proxy": "",
+    "telegram_proxy_pool": "",
     "telegram_api_id": "",
     "telegram_api_hash": "",
 }
@@ -138,6 +143,9 @@ xray_lock = threading.RLock()
 xray_process = None
 xray_port = None
 xray_fingerprint = ""
+telegram_proxy_pool_lock = threading.RLock()
+panel_telegram_proxy_pool = None
+panel_telegram_proxy_pool_raw = None
 worker_instance = None
 
 
@@ -556,9 +564,55 @@ def add_delivery_log(message, delivery, status, error=""):
         )
 
 
+def telegram_proxy_pool_text(settings):
+    """Return a normalized pool, falling back to the legacy single URI."""
+    raw = settings.get("telegram_proxy_pool")
+    if raw is None or not str(raw).strip():
+        raw = settings.get("telegram_proxy", "")
+    value = str(raw or "").strip()
+    try:
+        return "\n".join(parse_telegram_proxy_pool(value))
+    except Exception:
+        # Keep invalid input visible to the admin so the save/test action can
+        # report the precise validation error instead of silently discarding it.
+        return value
+
+
 def telegram_proxy(settings):
-    """Use the common parser for the shared Telegram proxy setting."""
-    return parse_telegram_proxy(settings.get("telegram_proxy", ""))
+    """Backward-compatible view of the first configured Telegram route."""
+    entries = parse_telegram_proxy_pool(telegram_proxy_pool_text(settings))
+    return parse_telegram_proxy(entries[0])
+
+
+def get_panel_telegram_proxy_pool(raw: str | None = None):
+    """Return the panel process's shared pool, replacing it only on config change."""
+    global panel_telegram_proxy_pool, panel_telegram_proxy_pool_raw
+    if raw is None:
+        raw = telegram_proxy_pool_text(get_settings())
+    raw = str(raw or "").strip()
+    with telegram_proxy_pool_lock:
+        if panel_telegram_proxy_pool is not None and panel_telegram_proxy_pool_raw == raw:
+            return panel_telegram_proxy_pool
+        if panel_telegram_proxy_pool is not None:
+            panel_telegram_proxy_pool.close()
+            panel_telegram_proxy_pool = None
+        pool = TelegramProxyPoolManager(raw, data_dir=DATA_DIR)
+        pool.start()
+        panel_telegram_proxy_pool = pool
+        panel_telegram_proxy_pool_raw = raw
+        return pool
+
+
+def close_panel_telegram_proxy_pool():
+    global panel_telegram_proxy_pool, panel_telegram_proxy_pool_raw
+    with telegram_proxy_pool_lock:
+        if panel_telegram_proxy_pool is not None:
+            panel_telegram_proxy_pool.close()
+        panel_telegram_proxy_pool = None
+        panel_telegram_proxy_pool_raw = None
+
+
+atexit.register(close_panel_telegram_proxy_pool)
 
 
 def start_singbox(outbound):
@@ -682,8 +736,9 @@ def send_telegram_batch(settings, destination, messages):
     token = settings.get("telegram_token", "").strip()
     if not token:
         raise RuntimeError("توکن ربات وارد نشده است.")
-    proxy = telegram_proxy(settings)
-    if proxy["kind"] == "mtproto":
+    proxy_entries = parse_telegram_proxy_pool(telegram_proxy_pool_text(settings))
+    proxy = parse_telegram_proxy(proxy_entries[0])
+    if len(proxy_entries) == 1 and proxy["kind"] == "mtproto":
         api_id = settings.get("telegram_api_id", "").strip()
         api_hash = settings.get("telegram_api_hash", "").strip()
         if not api_id or not api_hash:
@@ -715,18 +770,16 @@ def send_telegram_batch(settings, destination, messages):
         asyncio.run(run_mtproto())
         return
 
-    proxy_url = proxy.get("url", "")
-    if proxy["kind"] == "singbox":
-        proxy_url = start_singbox(proxy["outbound"])
-    elif proxy["kind"] == "xray":
-        proxy_url = start_xray(proxy["outbound"])
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    proxy_pool = get_panel_telegram_proxy_pool(telegram_proxy_pool_text(settings))
     with requests.Session() as client:
+        client.trust_env = False
         for text in messages:
-            response = client.post(
+            response = proxy_pool.request(
+                client,
                 f"https://api.telegram.org/bot{token}/sendMessage",
+                retry_safe=False,
                 data={"chat_id": destination, "text": text},
-                proxies=proxies, timeout=(12, 35),
+                timeout=(12, 35),
             )
             try:
                 payload = response.json()
@@ -1465,6 +1518,9 @@ def dashboard():
     cfg["telegram_tsetmc_channel_id"] = (
         cfg.get("telegram_tsetmc_channel_id") or cfg.get("telegram_channel_id", "")
     )
+    cfg["telegram_proxy_pool"] = (
+        cfg.get("telegram_proxy_pool") or cfg.get("telegram_proxy", "")
+    )
     cfg["telegram_codal_channel_id"] = (
         cfg.get("telegram_codal_channel_id") or cfg.get("telegram_channel_id", "")
     )
@@ -1482,6 +1538,7 @@ def dashboard():
         watchlist=get_watchlist(), messages=get_message_rows(),
         running=get_worker().running, panel_path=PANEL_PATH,
         pending_count=pending_count(),
+        proxy_pool_test_summary=state_get("telegram_proxy_pool_last_test", {}),
     )
 
 
@@ -1497,12 +1554,18 @@ def update_settings():
         # The settings panel and Telegram panel are separate forms. Only update
         # the group that was submitted so saving one never clears the other.
         if "telegram_token" in request.form:
+            submitted_proxy_pool = request.form.get(
+                "telegram_proxy_pool", request.form.get("telegram_proxy", "")
+            ).strip()
+            parsed_proxy_pool = parse_telegram_proxy_pool(submitted_proxy_pool)
+            normalized_proxy_pool = "\n".join(parsed_proxy_pool)
             values = {
                 "telegram_token": request.form.get("telegram_token", "").strip(),
                 "telegram_chat_id": request.form.get("telegram_chat_id", "").strip(),
                 "telegram_tsetmc_channel_id": request.form.get("telegram_tsetmc_channel_id", "").strip(),
                 "telegram_codal_channel_id": request.form.get("telegram_codal_channel_id", "").strip(),
-                "telegram_proxy": request.form.get("telegram_proxy", "").strip(),
+                "telegram_proxy_pool": normalized_proxy_pool,
+                "telegram_proxy": parsed_proxy_pool[0],
                 "telegram_api_id": request.form.get("telegram_api_id", "").strip(),
                 "telegram_api_hash": request.form.get("telegram_api_hash", "").strip(),
             }
@@ -1519,6 +1582,8 @@ def update_settings():
                 "include_keywords": request.form.get("include_keywords", "").strip(),
                 "exclude_keywords": request.form.get("exclude_keywords", "").strip(),
             }
+        if "telegram_token" in values:
+            parse_telegram_proxy_pool(values.get("telegram_proxy_pool", ""))
         if "telegram_token" in values and values["telegram_token"]:
             user_bot_token = read_user_bot_configuration(USER_BOT_CONFIG_PATH)["token"]
             if user_bot_token and hmac.compare_digest(
@@ -1544,17 +1609,20 @@ def user_bot_token_conflicts_with_manager(token: str) -> bool:
 def sync_user_bot_proxy_snapshot() -> None:
     """Copy the current shared Telegram proxy into the bot's private env file."""
     values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
-    shared_proxy = str(get_settings().get("telegram_proxy", "") or "")
+    shared_proxy = telegram_proxy_pool_text(get_settings())
     try:
-        parsed = parse_telegram_proxy(shared_proxy)
+        parsed_entries = [
+            parse_telegram_proxy(item)
+            for item in parse_telegram_proxy_pool(shared_proxy)
+        ]
     except Exception as exc:
         raise UserBotConfigurationError(
-            "پراکسی مشترک تلگرام در تنظیمات اصلی معتبر نیست."
+            "فهرست پراکسی مشترک تلگرام در تنظیمات اصلی معتبر نیست."
         ) from exc
-    if parsed.get("kind") == "mtproto":
+    if any(item.get("kind") == "mtproto" for item in parsed_entries):
         raise UserBotConfigurationError(
-            "MTProxy مستقیم برای HTTP Bot API ربات جدید قابل استفاده نیست؛ "
-            "در تنظیمات تلگرام پنل از HTTP/SOCKS5 یا VLESS استفاده کن."
+            "MTProxy مستقیم برای Bot API ربات کاربران قابل استفاده نیست؛ "
+            "از HTTP/SOCKS5 یا VLESS استفاده کن."
         )
     save_user_bot_configuration(
         USER_BOT_CONFIG_PATH,
@@ -1573,18 +1641,22 @@ def user_bot_configuration_summary() -> dict:
         values = read_user_bot_configuration(USER_BOT_CONFIG_PATH)
         public = public_user_bot_configuration(values)
         conflict = user_bot_token_conflicts_with_manager(values["token"])
-        shared_proxy = str(get_settings().get("telegram_proxy", "") or "")
+        shared_proxy = telegram_proxy_pool_text(get_settings())
         proxy_synced = hmac.compare_digest(values["telegram_proxy"], shared_proxy)
         try:
-            proxy_kind = parse_telegram_proxy(shared_proxy).get("kind", "direct")
+            proxy_items = telegram_proxy_pool_summary(shared_proxy)
+            proxy_kind = ", ".join(item["label"] for item in proxy_items)
+            proxy_count = len(proxy_items)
         except Exception:
-            proxy_kind = "invalid"
+            proxy_kind = "نامعتبر"
+            proxy_count = 0
         return {
             "available": True,
             **public,
             "proxy_configured": bool(shared_proxy),
             "proxy_synced": proxy_synced,
             "proxy_kind": proxy_kind,
+            "proxy_count": proxy_count,
             "ready": public["ready"] and not conflict,
             "conflict": conflict,
             "error": (
@@ -1605,7 +1677,8 @@ def user_bot_configuration_summary() -> dict:
             "conflict": False,
             "proxy_configured": False,
             "proxy_synced": False,
-            "proxy_kind": "unknown",
+            "proxy_kind": "نامشخص",
+            "proxy_count": 0,
             "error": str(exc),
         }
 
@@ -1943,16 +2016,12 @@ def send_full_backup_to_telegram() -> dict:
         f"زمان ساخت: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"حجم فایل: {len(payload) / (1024 * 1024):.2f} MB"
     )
-    proxy_manager = TelegramProxyManager(
-        str(get_settings().get("telegram_proxy", "") or ""),
-        data_dir=DATA_DIR,
-    )
+    proxy_pool = get_panel_telegram_proxy_pool()
     api = None
     try:
-        proxy_url = proxy_manager.start()
         api = TelegramBotAPI(
             config["bot_token"],
-            proxy_url=proxy_url,
+            proxy_pool=proxy_pool,
             timeout=(15, 300),
         )
         result = api.send_document(
@@ -1970,23 +2039,18 @@ def send_full_backup_to_telegram() -> dict:
     finally:
         if api is not None:
             api.close()
-        proxy_manager.close()
 
 
 def verify_full_backup_telegram_config() -> None:
     config = read_full_backup_telegram_config()
     if not config["bot_token"] or not config["channel_id"]:
         raise ValueError("ابتدا توکن ربات بک‌آپ و شناسهٔ کانال را ذخیره کن.")
-    proxy_manager = TelegramProxyManager(
-        str(get_settings().get("telegram_proxy", "") or ""),
-        data_dir=DATA_DIR,
-    )
+    proxy_pool = get_panel_telegram_proxy_pool()
     api = None
     try:
-        proxy_url = proxy_manager.start()
         api = TelegramBotAPI(
             config["bot_token"],
-            proxy_url=proxy_url,
+            proxy_pool=proxy_pool,
             timeout=(10, 30),
         )
         identity = api.get_me()
@@ -2008,7 +2072,6 @@ def verify_full_backup_telegram_config() -> None:
     finally:
         if api is not None:
             api.close()
-        proxy_manager.close()
 
 
 
@@ -2519,7 +2582,7 @@ def full_backup_apply_command() -> str:
         ["sudo", "rm", "-f", "--", str(stage_manager), str(stage_user_bot),
          str(stage_config), str(stage_environment)],
     ]
-    return " && \\\n".join(
+    return " && \n".join(
         " ".join(shlex.quote(part) for part in command)
         for command in commands
     )
@@ -2967,7 +3030,7 @@ def user_bot_settings():
                 tsetmc_interval=request.form.get("tsetmc_interval", "45"),
                 codal_interval=request.form.get("codal_interval", "180"),
                 clear_token=clear_token,
-                telegram_proxy=str(get_settings().get("telegram_proxy", "") or ""),
+                telegram_proxy=telegram_proxy_pool_text(get_settings()),
             )
             flash(
                 "تنظیمات ربات در فایل مستقل و با دسترسی محدود ذخیره شد. برای اعمال تغییرات، سرویس را جداگانه راه‌اندازی مجدد کن.",
@@ -3002,13 +3065,19 @@ def user_bot_test():
             raise UserBotConfigurationError(
                 "ابتدا تنظیمات ربات را کامل و ذخیره کن."
             )
-        proxy_manager = TelegramProxyManager(
-            str(get_settings().get("telegram_proxy", "") or "")
-        )
+        shared_routes = [
+            parse_telegram_proxy(item)
+            for item in parse_telegram_proxy_pool(telegram_proxy_pool_text(get_settings()))
+        ]
+        if any(route.get("kind") == "mtproto" for route in shared_routes):
+            raise TelegramProxyError(
+                "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست؛ "
+                "برای ربات کاربران از HTTP/SOCKS5 یا VLESS استفاده کن."
+            )
+        proxy_pool = get_panel_telegram_proxy_pool()
         api = None
         try:
-            proxy_url = proxy_manager.start()
-            api = TelegramBotAPI(values["token"], proxy_url=proxy_url)
+            api = TelegramBotAPI(values["token"], proxy_pool=proxy_pool)
             me = api.get_me()
             if not isinstance(me, dict) or not me.get("id") or not me.get("is_bot"):
                 raise RuntimeError("Invalid bot identity.")
@@ -3031,7 +3100,6 @@ def user_bot_test():
         finally:
             if api is not None:
                 api.close()
-            proxy_manager.close()
     except (UserBotConfigurationError, TelegramProxyError) as exc:
         flash(str(exc), "error")
     except Exception as exc:
@@ -3162,6 +3230,82 @@ def test_telegram():
         flash("پیام آزمایشی به همه مقصدهای تنظیم‌شده ارسال شد.", "success")
     except Exception as exc:
         flash("آزمایش تلگرام ناموفق بود: " + str(exc), "error")
+    return redirect(url_for("panel.dashboard"))
+
+
+@bp.route("/test/telegram/proxies", methods=["POST"])
+@login_required
+def test_telegram_proxies():
+    cfg = get_settings()
+    token = str(cfg.get("telegram_token", "") or "").strip()
+    try:
+        if not token:
+            raise RuntimeError("ابتدا توکن ربات مدیر را در تنظیمات تلگرام ذخیره کن.")
+        raw = telegram_proxy_pool_text(cfg)
+        entries = parse_telegram_proxy_pool(raw)
+        labels = telegram_proxy_pool_summary(raw)
+        results = []
+        healthy = 0
+        tested = 0
+        for index, proxy_raw in enumerate(entries):
+            label = labels[index]["label"]
+            parsed = parse_telegram_proxy(proxy_raw)
+            result = {
+                "index": index + 1,
+                "label": label,
+                "ok": False,
+                "status": "بررسی‌نشده",
+            }
+            if parsed.get("kind") == "mtproto":
+                result["status"] = "نیازمند آزمون اختصاصی MTProto"
+                results.append(result)
+                continue
+            manager = TelegramProxyManager(proxy_raw, data_dir=DATA_DIR)
+            api = None
+            try:
+                proxy_url = manager.start()
+                api = TelegramBotAPI(
+                    token,
+                    proxy_url=proxy_url,
+                    timeout=(6, 15),
+                )
+                identity = api.get_me()
+                if not isinstance(identity, dict) or not identity.get("id") or not identity.get("is_bot"):
+                    raise RuntimeError("invalid_bot_identity")
+                healthy += 1
+                tested += 1
+                result["ok"] = True
+                result["status"] = "سالم"
+            except Exception as exc:
+                tested += 1
+                result["status"] = f"ناموفق ({type(exc).__name__})"
+            finally:
+                if api is not None:
+                    api.close()
+                manager.close()
+            results.append(result)
+
+        summary = {
+            "tested_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "healthy": healthy,
+            "tested": tested,
+            "total": len(entries),
+            "results": results,
+        }
+        state_set("telegram_proxy_pool_last_test", summary)
+        detail = " | ".join(
+            f"مسیر {item['index']} ({item['label']}): {item['status']}"
+            for item in results
+        )
+        if healthy:
+            flash(
+                f"آزمایش مسیرها تمام شد؛ {healthy} از {tested} مسیر قابل‌آزمایش سالم بود. {detail}",
+                "success" if healthy == tested and tested == len(entries) else "warning",
+            )
+        else:
+            flash("هیچ مسیر Bot API سالمی پیدا نشد. " + detail, "error")
+    except Exception as exc:
+        flash("آزمایش پراکسی‌ها ناموفق بود: " + str(exc), "error")
     return redirect(url_for("panel.dashboard"))
 
 

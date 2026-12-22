@@ -227,6 +227,63 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(watcher.normalize_symbol("وسكاب"), watcher.normalize_symbol("وسکاب"))
 
 
+    def test_admin_can_save_a_priority_ordered_telegram_proxy_pool(self):
+        self.login()
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        pool = (
+            "socks5h://first.example:1080\n"
+            "vless://11111111-1111-4111-8111-111111111111@second.example:443?security=tls"
+        )
+        response = self.client.post(
+            watcher.PANEL_PATH + "/settings",
+            data={
+                "csrf": csrf,
+                "telegram_token": "123456:TEST_TOKEN",
+                "telegram_chat_id": "111111",
+                "telegram_tsetmc_channel_id": "-100222222",
+                "telegram_codal_channel_id": "",
+                "telegram_proxy_pool": pool,
+                "telegram_api_id": "",
+                "telegram_api_hash": "",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        settings = watcher.get_settings()
+        self.assertEqual(settings["telegram_proxy_pool"], pool)
+        self.assertEqual(settings["telegram_proxy"], "socks5h://first.example:1080")
+
+    def test_admin_can_test_every_proxy_without_sending_a_message(self):
+        self.login()
+        watcher.save_settings({
+            "telegram_proxy_pool": (
+                "socks5h://first.example:1080\n"
+                "vless://11111111-1111-4111-8111-111111111111@second.example:443?security=tls"
+            )
+        })
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        with patch.object(watcher.TelegramProxyManager, "start", return_value=None):
+            with patch.object(
+                watcher.TelegramBotAPI, "get_me",
+                side_effect=[
+                    {"id": 101, "is_bot": True},
+                    {"id": 101, "is_bot": True},
+                ],
+            ) as get_me:
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/test/telegram/proxies",
+                    data={"csrf": csrf},
+                )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(get_me.call_count, 2)
+        dashboard = self.client.get(watcher.PANEL_PATH + "/").get_data(as_text=True)
+        self.assertIn("2 از 2", dashboard)
+
     def test_tsetmc_and_codal_messages_route_to_separate_channels(self):
         settings = {
             "telegram_token": "123456:TEST_TOKEN",
@@ -934,17 +991,13 @@ class WatcherWebTests(unittest.TestCase):
         })
         csrf = self._user_bot_csrf()
 
-        class MTProxyManager:
-            def __init__(self, raw):
-                self.raw = raw
-            def start(self):
-                raise watcher.TelegramProxyError(
-                    "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست."
-                )
-            def close(self):
-                return None
-
-        with patch.object(watcher, "TelegramProxyManager", MTProxyManager):
+        with patch.object(
+            watcher,
+            "get_panel_telegram_proxy_pool",
+            side_effect=watcher.TelegramProxyError(
+                "MTProxy مستقیم برای HTTP Bot API قابل استفاده نیست."
+            ),
+        ):
             response = self.client.post(
                 watcher.PANEL_PATH + "/user-bot/test",
                 data={"csrf": csrf},
@@ -961,17 +1014,11 @@ class WatcherWebTests(unittest.TestCase):
         csrf = self._user_bot_csrf()
         seen = {}
 
-        class FakeProxyManager:
-            def __init__(self, raw):
-                seen["raw_proxy"] = raw
-            def start(self):
-                return "socks5h://127.0.0.1:18080"
-            def close(self):
-                seen["closed"] = True
+        fake_pool = object()
 
         class FakeAPI:
-            def __init__(self, token, proxy_url=None):
-                seen["api_proxy"] = proxy_url
+            def __init__(self, token, proxy_pool=None):
+                seen["api_pool"] = proxy_pool
             def get_me(self):
                 return {"id": 4242, "is_bot": True, "username": "sample_user_bot"}
             def get_chat_member(self, chat_id, user_id):
@@ -979,16 +1026,14 @@ class WatcherWebTests(unittest.TestCase):
             def close(self):
                 seen["api_closed"] = True
 
-        with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+        with patch.object(watcher, "get_panel_telegram_proxy_pool", return_value=fake_pool):
             with patch.object(watcher, "TelegramBotAPI", FakeAPI):
                 response = self.client.post(
                     watcher.PANEL_PATH + "/user-bot/test",
                     data={"csrf": csrf},
                 )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(seen["raw_proxy"], shared_proxy)
-        self.assertEqual(seen["api_proxy"], "socks5h://127.0.0.1:18080")
-        self.assertTrue(seen["closed"])
+        self.assertEqual(seen["api_pool"], fake_pool)
         self.assertTrue(seen["api_closed"])
 
     def test_user_bot_saved_config_snapshots_shared_proxy_without_plaintext(self):
@@ -1009,9 +1054,9 @@ class WatcherWebTests(unittest.TestCase):
         csrf = self._user_bot_csrf()
 
         class FakeAPI:
-            def __init__(self, token, proxy_url=None):
+            def __init__(self, token, proxy_pool=None):
                 self.token = token
-                self.proxy_url = proxy_url
+                self.proxy_pool = proxy_pool
 
             def close(self):
                 return None
@@ -1350,21 +1395,12 @@ class WatcherWebTests(unittest.TestCase):
         watcher.save_settings({"telegram_proxy": shared_proxy})
         seen = {}
 
-        class FakeProxyManager:
-            def __init__(self, raw, data_dir=None):
-                seen["raw_proxy"] = raw
-                seen["data_dir"] = data_dir
-
-            def start(self):
-                return "socks5h://127.0.0.1:18080"
-
-            def close(self):
-                seen["proxy_closed"] = True
+        fake_pool = object()
 
         class FakeAPI:
-            def __init__(self, supplied_token, proxy_url=None, timeout=None):
+            def __init__(self, supplied_token, proxy_pool=None, timeout=None):
                 seen["token"] = supplied_token
-                seen["api_proxy"] = proxy_url
+                seen["api_pool"] = proxy_pool
                 seen["timeout"] = timeout
 
             def get_me(self):
@@ -1381,7 +1417,7 @@ class WatcherWebTests(unittest.TestCase):
             def close(self):
                 seen["api_closed"] = True
 
-        with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+        with patch.object(watcher, "get_panel_telegram_proxy_pool", return_value=fake_pool):
             with patch.object(watcher, "TelegramBotAPI", FakeAPI):
                 csrf = self._user_bot_csrf()
                 response = self.client.post(
@@ -1389,12 +1425,10 @@ class WatcherWebTests(unittest.TestCase):
                     data={"csrf": csrf},
                 )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(seen["raw_proxy"], shared_proxy)
-        self.assertEqual(seen["api_proxy"], "socks5h://127.0.0.1:18080")
+        self.assertIs(seen["api_pool"], fake_pool)
         self.assertEqual(seen["membership"], ("@private_backups", 4242))
         self.assertEqual(seen["test_message"][0], "sendMessage")
         self.assertEqual(seen["test_message"][1]["chat_id"], "@private_backups")
-        self.assertTrue(seen["proxy_closed"])
         self.assertTrue(seen["api_closed"])
 
         page = self.client.get(watcher.PANEL_PATH + "/full-backup")
@@ -1410,20 +1444,12 @@ class WatcherWebTests(unittest.TestCase):
         watcher.save_settings({"telegram_proxy": "https://proxy.example.com:8443"})
         seen = {}
 
-        class FakeProxyManager:
-            def __init__(self, raw, data_dir=None):
-                seen["raw_proxy"] = raw
-
-            def start(self):
-                return "socks5h://127.0.0.1:18081"
-
-            def close(self):
-                seen["proxy_closed"] = True
+        fake_pool = object()
 
         class FakeAPI:
-            def __init__(self, supplied_token, proxy_url=None, timeout=None):
+            def __init__(self, supplied_token, proxy_pool=None, timeout=None):
                 seen["token"] = supplied_token
-                seen["proxy_url"] = proxy_url
+                seen["proxy_pool"] = proxy_pool
                 seen["timeout"] = timeout
 
             def send_document(self, chat_id, filename, payload, caption=""):
@@ -1434,17 +1460,15 @@ class WatcherWebTests(unittest.TestCase):
                 seen["api_closed"] = True
 
         with patch.object(watcher, "_full_backup_bytes", return_value=b"PK\\x03\\x04backup"):
-            with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+            with patch.object(watcher, "get_panel_telegram_proxy_pool", return_value=fake_pool):
                 with patch.object(watcher, "TelegramBotAPI", FakeAPI):
                     result = watcher.send_full_backup_to_telegram()
 
-        self.assertEqual(seen["raw_proxy"], "https://proxy.example.com:8443")
-        self.assertEqual(seen["proxy_url"], "socks5h://127.0.0.1:18081")
+        self.assertIs(seen["proxy_pool"], fake_pool)
         self.assertEqual(seen["token"], token)
         self.assertEqual(seen["document"][0], "-1001234567890")
         self.assertEqual(seen["document"][2], b"PK\\x03\\x04backup")
         self.assertEqual(result["message_id"], 99)
-        self.assertTrue(seen["proxy_closed"])
         self.assertTrue(seen["api_closed"])
 
     def test_full_backup_sender_rejects_documents_over_telegram_limit(self):

@@ -35,6 +35,7 @@ class TelegramBotAPI:
         timeout: tuple[float, float] = (3, 6),
         poll_timeout: tuple[float, float] = (10, 35),
         proxy_url: str | None = None,
+        proxy_pool=None,
     ):
         token = (token or "").strip()
         if not token or ":" not in token:
@@ -44,11 +45,21 @@ class TelegramBotAPI:
         # Do not silently inherit ambient proxy variables from another service.
         self._session.trust_env = False
         self._proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        self._proxy_pool = proxy_pool
         # Interactive calls (sendMessage, getChatMember, callback ACK, ...)
         # must fail quickly instead of blocking the single update worker.
         # Long polling keeps a separate read timeout for Telegram's 25s wait.
         self._timeout = timeout
         self._poll_timeout = poll_timeout
+
+    def _post(self, url: str, *, retry_safe: bool, **request_options):
+        if self._proxy_pool is not None:
+            return self._proxy_pool.request(
+                self._session, url, retry_safe=retry_safe, **request_options
+            )
+        if self._proxies is not None:
+            request_options["proxies"] = self._proxies
+        return self._session.post(url, **request_options)
 
     def call(self, method: str, payload: dict | None = None):
         started_at = time.monotonic()
@@ -59,8 +70,13 @@ class TelegramBotAPI:
         if self._proxies:
             request_options["proxies"] = self._proxies
         try:
-            response = self._session.post(
+            response = self._post(
                 f"https://api.telegram.org/bot{self._token}/{method}",
+                retry_safe=method in {
+                    "getUpdates", "getMe", "getChatMember",
+                    "setMyCommands", "setChatMenuButton",
+                    "answerCallbackQuery",
+                },
                 **request_options,
             )
             try:
@@ -208,11 +224,10 @@ class TelegramBotAPI:
             },
             "timeout": timeout,
         }
-        if self._proxies:
-            request_options["proxies"] = self._proxies
         try:
-            response = self._session.post(
+            response = self._post(
                 f"https://api.telegram.org/bot{self._token}/sendDocument",
+                retry_safe=False,
                 **request_options,
             )
             try:

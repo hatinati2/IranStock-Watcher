@@ -22,10 +22,20 @@ _PROXY_ENV_KEY = "USER_BOT_TELEGRAM_PROXY_B64"
 
 
 def _validate_proxy_snapshot(value: str) -> str:
-    proxy = str(value or "").strip()
-    if len(proxy) > 8192 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in proxy):
-        raise UserBotConfigurationError("رشته پراکسی تلگرام معتبر یا در اندازه مجاز نیست.")
-    return proxy
+    proxy = str(value or "")
+    if len(proxy) > 32768:
+        raise UserBotConfigurationError("مجموع تنظیمات پراکسی تلگرام بیش از اندازه مجاز است.")
+    entries = []
+    for line in proxy.splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise UserBotConfigurationError("هر لینک پراکسی باید در یک خط و بدون فاصله اضافی باشد.")
+        entries.append(item)
+    if len(entries) > 8:
+        raise UserBotConfigurationError("حداکثر ۸ پراکسی تلگرام قابل تعریف است.")
+    return "\n".join(entries)
 
 
 def decode_telegram_proxy_b64(value: str) -> str:

@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 from user_bot.database import UserBotDatabase
 from user_bot.configuration import decode_telegram_proxy_b64
-from user_bot.proxy import TelegramProxyManager
+from user_bot.proxy import TelegramProxyPoolManager
 from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.tsetmc import search_symbols as search_tsetmc_symbols
 from user_bot.market_data import TSETMCRequestGate, UserMarketCollector
@@ -1106,15 +1106,15 @@ def main():
     )
     config = BotConfig.from_env()
     db = UserBotDatabase(config.database_path)
-    proxy = TelegramProxyManager(config.telegram_proxy)
+    proxy = TelegramProxyPoolManager(config.telegram_proxy)
     api = None
     delivery_api = None
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
     try:
-        proxy_url = proxy.start()
-        api = TelegramBotAPI(config.token, proxy_url=proxy_url)
-        delivery_api = TelegramBotAPI(config.token, proxy_url=proxy_url)
+        proxy.start()
+        api = TelegramBotAPI(config.token, proxy_pool=proxy)
+        delivery_api = TelegramBotAPI(config.token, proxy_pool=proxy)
         UserBot(config, db, api, delivery_api=delivery_api).run(_STOP_EVENT)
     finally:
         if api is not None:
