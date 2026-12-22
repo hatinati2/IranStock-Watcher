@@ -21,9 +21,11 @@ import requests
 from user_bot.database import UserBotDatabase
 from user_bot.api_providers import (
     BRsAPI_CODAL_URL,
-    CODAL_PROVIDER_IDS,
+    BRsAPI_REQUEST_GATE_PATH,
+    BRsAPI_MIN_REQUEST_GAP_SECONDS,
     DEFAULT_API_PROVIDERS_PATH,
     DEFAULT_SETTINGS as DEFAULT_API_PROVIDER_SETTINGS,
+    brsapi_request_slot,
     read_api_provider_settings,
 )
 
@@ -34,7 +36,6 @@ CODAL_MAX_PAGES_PER_SYMBOL = 10
 BRSAPI_PAGE_SIZE = 20
 BRSAPI_HEAD_PAGES_PER_CYCLE = 5
 BRSAPI_BACKFILL_PAGES_PER_CYCLE = 5
-BRSAPI_MINIMUM_REQUEST_GAP_SECONDS = 0.36
 USER_BOT_MAX_NOTICE_AGE_SECONDS = 72 * 60 * 60
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -276,6 +277,7 @@ class UserMarketCollector:
         codal_pause_seconds: float = 4.0,
         tsetmc_request_gate: TSETMCRequestGate | None = None,
         api_providers_config_path: str | None = None,
+        api_providers_gate_path: str | None = None,
     ):
         self.db = database
         self.session = session or requests.Session()
@@ -292,8 +294,9 @@ class UserMarketCollector:
         self.api_providers_config_path = (
             api_providers_config_path or str(DEFAULT_API_PROVIDERS_PATH)
         )
-        self._brsapi_lock = threading.Lock()
-        self._brsapi_last_request_finished = 0.0
+        self.api_providers_gate_path = (
+            api_providers_gate_path or str(BRsAPI_REQUEST_GATE_PATH)
+        )
         self._codal_cooldown_until = 0.0
         self._codal_retry_after_header = None
         self._codal_retry_after_seconds = None
@@ -1104,12 +1107,10 @@ class UserMarketCollector:
         date_end: str,
     ) -> dict:
         """Fetch one BrsApi page without ever logging its key-bearing URL."""
-        with self._brsapi_lock:
-            delay = BRSAPI_MINIMUM_REQUEST_GAP_SECONDS - (
-                time.monotonic() - self._brsapi_last_request_finished
-            )
-            if delay > 0:
-                time.sleep(delay)
+        with brsapi_request_slot(
+            self.api_providers_gate_path,
+            minimum_gap_seconds=BRsAPI_MIN_REQUEST_GAP_SECONDS,
+        ):
             try:
                 response = self.session.get(
                     BRsAPI_CODAL_URL,
@@ -1130,8 +1131,6 @@ class UserMarketCollector:
                 raise RuntimeError(
                     "BrsApi request failed (" + type(exc).__name__ + ")."
                 ) from None
-            finally:
-                self._brsapi_last_request_finished = time.monotonic()
 
         if response.status_code != 200:
             if response.status_code == 429:
