@@ -68,6 +68,7 @@ DEFAULT_SETTINGS = {
         "tsetmc_prepared_global",
     ],
     "brsapi_api_key": "",
+    "brsapi_pages_per_cycle": 10,
 }
 
 
@@ -191,6 +192,13 @@ def read_api_provider_settings(path: str | Path = DEFAULT_API_PROVIDERS_PATH) ->
     values["codal_order"] = order
     values["codal_enabled"] = enabled
     values["brsapi_api_key"] = _validate_api_key(values.get("brsapi_api_key", ""))
+    try:
+        pages_per_cycle = int(values.get("brsapi_pages_per_cycle", 10))
+    except (TypeError, ValueError):
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید عددی بین ۲ تا ۱۰۰ باشد.")
+    if not 2 <= pages_per_cycle <= 100:
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید بین ۲ تا ۱۰۰ باشد.")
+    values["brsapi_pages_per_cycle"] = pages_per_cycle
     if "brsapi_codal" in enabled and not values["brsapi_api_key"]:
         raise ApiProviderConfigurationError("برای فعال‌کردن BrsApi ابتدا کلید API را ثبت کن.")
     values["version"] = 1
@@ -204,6 +212,7 @@ def save_api_provider_settings(
     codal_enabled,
     brsapi_api_key: str = "",
     clear_brsapi_api_key: bool = False,
+    brsapi_pages_per_cycle: int | None = None,
 ) -> dict:
     file_path = Path(path)
     previous = read_api_provider_settings(file_path)
@@ -222,12 +231,23 @@ def save_api_provider_settings(
         saved_key = previous["brsapi_api_key"]
     if "brsapi_codal" in enabled and not saved_key:
         raise ApiProviderConfigurationError("برای فعال‌کردن BrsApi ابتدا کلید API را وارد کن.")
+    try:
+        pages_per_cycle = (
+            previous["brsapi_pages_per_cycle"]
+            if brsapi_pages_per_cycle is None
+            else int(brsapi_pages_per_cycle)
+        )
+    except (TypeError, ValueError):
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید عددی بین ۲ تا ۱۰۰ باشد.")
+    if not 2 <= pages_per_cycle <= 100:
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید بین ۲ تا ۱۰۰ باشد.")
 
     values = {
         "version": 1,
         "codal_order": order,
         "codal_enabled": enabled,
         "brsapi_api_key": saved_key,
+        "brsapi_pages_per_cycle": pages_per_cycle,
     }
     file_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     if file_path.is_symlink():
@@ -283,6 +303,7 @@ def public_api_provider_settings(values: dict) -> dict:
     return {
         "providers": providers,
         "brsapi_key_configured": bool(values.get("brsapi_api_key")),
+        "brsapi_pages_per_cycle": int(values.get("brsapi_pages_per_cycle", 10)),
         "codal_enabled_count": len(enabled),
         "config_path": str(DEFAULT_API_PROVIDERS_PATH),
     }

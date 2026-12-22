@@ -46,12 +46,15 @@ from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
 from user_bot.api_providers import (
     BRsAPI_CODAL_URL,
+    BRsAPI_MIN_REQUEST_GAP_SECONDS,
+    BRsAPI_REQUEST_GATE_PATH,
     brsapi_request_slot,
     ApiProviderConfigurationError,
     read_api_provider_settings,
     save_api_provider_settings,
     public_api_provider_settings,
 )
+from user_bot.market_data import codal_published_epoch
 from full_backup import (
     MAX_BACKUP_BYTES,
     FullBackupError,
@@ -336,7 +339,7 @@ def codal_field(obj, *names, default=""):
 
 
 def codal_date(report):
-    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent"))
+    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "publishDateTime_Gregorian", "sentDateTime_Gregorian", "published", "sent"))
     m = re.search(r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})", raw)
     if not m:
         compact = re.sub(r"\D", "", raw)
@@ -355,7 +358,7 @@ def codal_date(report):
 
 
 def codal_datetime_text(report):
-    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "published", "sent"))
+    raw = digits_ascii(codal_field(report, "PublishDateTime", "SentDateTime", "publishDateTime_Gregorian", "sentDateTime_Gregorian", "published", "sent"))
     m = re.search(r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})(?:[ T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", raw)
     if not m:
         d = codal_date(report)
@@ -890,7 +893,7 @@ def store_codal(symbol, report, settings):
         ])
         tracing = hashlib.sha1(material.encode()).hexdigest()
     title = clean(codal_field(report, "Title", "title")) or "اطلاعیه جدید کدال"
-    company = clean(codal_field(report, "CompanyName", "company"))
+    company = clean(codal_field(report, "CompanyName", "company", "name", "l30"))
     body = company
     link = clean(codal_field(report, "Url", "url"))
     if link and not link.startswith("http"):
@@ -900,7 +903,7 @@ def store_codal(symbol, report, settings):
     enqueue_message("codal", str(tracing), report_symbol, title, body, codal_datetime_text(report), link, settings)
 
 
-def poll_codal(settings, watchlist):
+def poll_codal_direct(settings, watchlist):
     if settings.get("codal_enabled") != "1":
         return
     symbols = list(dict.fromkeys(item["symbol"] for item in watchlist))
@@ -943,6 +946,379 @@ def poll_codal(settings, watchlist):
         state_set(cursor_key, page)
         if budget <= 0:
             break
+
+
+
+def _manager_brsapi_get_page(api_key, page, date_start, date_end):
+    """Fetch one BrsApi global Codal page without exposing the API key."""
+    with brsapi_request_slot(
+        BRsAPI_REQUEST_GATE_PATH,
+        minimum_gap_seconds=BRsAPI_MIN_REQUEST_GAP_SECONDS,
+    ):
+        try:
+            response = requests.get(
+                BRsAPI_CODAL_URL,
+                params={
+                    "key": api_key,
+                    "date_field": "date_publish",
+                    "date_start": date_start,
+                    "date_end": date_end,
+                    "page": int(page),
+                },
+                timeout=20,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(
+                "ارتباط BrsApi برقرار نشد (" + type(exc).__name__ + ")."
+            ) from None
+    if response.status_code != 200:
+        if response.status_code == 429:
+            raise RuntimeError("محدودیت درخواست BrsApi (HTTP 429).")
+        if response.status_code == 402:
+            raise RuntimeError("سهمیه یا اشتراک BrsApi کافی نیست (HTTP 402).")
+        raise RuntimeError(f"BrsApi پاسخ HTTP {int(response.status_code)} برگرداند.")
+    try:
+        payload = response.json()
+    except ValueError:
+        raise RuntimeError("پاسخ BrsApi از نوع JSON معتبر نیست.") from None
+    if not isinstance(payload, dict) or payload.get("successful") is not True:
+        status = payload.get("status", "unknown") if isinstance(payload, dict) else "invalid"
+        messages = {
+            "unauthorized": "کلید یا دسترسی BrsApi معتبر نیست.",
+            "payment_required": "سهمیه یا اشتراک BrsApi کافی نیست.",
+            "rate_limit": "محدودیت درخواست BrsApi فعال شده است.",
+        }
+        raise RuntimeError(messages.get(str(status), f"BrsApi موفق نبود (وضعیت {status})."))
+    if str(payload.get("status", "")) not in {"success", "no_data"}:
+        raise RuntimeError("BrsApi وضعیت پاسخ پشتیبانی‌نشده برگرداند.")
+    data = payload.get("data", [])
+    if not isinstance(data, list):
+        raise RuntimeError("فهرست اطلاعیه‌های BrsApi معتبر نیست.")
+    payload["data"] = data
+    return payload
+
+
+def _manager_brsapi_quota_allows_request(payload, reserve=20):
+    account = payload.get("account")
+    if not isinstance(account, dict):
+        return True
+    for used_key, limit_key in (
+        ("usage_today", "usage_today_limit"),
+        ("usage_5min", "usage_5min_limit"),
+    ):
+        try:
+            used = int(account.get(used_key))
+            limit = int(account.get(limit_key))
+            if limit > 0 and used >= limit - reserve:
+                return False
+        except (TypeError, ValueError):
+            continue
+    return True
+
+
+def manager_codal_provider_baseline_epoch():
+    key = "manager_codal_provider_baseline_epoch"
+    stored = state_get(key, None)
+    if stored is not None:
+        try:
+            return float(stored)
+        except (TypeError, ValueError):
+            pass
+    baseline = 0.0
+    last_ok = state_get("codal_last_ok", "")
+    if last_ok:
+        try:
+            baseline = datetime.fromisoformat(str(last_ok)).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            baseline = 0.0
+    if baseline <= 0:
+        baseline = time.time()
+    state_set(key, baseline)
+    return baseline
+
+
+def store_manager_prepared_codal(symbol, report, settings):
+    baseline = manager_codal_provider_baseline_epoch()
+    published_epoch = codal_published_epoch(report)
+    if published_epoch is None or published_epoch <= baseline:
+        return False
+    store_codal(symbol, report, settings)
+    return True
+
+
+def poll_manager_brsapi_codal(settings, watchlist, provider_settings):
+    """Collect manager-watchlist Codal notices from BrsApi with a bounded cursor."""
+    api_key = provider_settings.get("brsapi_api_key", "")
+    if not api_key:
+        raise RuntimeError("کلید BrsApi در پنل مدیریت APIها ثبت نشده است.")
+    unique_by_symbol = {}
+    for item in watchlist:
+        unique_by_symbol.setdefault(normalize_symbol(item["symbol"]), item)
+    if not unique_by_symbol:
+        return {"provider": "brsapi_codal", "pages_read": 0, "new_reports": 0}
+
+    start_gregorian = parse_jalali(settings["start_date"])
+    date_start = jdatetime.date.fromgregorian(date=start_gregorian).strftime("%Y-%m-%d")
+    date_end = jalali_today_ascii().replace("/", "-")
+    page_budget = max(2, min(100, int(provider_settings.get("brsapi_pages_per_cycle", 10) or 10)))
+    head_page_budget = (page_budget + 1) // 2
+    backfill_page_budget = page_budget - head_page_budget
+
+    baseline_epoch = manager_codal_provider_baseline_epoch()
+
+    raw_seen = state_get("manager_brsapi_codal_seen_ids", []) or []
+    seen_ids = set(str(value) for value in raw_seen) if isinstance(raw_seen, list) else set()
+    backfill_done = bool(state_get("manager_brsapi_codal_backfill_done", False))
+    pending_page = state_get("manager_brsapi_codal_backfill_page", None)
+    try:
+        pending_page = max(1, int(pending_page)) if pending_page else None
+    except (TypeError, ValueError):
+        pending_page = None
+
+    summary = {
+        "provider": "brsapi_codal",
+        "symbols": len(unique_by_symbol),
+        "pages_read": 0,
+        "page_budget": page_budget,
+        "new_reports": 0,
+        "pagination_truncated": False,
+        "backfill_pending": not backfill_done,
+        "quota_limited": False,
+    }
+    first_payload = _manager_brsapi_get_page(api_key, 1, date_start, date_end)
+    latest_payload = first_payload
+    summary["pages_read"] = 1
+    try:
+        total_pages = max(0, int(first_payload.get("count_page", 0) or 0))
+    except (TypeError, ValueError):
+        total_pages = 0
+
+    with db_connect() as con:
+        manager_known_ids = {
+            str(row["external_id"])
+            for row in con.execute(
+                "SELECT external_id FROM messages WHERE source='codal'"
+            ).fetchall()
+        }
+
+    def process_page(payload):
+        nonlocal seen_ids, manager_known_ids
+        page_data = payload.get("data", [])
+        page_known_flags = []
+        newly_seen = 0
+        for item in page_data:
+            if not isinstance(item, dict):
+                continue
+            external_id = str(item.get("tracing_no") or "").strip()
+            if not external_id:
+                continue
+            exists = external_id in seen_ids or external_id in manager_known_ids
+            page_known_flags.append(exists)
+            if exists:
+                seen_ids.add(external_id)
+                continue
+            seen_ids.add(external_id)
+            newly_seen += 1
+            symbol = str(item.get("l18") or "").strip()
+            instrument = unique_by_symbol.get(normalize_symbol(symbol))
+            if instrument is None:
+                continue
+            published = (
+                str(item.get("date_publish") or "").strip()
+                + (" " + str(item.get("time_publish") or "").strip()
+                   if item.get("time_publish") else "")
+            ).strip()
+            report = {
+                "tracing_no": external_id,
+                "Symbol": symbol,
+                "CompanyName": item.get("l30") or "",
+                "Title": item.get("title") or "اطلاعیه جدید کدال",
+                "PublishDateTime": published,
+                "Url": item.get("link") or "",
+            }
+            published_epoch = codal_published_epoch(report)
+            if published_epoch is None or published_epoch <= baseline_epoch:
+                continue
+            store_codal(instrument["symbol"], report, settings)
+            manager_known_ids.add(external_id)
+            summary["new_reports"] += 1
+        state_set(
+            "manager_brsapi_codal_seen_ids",
+            list(dict.fromkeys(list(seen_ids)))[-10000:],
+        )
+        return {
+            "newly_seen": newly_seen,
+            "all_known": bool(page_known_flags) and all(page_known_flags),
+            "length": len(page_data),
+        }
+
+    head_result = process_page(first_payload)
+    head_new_ids = head_result["newly_seen"]
+    head_next_page = None
+    if (
+        first_payload.get("status") != "no_data"
+        and len(first_payload.get("data", [])) == 20
+        and total_pages > 1
+    ):
+        head_next_page = 2
+        last_head_page = min(total_pages, head_page_budget)
+        for page_number in range(2, last_head_page + 1):
+            if not _manager_brsapi_quota_allows_request(latest_payload):
+                summary["quota_limited"] = True
+                head_next_page = page_number
+                break
+            page_payload = _manager_brsapi_get_page(
+                api_key, page_number, date_start, date_end
+            )
+            latest_payload = page_payload
+            summary["pages_read"] += 1
+            result = process_page(page_payload)
+            head_new_ids += result["newly_seen"]
+            if result["length"] < 20 or result["all_known"]:
+                head_next_page = None
+                break
+            head_next_page = page_number + 1
+        if head_next_page is not None and head_next_page > total_pages:
+            head_next_page = None
+
+    shifted_pending = None
+    if pending_page is not None and not backfill_done:
+        offset = (pending_page - 1) * 20 + head_new_ids
+        shifted_pending = offset // 20 + 1
+    if not backfill_done and shifted_pending is None:
+        shifted_pending = head_next_page
+    next_pending = shifted_pending
+
+    if (
+        not backfill_done
+        and next_pending is not None
+        and next_pending <= total_pages
+        and backfill_page_budget > 0
+    ):
+        page_number = next_pending
+        backfill_pages = 0
+        while (
+            page_number <= total_pages
+            and backfill_pages < backfill_page_budget
+            and summary["pages_read"] < page_budget
+        ):
+            if not _manager_brsapi_quota_allows_request(latest_payload, reserve=50):
+                summary["quota_limited"] = True
+                break
+            page_payload = _manager_brsapi_get_page(
+                api_key, page_number, date_start, date_end
+            )
+            latest_payload = page_payload
+            summary["pages_read"] += 1
+            backfill_pages += 1
+            result = process_page(page_payload)
+            if result["all_known"] or result["length"] < 20:
+                next_pending = None
+                break
+            page_number += 1
+            next_pending = page_number
+        else:
+            if page_number > total_pages:
+                next_pending = None
+        if next_pending is not None and next_pending <= total_pages:
+            summary["pagination_truncated"] = True
+
+    if not backfill_done:
+        state_set("manager_brsapi_codal_backfill_page", next_pending)
+        backfill_done = next_pending is None
+        state_set("manager_brsapi_codal_backfill_done", backfill_done)
+    summary["backfill_pending"] = not backfill_done
+    summary["next_page"] = next_pending if not backfill_done else None
+    return summary
+
+
+def poll_manager_tsetmc_prepared_symbol(settings, watchlist):
+    """Use TSETMC's prepared Codal feed separately for every manager symbol."""
+    reports_seen = 0
+    for instrument in watchlist:
+        code = urllib.parse.quote(str(instrument["ins_code"]), safe="")
+        payload = api_json(f"{API_ROOT}/Codal/GetPreparedDataByInsCode/20/{code}")
+        reports = payload.get("preparedData")
+        if not isinstance(reports, list):
+            raise RuntimeError("فهرست آمادهٔ اطلاعیه‌های کدال برای نماد معتبر نیست.")
+        for report in reports:
+            if isinstance(report, dict):
+                if store_manager_prepared_codal(instrument["symbol"], report, settings):
+                    reports_seen += 1
+        time.sleep(0.35)
+    return {"provider": "tsetmc_prepared_symbol", "reports_seen": reports_seen}
+
+
+def poll_manager_tsetmc_prepared_global(settings, watchlist):
+    """Use TSETMC's latest global prepared Codal feed for the manager watchlist."""
+    payload = api_json(f"{API_ROOT}/Codal/GetPreparedData/100")
+    reports = payload.get("preparedData")
+    if not isinstance(reports, list):
+        raise RuntimeError("فهرست عمومی آمادهٔ اطلاعیه‌های کدال معتبر نیست.")
+    symbols = {normalize_symbol(item["symbol"]): item for item in watchlist}
+    reports_seen = 0
+    for report in reports:
+        if not isinstance(report, dict):
+            continue
+        symbol = codal_field(report, "symbol", "Symbol")
+        instrument = symbols.get(normalize_symbol(symbol))
+        if instrument is None:
+            continue
+        if store_manager_prepared_codal(instrument["symbol"], report, settings):
+            reports_seen += 1
+    return {"provider": "tsetmc_prepared_global", "reports_seen": reports_seen}
+
+
+def poll_codal(settings, watchlist):
+    """Run the manager's configured Codal provider chain in priority order."""
+    provider_settings = read_api_provider_settings()
+    enabled = set(provider_settings.get("codal_enabled", []))
+    order = [
+        provider_id for provider_id in provider_settings.get("codal_order", [])
+        if provider_id in enabled
+    ]
+    if not order:
+        raise RuntimeError("هیچ منبع فعالی برای دریافت اطلاعیه‌های کدال تنظیم نشده است.")
+
+    manager_codal_provider_baseline_epoch()
+    attempts = []
+    for provider_id in order:
+        try:
+            if provider_id == "brsapi_codal":
+                result = poll_manager_brsapi_codal(
+                    settings, watchlist, provider_settings
+                )
+            elif provider_id == "codal_search":
+                result = poll_codal_direct(settings, watchlist)
+            elif provider_id == "tsetmc_prepared_symbol":
+                result = poll_manager_tsetmc_prepared_symbol(settings, watchlist)
+            elif provider_id == "tsetmc_prepared_global":
+                result = poll_manager_tsetmc_prepared_global(settings, watchlist)
+            else:
+                continue
+            attempts.append({"provider": provider_id, "result": "ok"})
+            state_set("manager_codal_last_provider", provider_id)
+            state_set("manager_codal_last_attempts", attempts)
+            return result
+        except Exception as exc:
+            attempts.append({
+                "provider": provider_id,
+                "result": "error",
+                "error_type": type(exc).__name__,
+            })
+            state_set("manager_codal_last_attempts", attempts)
+            app.logger.warning(
+                "Manager Codal provider %s failed (%s)",
+                provider_id, type(exc).__name__,
+            )
+    summary = ", ".join(
+        f"{item['provider']}:{item['error_type']}"
+        for item in attempts
+    )
+    raise RuntimeError("تمام منابع دریافت اطلاعیه‌های کدال ناموفق بودند: " + summary)
+
+
 
 def monitor_cycle():
     settings = get_settings()
@@ -2238,6 +2614,7 @@ def api_providers_save():
             codal_enabled=enabled,
             brsapi_api_key=request.form.get("brsapi_api_key", ""),
             clear_brsapi_api_key=request.form.get("clear_brsapi_api_key") == "on",
+            brsapi_pages_per_cycle=request.form.get("brsapi_pages_per_cycle", "10"),
         )
         flash("تنظیمات APIها با موفقیت ذخیره شد؛ در چرخهٔ بعدی جمع‌آوری کدال اعمال می‌شود.", "success")
     except ApiProviderConfigurationError as exc:

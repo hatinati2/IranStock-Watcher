@@ -38,6 +38,36 @@ class ApiProviderSettingsTests(unittest.TestCase):
         self.assertFalse(public["brsapi_key_configured"])
         self.assertNotIn("brsapi_api_key", public)
 
+    def test_brsapi_pages_per_cycle_defaults_to_ten_and_can_be_increased(self):
+        defaults = read_api_provider_settings(self.path)
+        self.assertEqual(defaults["brsapi_pages_per_cycle"], 10)
+
+        saved = save_api_provider_settings(
+            self.path,
+            codal_order=list(CODAL_PROVIDER_IDS),
+            codal_enabled=["brsapi_codal"],
+            brsapi_api_key="test-key_123456789",
+            brsapi_pages_per_cycle=25,
+        )
+        self.assertEqual(saved["brsapi_pages_per_cycle"], 25)
+        self.assertEqual(
+            public_api_provider_settings(saved)["brsapi_pages_per_cycle"], 25
+        )
+        self.assertEqual(
+            read_api_provider_settings(self.path)["brsapi_pages_per_cycle"], 25
+        )
+
+    def test_brsapi_pages_per_cycle_must_be_between_two_and_one_hundred(self):
+        for value in (0, 1, 101):
+            with self.subTest(value=value):
+                with self.assertRaises(ApiProviderConfigurationError):
+                    save_api_provider_settings(
+                        self.path,
+                        codal_order=list(CODAL_PROVIDER_IDS),
+                        codal_enabled=["codal_search"],
+                        brsapi_pages_per_cycle=value,
+                    )
+
     def test_api_key_is_saved_with_owner_only_permissions_and_never_exposed(self):
         values = save_api_provider_settings(
             self.path,
@@ -443,6 +473,56 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
         self.assertEqual(result["unresolved_symbols"], [])
         self.assertEqual(result["fallback_source"], "codal_search")
         self.assertEqual(result["fallback_errors"], 0)
+
+    def test_configured_page_budget_allows_more_than_ten_pages_per_cycle(self):
+        save_api_provider_settings(
+            self.api_config,
+            codal_order=list(CODAL_PROVIDER_IDS),
+            codal_enabled=["brsapi_codal"],
+            brsapi_api_key="local-test-key-123456",
+            brsapi_pages_per_cycle=12,
+        )
+        future = jdatetime.date.today() + timedelta(days=1)
+        records = [
+            _api_record(
+                f"budget-{index}",
+                "فولاد",
+                f"اطلاعیه {index}",
+                datetime.combine(future.togregorian(), datetime.min.time()).replace(
+                    hour=12, tzinfo=TEHRAN_TZ
+                ),
+            )
+            for index in range(260)
+        ]
+        pages = {}
+        for page_number in range(1, 14):
+            start = (page_number - 1) * 20
+            pages[page_number] = _api_payload(
+                records[start:start + 20],
+                page=page_number,
+                count_pages=13,
+                used=page_number,
+            )
+        self.db.set_state("brsapi_codal_baseline_epoch", time.time() - 300)
+        session = FakeBrsApiSession(pages)
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
+            tsetmc_pause_seconds=0,
+            codal_pause_seconds=1,
+        )
+
+        result = collector.poll_brsapi_codal()
+
+        self.assertEqual(result["page_budget"], 12)
+        self.assertEqual(result["pages_read"], 12)
+        self.assertEqual(
+            [int(call[1]["params"]["page"]) for call in session.calls],
+            list(range(1, 13)),
+        )
+        self.assertTrue(result["pagination_truncated"])
 
     def test_provider_requests_are_separated_by_at_least_360_milliseconds(self):
         session = FakeBrsApiSession({

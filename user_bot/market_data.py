@@ -1202,6 +1202,9 @@ class UserMarketCollector:
         api_key = settings.get("brsapi_api_key", "")
         if not api_key:
             raise RuntimeError("BrsApi API key is not configured.")
+        page_budget = max(2, min(100, int(settings.get("brsapi_pages_per_cycle", 10) or 10)))
+        head_page_budget = (page_budget + 1) // 2
+        backfill_page_budget = page_budget - head_page_budget
 
         # This is a global feed and its pagination/seen-ID cursor is global.
         # Always process all subscribed symbols, even when called as fallback
@@ -1248,6 +1251,7 @@ class UserMarketCollector:
             "new_reports": 0,
             "deliveries_queued": 0,
             "pages_read": 0,
+            "page_budget": page_budget,
             "pagination_truncated": False,
             "backfill_pending": False,
             "quota_limited": False,
@@ -1345,7 +1349,7 @@ class UserMarketCollector:
             and total_pages > 1
         ):
             head_next_page = 2
-            last_head_page = min(total_pages, BRSAPI_HEAD_PAGES_PER_CYCLE)
+            last_head_page = min(total_pages, head_page_budget)
             for page_number in range(2, last_head_page + 1):
                 if latest_payload and not self._brsapi_quota_allows_request(latest_payload):
                     summary["quota_limited"] = True
@@ -1386,15 +1390,15 @@ class UserMarketCollector:
         if (
             next_pending is not None
             and next_pending <= total_pages
-            and summary["pages_read"] < (
-                BRSAPI_HEAD_PAGES_PER_CYCLE + BRSAPI_BACKFILL_PAGES_PER_CYCLE
-            )
+            and summary["pages_read"] < page_budget
+            and backfill_page_budget > 0
         ):
             page_number = next_pending
             backfill_pages = 0
             while (
                 page_number <= total_pages
-                and backfill_pages < BRSAPI_BACKFILL_PAGES_PER_CYCLE
+                and backfill_pages < backfill_page_budget
+                and summary["pages_read"] < page_budget
             ):
                 if latest_payload and not self._brsapi_quota_allows_request(latest_payload, reserve=50):
                     summary["quota_limited"] = True

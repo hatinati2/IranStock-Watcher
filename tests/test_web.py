@@ -1,5 +1,6 @@
 import io
 import os
+from datetime import timedelta
 import re
 import sqlite3
 import zipfile
@@ -11,6 +12,7 @@ TEST_DATA = tempfile.mkdtemp(prefix="iranstock-test-")
 os.environ["DATA_DIR"] = TEST_DATA
 os.environ["DB_PATH"] = os.path.join(TEST_DATA, "test.db")
 os.environ["USER_BOT_DB_PATH"] = os.path.join(TEST_DATA, "user-bot.sqlite3")
+os.environ["IRANSTOCK_API_PROVIDERS_PATH"] = os.path.join(TEST_DATA, "api-providers.json")
 os.environ["APP_PORT"] = "19085"
 os.environ["PANEL_PATH"] = "test-panel-path"
 os.environ["ADMIN_USER"] = "testadmin"
@@ -417,6 +419,180 @@ class WatcherWebTests(unittest.TestCase):
         ss = watcher.telegram_proxy({"telegram_proxy": f"ss://{ss_user}@example.com:8388"})
         self.assertEqual(ss["outbound"]["type"], "shadowsocks")
         self.assertEqual(ss["outbound"]["method"], "aes-128-gcm")
+
+    def test_api_provider_page_saves_configurable_brsapi_page_budget(self):
+        self.login()
+        providers = {
+            "version": 1,
+            "codal_order": [
+                "brsapi_codal", "codal_search",
+                "tsetmc_prepared_symbol", "tsetmc_prepared_global",
+            ],
+            "codal_enabled": ["brsapi_codal", "codal_search"],
+            "brsapi_api_key": "",
+            "brsapi_pages_per_cycle": 10,
+        }
+        with patch.object(watcher, "read_api_provider_settings", return_value=providers):
+            page = self.client.get(watcher.PANEL_PATH + "/api-providers")
+        self.assertIn('name="brsapi_pages_per_cycle" type="number" min="2" max="100"', page.get_data(as_text=True))
+        self.assertIn('value="10"', page.get_data(as_text=True))
+        match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        with patch.object(watcher, "save_api_provider_settings") as save:
+            response = self.client.post(watcher.PANEL_PATH + "/api-providers/save", data={
+                "csrf": csrf,
+                "priority_brsapi_codal": "1",
+                "priority_codal_search": "2",
+                "priority_tsetmc_prepared_symbol": "3",
+                "priority_tsetmc_prepared_global": "4",
+                "enabled_brsapi_codal": "on",
+                "enabled_codal_search": "on",
+                "brsapi_api_key": "",
+                "brsapi_pages_per_cycle": "25",
+            })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(save.call_args.kwargs["brsapi_pages_per_cycle"], "25")
+
+    def test_manager_brsapi_respects_page_budget_above_ten(self):
+        with watcher.db_connect() as con:
+            con.execute(
+                "INSERT INTO watchlist(ins_code,symbol,name,flow,added_at) VALUES(?,?,?,?,?)",
+                ("ins-manager-pages", "فولاد", "شرکت آزمایشی", "", "2026-12-16"),
+            )
+        settings = watcher.get_settings()
+        watchlist = watcher.get_watchlist()
+        tomorrow = watcher.jdatetime.date.today() + timedelta(days=1)
+        records = [
+            {
+                "tracing_no": f"manager-page-{index}",
+                "l18": "فولاد",
+                "l30": "شرکت آزمایشی",
+                "title": f"اطلاعیه {index}",
+                "date_publish": tomorrow.strftime("%Y-%m-%d"),
+                "time_publish": "12:00:00",
+                "link": f"https://www.codal.ir/ReportList.aspx?TracingNo=manager-page-{index}",
+            }
+            for index in range(260)
+        ]
+        pages = {}
+        for page_number in range(1, 14):
+            start = (page_number - 1) * 20
+            pages[page_number] = {
+                "successful": True,
+                "status": "success",
+                "count_page": 13,
+                "data": records[start:start + 20],
+                "account": {
+                    "usage_today": page_number,
+                    "usage_today_limit": 1000,
+                    "usage_5min": page_number,
+                    "usage_5min_limit": 300,
+                },
+            }
+        watcher.state_set("manager_codal_provider_baseline_epoch", watcher.time.time() - 3600)
+        providers = {
+            "brsapi_api_key": "test-key-not-real",
+            "brsapi_pages_per_cycle": 12,
+        }
+        def fake_page(api_key, page, date_start, date_end):
+            return pages[page]
+        with patch.object(watcher, "_manager_brsapi_get_page", side_effect=fake_page) as fetch:
+            result = watcher.poll_manager_brsapi_codal(settings, watchlist, providers)
+
+        self.assertEqual(result["page_budget"], 12)
+        self.assertEqual(result["pages_read"], 12)
+        self.assertEqual(
+            [call.args[1] for call in fetch.call_args_list],
+            list(range(1, 13)),
+        )
+        self.assertTrue(result["backfill_pending"])
+
+    def test_manager_codal_uses_brsapi_global_feed_and_manager_watchlist(self):
+        with watcher.db_connect() as con:
+            con.execute(
+                "INSERT INTO watchlist(ins_code,symbol,name,flow,added_at) VALUES(?,?,?,?,?)",
+                ("ins-manager-1", "فولاد", "شرکت آزمایشی", "", "2026-12-16"),
+            )
+        settings = watcher.get_settings()
+        watchlist = watcher.get_watchlist()
+        tomorrow = watcher.jdatetime.date.today() + timedelta(days=1)
+        payload = {
+            "successful": True,
+            "status": "success",
+            "count_page": 1,
+            "data": [{
+                "tracing_no": "manager-brsapi-1001",
+                "l18": "فولاد",
+                "l30": "شرکت آزمایشی",
+                "title": "اطلاعیه آزمایشی مدیر",
+                "date_publish": tomorrow.strftime("%Y-%m-%d"),
+                "time_publish": "12:00:00",
+                "link": "https://www.codal.ir/ReportList.aspx?search&TracingNo=manager-brsapi-1001",
+            }],
+            "account": {
+                "usage_today": 50, "usage_today_limit": 1000,
+                "usage_5min": 5, "usage_5min_limit": 300,
+            },
+        }
+        watcher.state_set("manager_codal_provider_baseline_epoch", watcher.time.time() - 3600)
+        providers = {
+            "codal_order": [
+                "brsapi_codal", "codal_search",
+                "tsetmc_prepared_symbol", "tsetmc_prepared_global",
+            ],
+            "codal_enabled": ["brsapi_codal", "codal_search"],
+            "brsapi_api_key": "test-key-not-real",
+            "brsapi_pages_per_cycle": 10,
+        }
+        with patch.object(watcher, "read_api_provider_settings", return_value=providers):
+            with patch.object(watcher, "_manager_brsapi_get_page", return_value=payload) as fetch:
+                result = watcher.poll_codal(settings, watchlist)
+
+        self.assertEqual(result["provider"], "brsapi_codal")
+        self.assertEqual(result["pages_read"], 1)
+        fetch.assert_called_once()
+        rows = watcher.get_message_rows()
+        self.assertTrue(any(
+            row["source"] == "codal"
+            and row["external_id"] == "manager-brsapi-1001"
+            and row["symbol"] == "فولاد"
+            for row in rows
+        ))
+
+    def test_manager_codal_provider_chain_falls_back_in_configured_order(self):
+        settings = watcher.get_settings()
+        watchlist = [{"ins_code": "ins-fallback", "symbol": "فولاد", "name": "", "flow": ""}]
+        providers = {
+            "codal_order": [
+                "brsapi_codal", "codal_search",
+                "tsetmc_prepared_symbol", "tsetmc_prepared_global",
+            ],
+            "codal_enabled": [
+                "brsapi_codal", "codal_search",
+                "tsetmc_prepared_symbol", "tsetmc_prepared_global",
+            ],
+            "brsapi_api_key": "test-key-not-real",
+            "brsapi_pages_per_cycle": 10,
+        }
+        with patch.object(watcher, "read_api_provider_settings", return_value=providers):
+            with patch.object(watcher, "poll_manager_brsapi_codal", side_effect=RuntimeError("brsapi down")):
+                with patch.object(watcher, "poll_codal_direct", side_effect=RuntimeError("codal timeout")):
+                    with patch.object(
+                        watcher, "poll_manager_tsetmc_prepared_symbol",
+                        return_value={"provider": "tsetmc_prepared_symbol", "reports_seen": 1},
+                    ) as prepared:
+                        with patch.object(watcher, "poll_manager_tsetmc_prepared_global") as global_feed:
+                            result = watcher.poll_codal(settings, watchlist)
+
+        self.assertEqual(result["provider"], "tsetmc_prepared_symbol")
+        prepared.assert_called_once()
+        global_feed.assert_not_called()
+        attempts = watcher.state_get("manager_codal_last_attempts", [])
+        self.assertEqual(
+            [item["provider"] for item in attempts],
+            ["brsapi_codal", "codal_search", "tsetmc_prepared_symbol"],
+        )
 
     def test_codal_archive_checks_page_one_for_each_selected_symbol(self):
         symbols = ["افق", "وگردش", "شپلی", "نور", "غفارس", "وسکاب"]
