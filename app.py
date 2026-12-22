@@ -893,7 +893,7 @@ def store_codal(symbol, report, settings):
         ])
         tracing = hashlib.sha1(material.encode()).hexdigest()
     title = clean(codal_field(report, "Title", "title")) or "اطلاعیه جدید کدال"
-    company = clean(codal_field(report, "CompanyName", "company"))
+    company = clean(codal_field(report, "CompanyName", "company", "name", "l30"))
     body = company
     link = clean(codal_field(report, "Url", "url"))
     if link and not link.startswith("http"):
