@@ -234,7 +234,7 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIsNotNone(match)
         csrf = match.group(1).decode()
         pool = (
-            "socks5h://first.example:1080\\n"
+            "socks5h://first.example:1080\n"
             "vless://11111111-1111-4111-8111-111111111111@second.example:443?security=tls"
         )
         response = self.client.post(
@@ -259,7 +259,7 @@ class WatcherWebTests(unittest.TestCase):
         self.login()
         watcher.save_settings({
             "telegram_proxy_pool": (
-                "socks5h://first.example:1080\\n"
+                "socks5h://first.example:1080\n"
                 "vless://11111111-1111-4111-8111-111111111111@second.example:443?security=tls"
             )
         })
