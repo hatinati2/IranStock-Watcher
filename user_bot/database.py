@@ -476,6 +476,15 @@ class UserBotDatabase:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def market_message_exists(self, *, source: str, external_id: str) -> bool:
+        """Check the durable deduplication key without creating a delivery."""
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT 1 FROM user_bot_messages WHERE source=? AND external_id=? LIMIT 1",
+                (str(source), str(external_id)),
+            ).fetchone()
+        return row is not None
+
     def enqueue_market_message(
         self,
         *,
