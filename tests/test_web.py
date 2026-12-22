@@ -501,6 +501,24 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(watcher.get_settings()["codal_interval"], "9999")
 
+    def test_manager_codal_failure_waits_full_configured_interval(self):
+        settings = {"codal_enabled": "1", "codal_interval": "3600"}
+        fixed_now = 1766448000.0
+        with patch.object(watcher, "get_settings", return_value=settings):
+            with patch.object(watcher, "get_watchlist", return_value=["فولاد"]):
+                with patch.object(watcher, "poll_tsetmc"):
+                    with patch.object(watcher, "poll_codal", side_effect=TimeoutError("Codal timeout")) as poll_codal:
+                        with patch.object(watcher, "state_get", return_value="0"):
+                            with patch.object(watcher, "state_set") as state_set:
+                                with patch.object(watcher.time, "time", return_value=fixed_now):
+                                    with patch.object(watcher, "report_alert"):
+                                        with patch.object(watcher, "resolve_alert"):
+                                            with patch.object(watcher, "dispatch_outbox"):
+                                                watcher.monitor_cycle()
+
+        poll_codal.assert_called_once_with(settings, ["فولاد"])
+        state_set.assert_any_call("codal_last_poll_epoch", fixed_now)
+
     def test_dashboard_shows_active_monitor_and_disables_start_button(self):
         class ActiveWorker:
             running = True
