@@ -1061,7 +1061,7 @@ def poll_manager_brsapi_codal(settings, watchlist, provider_settings):
     start_gregorian = parse_jalali(settings["start_date"])
     date_start = jdatetime.date.fromgregorian(date=start_gregorian).strftime("%Y-%m-%d")
     date_end = jalali_today_ascii().replace("/", "-")
-    page_budget = max(1, min(100, int(provider_settings.get("brsapi_pages_per_cycle", 10) or 10)))
+    page_budget = max(2, min(100, int(provider_settings.get("brsapi_pages_per_cycle", 10) or 10)))
     head_page_budget = (page_budget + 1) // 2
     backfill_page_budget = page_budget - head_page_budget
 
