@@ -1395,21 +1395,12 @@ class WatcherWebTests(unittest.TestCase):
         watcher.save_settings({"telegram_proxy": shared_proxy})
         seen = {}
 
-        class FakeProxyManager:
-            def __init__(self, raw, data_dir=None):
-                seen["raw_proxy"] = raw
-                seen["data_dir"] = data_dir
-
-            def start(self):
-                return "socks5h://127.0.0.1:18080"
-
-            def close(self):
-                seen["proxy_closed"] = True
+        fake_pool = object()
 
         class FakeAPI:
-            def __init__(self, supplied_token, proxy_url=None, timeout=None):
+            def __init__(self, supplied_token, proxy_pool=None, timeout=None):
                 seen["token"] = supplied_token
-                seen["api_proxy"] = proxy_url
+                seen["api_pool"] = proxy_pool
                 seen["timeout"] = timeout
 
             def get_me(self):
@@ -1426,7 +1417,7 @@ class WatcherWebTests(unittest.TestCase):
             def close(self):
                 seen["api_closed"] = True
 
-        with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+        with patch.object(watcher, "get_panel_telegram_proxy_pool", return_value=fake_pool):
             with patch.object(watcher, "TelegramBotAPI", FakeAPI):
                 csrf = self._user_bot_csrf()
                 response = self.client.post(
@@ -1434,12 +1425,10 @@ class WatcherWebTests(unittest.TestCase):
                     data={"csrf": csrf},
                 )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(seen["raw_proxy"], shared_proxy)
-        self.assertEqual(seen["api_proxy"], "socks5h://127.0.0.1:18080")
+        self.assertIs(seen["api_pool"], fake_pool)
         self.assertEqual(seen["membership"], ("@private_backups", 4242))
         self.assertEqual(seen["test_message"][0], "sendMessage")
         self.assertEqual(seen["test_message"][1]["chat_id"], "@private_backups")
-        self.assertTrue(seen["proxy_closed"])
         self.assertTrue(seen["api_closed"])
 
         page = self.client.get(watcher.PANEL_PATH + "/full-backup")
@@ -1455,20 +1444,12 @@ class WatcherWebTests(unittest.TestCase):
         watcher.save_settings({"telegram_proxy": "https://proxy.example.com:8443"})
         seen = {}
 
-        class FakeProxyManager:
-            def __init__(self, raw, data_dir=None):
-                seen["raw_proxy"] = raw
-
-            def start(self):
-                return "socks5h://127.0.0.1:18081"
-
-            def close(self):
-                seen["proxy_closed"] = True
+        fake_pool = object()
 
         class FakeAPI:
-            def __init__(self, supplied_token, proxy_url=None, timeout=None):
+            def __init__(self, supplied_token, proxy_pool=None, timeout=None):
                 seen["token"] = supplied_token
-                seen["proxy_url"] = proxy_url
+                seen["proxy_pool"] = proxy_pool
                 seen["timeout"] = timeout
 
             def send_document(self, chat_id, filename, payload, caption=""):
@@ -1479,17 +1460,15 @@ class WatcherWebTests(unittest.TestCase):
                 seen["api_closed"] = True
 
         with patch.object(watcher, "_full_backup_bytes", return_value=b"PK\\x03\\x04backup"):
-            with patch.object(watcher, "TelegramProxyManager", FakeProxyManager):
+            with patch.object(watcher, "get_panel_telegram_proxy_pool", return_value=fake_pool):
                 with patch.object(watcher, "TelegramBotAPI", FakeAPI):
                     result = watcher.send_full_backup_to_telegram()
 
-        self.assertEqual(seen["raw_proxy"], "https://proxy.example.com:8443")
-        self.assertEqual(seen["proxy_url"], "socks5h://127.0.0.1:18081")
+        self.assertIs(seen["proxy_pool"], fake_pool)
         self.assertEqual(seen["token"], token)
         self.assertEqual(seen["document"][0], "-1001234567890")
         self.assertEqual(seen["document"][2], b"PK\\x03\\x04backup")
         self.assertEqual(result["message_id"], 99)
-        self.assertTrue(seen["proxy_closed"])
         self.assertTrue(seen["api_closed"])
 
     def test_full_backup_sender_rejects_documents_over_telegram_limit(self):
