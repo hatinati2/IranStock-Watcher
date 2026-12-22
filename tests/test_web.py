@@ -1054,9 +1054,9 @@ class WatcherWebTests(unittest.TestCase):
         csrf = self._user_bot_csrf()
 
         class FakeAPI:
-            def __init__(self, token, proxy_url=None):
+            def __init__(self, token, proxy_pool=None):
                 self.token = token
-                self.proxy_url = proxy_url
+                self.proxy_pool = proxy_pool
 
             def close(self):
                 return None
