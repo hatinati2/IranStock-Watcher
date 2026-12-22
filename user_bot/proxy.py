@@ -802,7 +802,10 @@ class TelegramProxyPoolManager:
         last_error = None
         attempts = len(self._ready_indexes)
         for _ in range(attempts):
-            index, proxy_url = self.current(exclude=tried)
+            try:
+                index, proxy_url = self.current(exclude=tried)
+            except TelegramProxyError:
+                break
             tried.add(index)
             options = dict(request_options)
             options["proxies"] = (
