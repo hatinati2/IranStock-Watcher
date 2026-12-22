@@ -51,8 +51,8 @@
       </div>
       <div class="panel-body">
         <p class="note">
-          منابع این بخش همگی برای دریافت اطلاعیه‌های کدال ربات کاربران هستند؛ ترتیب تعیین می‌کند ربات از کدام منبع شروع کند و در صورت خطای منبع، سراغ منبع فعال بعدی برود.
-          پایشگر مدیر و جمع‌آوری پیام ناظر TSETMC فعلاً مسیر مستقل خودشان را دارند؛ APIهای مربوط به داده‌های متفاوت، مثل قیمت بازار یا پیام ناظر، نباید در زنجیرهٔ جایگزین کدال قرار بگیرند.
+          این زنجیره برای پایش کدال داشبورد مدیر و ربات کاربران استفاده می‌شود؛ ترتیب تعیین می‌کند از کدام منبع شروع شود و در صورت خطا، سراغ منبع فعال بعدی برود.
+          دریافت پیام ناظر و اطلاعات قیمت TSETMC همچنان مسیر مستقل دارد و با منابع جایگزین اطلاعیه‌های کدال مخلوط نمی‌شود.
         </p>
 
         <form method="post" action="{{ url_for('panel.api_providers_save') }}" class="settings-form">
@@ -89,6 +89,15 @@
               </div>
             {% endfor %}
           </div>
+
+          <section class="panel">
+            <div class="panel-body">
+              <label for="brsapi-pages-per-cycle">تعداد صفحات BrsApi در هر چرخه</label>
+              <input id="brsapi-pages-per-cycle" name="brsapi_pages_per_cycle" type="number" min="1" max="100"
+                     value="{{ config.brsapi_pages_per_cycle }}" required>
+              <small class="note">هر صفحه حداکثر ۲۰ اطلاعیه دارد. این عدد بودجهٔ مجموع درخواست‌های صفحه‌ای در هر چرخه برای پایش کدال مدیر و کاربران است؛ بازهٔ مجاز ۱ تا ۱۰۰ صفحه.</small>
+            </div>
+          </section>
 
           <section class="panel">
             <div class="config-panel-heading">
