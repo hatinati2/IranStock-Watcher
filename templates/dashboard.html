@@ -205,13 +205,18 @@
               <label>کانال اطلاعیه‌های کدال</label>
               <input name="telegram_codal_channel_id" value="{{ settings.telegram_codal_channel_id }}" placeholder="@Codal_Channel یا -100...">
               <p class="note">پیام‌های ناظر فقط به کانال اول و اطلاعیه‌های کدال فقط به کانال دوم ارسال می‌شوند. چت شخصی، در صورت تنظیم، هر دو نوع پیام را دریافت می‌کند.</p>
-              <label>لینک پراکسی یا کانفیگ</label>
-              <textarea name="telegram_proxy" rows="3" placeholder="socks5://... یا vless://... یا hysteria2://... یا لینک t.me/proxy">{{ settings.telegram_proxy }}</textarea>
+              <label>فهرست پراکسی‌های تلگرام (هر خط یک مسیر، به‌ترتیب اولویت)</label>
+              <textarea name="telegram_proxy_pool" rows="6" dir="ltr" spellcheck="false" placeholder="socks5h://user:pass@host:1080&#10;vless://UUID@host:443?security=reality&amp;sni=example.com&amp;pbk=...&#10;https://user:pass@host:8443">{{ settings.telegram_proxy_pool }}</textarea>
+              <small class="note">حداکثر ۸ مسیر. مسیر اول اولویت اصلی است؛ در خطای شبکه مسیر بعدی امتحان می‌شود و مسیر خراب پس از ۵ دقیقه دوباره آزمایش خواهد شد. برای استفاده مستقیم، عبارت direct را در یک خط قرار بده. HTTP(S)، SOCKS، VLESS، VMess، Trojan، Shadowsocks، TUIC و Hysteria2 پشتیبانی می‌شوند. MTProxy فقط به‌صورت تک‌مسیر برای ارسال‌های سازگار قدیمی قابل استفاده است و در فهرست چندپراکسی ترکیب نمی‌شود.</small>
               <div class="two-col">
                 <div><label>API ID (فقط MTProxy)</label><input name="telegram_api_id" value="{{ settings.telegram_api_id }}"></div>
                 <div><label>API Hash (فقط MTProxy)</label><input name="telegram_api_hash" type="password" value="{{ settings.telegram_api_hash }}" autocomplete="off"></div>
               </div>
               <button class="primary full" type="submit">ذخیره تنظیمات تلگرام</button>
+            </form>
+            <form method="post" action="{{ url_for('panel.test_telegram_proxies') }}" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="secondary full" type="submit">آزمایش تک‌تک پراکسی‌ها (بدون ارسال پیام)</button>
             </form>
             <form method="post" action="{{ url_for('panel.test_telegram') }}" class="inline-form">
               <input type="hidden" name="csrf" value="{{ csrf }}">
