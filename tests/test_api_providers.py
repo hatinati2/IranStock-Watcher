@@ -359,6 +359,7 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
         )
         self.assertEqual(result["failed_symbols"], ["B"])
         self.assertEqual(result["unresolved_symbols"], [])
+        self.assertEqual(result["fallback_source"], "codal_search")
         self.assertEqual(result["fallback_errors"], 0)
 
     def test_provider_requests_are_separated_by_at_least_360_milliseconds(self):
