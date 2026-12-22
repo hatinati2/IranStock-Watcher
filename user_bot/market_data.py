@@ -1623,7 +1623,7 @@ class UserMarketCollector:
                     summary["deliveries_queued"] += result["deliveries_queued"]
                     summary["errors"] += result["errors"]
                     global_fallback_errors = result["errors"]
-                        if result["errors"] == 0:
+                    if result["errors"] == 0:
                         pending_keys.clear()
                     summary["provider_attempts"].append({
                         "provider": provider_id,
