@@ -188,6 +188,7 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
             self.db,
             session=session,
             api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
             tsetmc_pause_seconds=0,
             codal_pause_seconds=1,
         )
@@ -221,6 +222,7 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
             self.db,
             session=session,
             api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
             tsetmc_pause_seconds=0,
             codal_pause_seconds=1,
         )
@@ -239,6 +241,7 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
             self.db,
             session=session,
             api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
             tsetmc_pause_seconds=0,
             codal_pause_seconds=1,
         )
@@ -259,6 +262,7 @@ class BrsApiCodalCollectorTests(unittest.TestCase):
             self.db,
             session=session,
             api_providers_config_path=str(self.api_config),
+            api_providers_gate_path=str(self.root / "brsapi-request.lock"),
             tsetmc_pause_seconds=0,
             codal_pause_seconds=1,
         )
