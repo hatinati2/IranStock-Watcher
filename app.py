@@ -44,6 +44,13 @@ from user_bot.configuration import (
 )
 from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.proxy import TelegramProxyError, TelegramProxyManager, parse_telegram_proxy
+from user_bot.api_providers import (
+    BRsAPI_CODAL_URL,
+    ApiProviderConfigurationError,
+    read_api_provider_settings,
+    save_api_provider_settings,
+    public_api_provider_settings,
+)
 from full_backup import (
     MAX_BACKUP_BYTES,
     FullBackupError,
@@ -2138,6 +2145,132 @@ def full_backup_apply_command() -> str:
         " ".join(shlex.quote(part) for part in command)
         for command in commands
     )
+
+
+def brsapi_connection_test() -> dict:
+    """Perform exactly one BrsApi request and return secret-free account metadata."""
+    config = read_api_provider_settings()
+    api_key = config.get("brsapi_api_key", "")
+    if not api_key:
+        raise ApiProviderConfigurationError("ابتدا کلید BrsApi را ذخیره کن.")
+    try:
+        response = requests.get(
+            BRsAPI_CODAL_URL,
+            params={"key": api_key, "page": 1, "date_field": "date_publish"},
+            timeout=15,
+            headers={"Accept": "application/json"},
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError("ارتباط با BrsApi برقرار نشد (" + type(exc).__name__ + ").") from None
+    try:
+        payload = response.json()
+    except ValueError:
+        raise RuntimeError("پاسخ BrsApi از نوع JSON معتبر نبود؛ وضعیت اشتراک یا دسترسی را بررسی کن.") from None
+    if not isinstance(payload, dict):
+        raise RuntimeError("ساختار پاسخ BrsApi معتبر نیست.")
+    status = str(payload.get("status", ""))
+    successful = payload.get("successful") is True
+    if response.status_code != 200 or not successful or status not in {"success", "no_data"}:
+        safe_status = status or "unknown"
+        safe_http = int(response.status_code)
+        messages = {
+            "unauthorized": "کلید یا دسترسی BrsApi معتبر نیست.",
+            "payment_required": "سهمیه یا دسترسی اشتراک BrsApi کافی نیست.",
+            "rate_limit": "محدودیت درخواست BrsApi فعال شده است.",
+            "invalid_param": "پارامتر آزمایش اتصال توسط BrsApi پذیرفته نشد.",
+        }
+        raise RuntimeError(messages.get(
+            safe_status, f"BrsApi پاسخ موفق نداد (HTTP {safe_http}، وضعیت {safe_status})."
+        ))
+    account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
+    return {
+        "status": status,
+        "count_announcement": int(payload.get("count_announcement", 0) or 0),
+        "count_page": int(payload.get("count_page", 0) or 0),
+        "usage_today": account.get("usage_today"),
+        "usage_today_limit": account.get("usage_today_limit"),
+        "usage_5min": account.get("usage_5min"),
+        "usage_5min_limit": account.get("usage_5min_limit"),
+    }
+
+
+@bp.route("/api-providers")
+@login_required
+def api_providers_page():
+    values = read_api_provider_settings()
+    return render_template(
+        "api_providers.html",
+        csrf=csrf_token(),
+        panel_path=PANEL_PATH,
+        config=public_api_provider_settings(values),
+    )
+
+
+@bp.route("/api-providers/save", methods=["POST"])
+@login_required
+def api_providers_save():
+    try:
+        provider_ids = (
+            "brsapi_codal",
+            "codal_search",
+            "tsetmc_prepared_symbol",
+            "tsetmc_prepared_global",
+        )
+        priorities = {}
+        for provider_id in provider_ids:
+            raw = request.form.get("priority_" + provider_id, "").strip()
+            priority = int(raw)
+            if priority not in {1, 2, 3, 4}:
+                raise ApiProviderConfigurationError("اولویت هر منبع باید بین ۱ تا ۴ باشد.")
+            priorities[provider_id] = priority
+        if sorted(priorities.values()) != [1, 2, 3, 4]:
+            raise ApiProviderConfigurationError("اولویت‌ها نباید تکراری باشند و باید از ۱ تا ۴ کامل شوند.")
+        order = sorted(provider_ids, key=lambda provider_id: priorities[provider_id])
+        enabled = [
+            provider_id for provider_id in provider_ids
+            if request.form.get("enabled_" + provider_id) == "on"
+        ]
+        save_api_provider_settings(
+            codal_order=order,
+            codal_enabled=enabled,
+            brsapi_api_key=request.form.get("brsapi_api_key", ""),
+            clear_brsapi_api_key=request.form.get("clear_brsapi_api_key") == "on",
+        )
+        flash("تنظیمات APIها با موفقیت ذخیره شد؛ در چرخهٔ بعدی جمع‌آوری کدال اعمال می‌شود.", "success")
+    except ApiProviderConfigurationError as exc:
+        flash(str(exc), "error")
+    except (TypeError, ValueError):
+        flash("اولویت‌ها باید عددی، یکتا و بین ۱ تا ۴ باشند.", "error")
+    except Exception as exc:
+        app.logger.warning("API-provider settings save failed (type=%s)", type(exc).__name__)
+        flash("ذخیره تنظیمات APIها ناموفق بود.", "error")
+    return redirect(url_for("panel.api_providers_page"))
+
+
+@bp.route("/api-providers/test/brsapi", methods=["POST"])
+@login_required
+def api_providers_test_brsapi():
+    try:
+        result = brsapi_connection_test()
+        today = (
+            f"مصرف روزانه: {result['usage_today']}/{result['usage_today_limit']}"
+            if result["usage_today"] is not None and result["usage_today_limit"] is not None
+            else "سهمیه روزانه در پاسخ موجود نبود"
+        )
+        five_min = (
+            f"مصرف پنج‌دقیقه‌ای: {result['usage_5min']}/{result['usage_5min_limit']}"
+            if result["usage_5min"] is not None and result["usage_5min_limit"] is not None
+            else "سهمیه پنج‌دقیقه‌ای در پاسخ موجود نبود"
+        )
+        flash(
+            f"اتصال BrsApi موفق بود؛ {today} · {five_min}. "
+            f"تعداد اطلاعیه‌های منطبق: {result['count_announcement']}.",
+            "success",
+        )
+    except Exception as exc:
+        app.logger.warning("BrsApi connection test failed (type=%s)", type(exc).__name__)
+        flash("آزمایش BrsApi ناموفق بود: " + str(exc), "error")
+    return redirect(url_for("panel.api_providers_page"))
 
 
 @bp.route("/full-backup")
