@@ -1554,20 +1554,18 @@ def update_settings():
         # The settings panel and Telegram panel are separate forms. Only update
         # the group that was submitted so saving one never clears the other.
         if "telegram_token" in request.form:
+            submitted_proxy_pool = request.form.get(
+                "telegram_proxy_pool", request.form.get("telegram_proxy", "")
+            ).strip()
+            parsed_proxy_pool = parse_telegram_proxy_pool(submitted_proxy_pool)
+            normalized_proxy_pool = "\\n".join(parsed_proxy_pool)
             values = {
                 "telegram_token": request.form.get("telegram_token", "").strip(),
                 "telegram_chat_id": request.form.get("telegram_chat_id", "").strip(),
                 "telegram_tsetmc_channel_id": request.form.get("telegram_tsetmc_channel_id", "").strip(),
                 "telegram_codal_channel_id": request.form.get("telegram_codal_channel_id", "").strip(),
-                "telegram_proxy_pool": request.form.get(
-                    "telegram_proxy_pool", request.form.get("telegram_proxy", "")
-                ).strip(),
-                "telegram_proxy": (
-                    request.form.get("telegram_proxy_pool", request.form.get("telegram_proxy", ""))
-                    .strip().splitlines()[0].strip()
-                    if request.form.get("telegram_proxy_pool", request.form.get("telegram_proxy", "")).strip()
-                    else ""
-                ),
+                "telegram_proxy_pool": normalized_proxy_pool,
+                "telegram_proxy": parsed_proxy_pool[0],
                 "telegram_api_id": request.form.get("telegram_api_id", "").strip(),
                 "telegram_api_hash": request.form.get("telegram_api_hash", "").strip(),
             }
