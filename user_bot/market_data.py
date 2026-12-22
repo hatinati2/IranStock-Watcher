@@ -1196,7 +1196,7 @@ class UserMarketCollector:
             "Url": item.get("link") or "",
         }
 
-    def poll_brsapi_codal(self, target_symbols: set[str] | None = None) -> dict:
+    def poll_brsapi_codal(self) -> dict:
         """Read the latest global Codal feed through BrsApi with a bounded cursor."""
         settings = read_api_provider_settings(self.api_providers_config_path)
         api_key = settings.get("brsapi_api_key", "")
@@ -1486,7 +1486,7 @@ class UserMarketCollector:
             ]
             if provider_id == "brsapi_codal":
                 try:
-                    result = self.poll_brsapi_codal(target_symbols=pending_keys)
+                    result = self.poll_brsapi_codal()
                     summary["new_reports"] += result["new_reports"]
                     summary["deliveries_queued"] += result["deliveries_queued"]
                     summary["provider_attempts"].append({
