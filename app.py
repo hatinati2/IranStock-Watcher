@@ -571,7 +571,7 @@ def telegram_proxy_pool_text(settings):
         raw = settings.get("telegram_proxy", "")
     value = str(raw or "").strip()
     try:
-        return "\\n".join(parse_telegram_proxy_pool(value))
+        return "\n".join(parse_telegram_proxy_pool(value))
     except Exception:
         # Keep invalid input visible to the admin so the save/test action can
         # report the precise validation error instead of silently discarding it.
@@ -2584,7 +2584,7 @@ def full_backup_apply_command() -> str:
         ["sudo", "rm", "-f", "--", str(stage_manager), str(stage_user_bot),
          str(stage_config), str(stage_environment)],
     ]
-    return " && \\\n".join(
+    return " && \\n".join(
         " ".join(shlex.quote(part) for part in command)
         for command in commands
     )
