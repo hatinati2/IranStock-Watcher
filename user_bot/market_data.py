@@ -1564,6 +1564,8 @@ class UserMarketCollector:
 
             if provider_id == "tsetmc_prepared_symbol":
                 failed = []
+                reports_before_provider = summary["new_reports"]
+                deliveries_before_provider = summary["deliveries_queued"]
                 for instrument in pending_instruments:
                     try:
                         result = self._poll_codal_prepared_symbol(instrument)
@@ -1601,12 +1603,10 @@ class UserMarketCollector:
                     first_successful_provider = provider_id
                 if provider_id != primary_provider:
                     fallback_provider_used = True
-                    fallback_new_reports += sum(
-                        1 for entry in summary["provider_attempts"]
-                        if entry.get("provider") == provider_id and entry.get("result") == "ok"
-                    ) * 0
-                    # Add only the deliveries created in this provider step.
-                    fallback_deliveries_queued += result["deliveries_queued"] if False else 0
+                    fallback_new_reports += summary["new_reports"] - reports_before_provider
+                    fallback_deliveries_queued += (
+                        summary["deliveries_queued"] - deliveries_before_provider
+                    )
                 fallback_source = provider_id
                 continue
 
@@ -1615,6 +1615,8 @@ class UserMarketCollector:
                     pending_keys.clear()
                     break
                 try:
+                    reports_before_provider = summary["new_reports"]
+                    deliveries_before_provider = summary["deliveries_queued"]
                     result = self._poll_codal_prepared_global(pending_instruments)
                     summary["new_reports"] += result["new_reports"]
                     summary["deliveries_queued"] += result["deliveries_queued"]
@@ -1632,6 +1634,10 @@ class UserMarketCollector:
                         first_successful_provider = provider_id
                     if provider_id != primary_provider:
                         fallback_provider_used = True
+                        fallback_new_reports += summary["new_reports"] - reports_before_provider
+                        fallback_deliveries_queued += (
+                            summary["deliveries_queued"] - deliveries_before_provider
+                        )
                         fallback_source = (
                             "tsetmc_by_inscode+global"
                             if tsetmc_symbol_used else provider_id
@@ -1659,6 +1665,8 @@ class UserMarketCollector:
         summary["fallback_source"] = (
             "tsetmc_by_inscode+global"
             if tsetmc_symbol_used and tsetmc_global_used
+            else "tsetmc_by_inscode" if tsetmc_symbol_used
+            else "tsetmc_global" if tsetmc_global_used
             else fallback_source or first_successful_provider or "none"
         )
         summary["fallback_new_reports"] = fallback_new_reports
