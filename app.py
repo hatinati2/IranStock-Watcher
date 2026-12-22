@@ -2067,7 +2067,6 @@ def verify_full_backup_telegram_config() -> None:
     finally:
         if api is not None:
             api.close()
-        proxy_manager.close()
 
 
 
@@ -3087,7 +3086,6 @@ def user_bot_test():
         finally:
             if api is not None:
                 api.close()
-            proxy_manager.close()
     except (UserBotConfigurationError, TelegramProxyError) as exc:
         flash(str(exc), "error")
     except Exception as exc:
