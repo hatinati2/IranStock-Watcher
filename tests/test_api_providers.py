@@ -38,6 +38,36 @@ class ApiProviderSettingsTests(unittest.TestCase):
         self.assertFalse(public["brsapi_key_configured"])
         self.assertNotIn("brsapi_api_key", public)
 
+    def test_brsapi_pages_per_cycle_defaults_to_ten_and_can_be_increased(self):
+        defaults = read_api_provider_settings(self.path)
+        self.assertEqual(defaults["brsapi_pages_per_cycle"], 10)
+
+        saved = save_api_provider_settings(
+            self.path,
+            codal_order=list(CODAL_PROVIDER_IDS),
+            codal_enabled=["brsapi_codal"],
+            brsapi_api_key="test-key_123456789",
+            brsapi_pages_per_cycle=25,
+        )
+        self.assertEqual(saved["brsapi_pages_per_cycle"], 25)
+        self.assertEqual(
+            public_api_provider_settings(saved)["brsapi_pages_per_cycle"], 25
+        )
+        self.assertEqual(
+            read_api_provider_settings(self.path)["brsapi_pages_per_cycle"], 25
+        )
+
+    def test_brsapi_pages_per_cycle_must_be_between_one_and_one_hundred(self):
+        for value in (0, 101):
+            with self.subTest(value=value):
+                with self.assertRaises(ApiProviderConfigurationError):
+                    save_api_provider_settings(
+                        self.path,
+                        codal_order=list(CODAL_PROVIDER_IDS),
+                        codal_enabled=["codal_search"],
+                        brsapi_pages_per_cycle=value,
+                    )
+
     def test_api_key_is_saved_with_owner_only_permissions_and_never_exposed(self):
         values = save_api_provider_settings(
             self.path,
