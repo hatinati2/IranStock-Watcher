@@ -961,7 +961,7 @@ def monitor_cycle():
         resolve_alert("panel.collector.tsetmc", "دریافت اطلاعات TSETMC به حالت عادی برگشت.")
     if settings.get("codal_enabled") == "1":
         last_codal = float(state_get("codal_last_poll_epoch", 0) or 0)
-        codal_interval = max(60, min(1800, int(settings.get("codal_interval", "120") or 120)))
+        codal_interval = max(60, min(9999, int(settings.get("codal_interval", "120") or 120)))
         if time.time() - last_codal >= codal_interval:
             try:
                 poll_codal(settings, watchlist)
@@ -1136,7 +1136,7 @@ def update_settings():
             values = {
                 "start_date": start_date,
                 "poll_interval": str(max(20, min(600, int(request.form.get("poll_interval", "45"))))),
-                "codal_interval": str(max(60, min(1800, int(request.form.get("codal_interval", "120"))))),
+                "codal_interval": str(max(60, min(9999, int(request.form.get("codal_interval", "120"))))),
                 "codal_enabled": "1" if request.form.get("codal_enabled") == "on" else "0",
                 "send_history": "1" if request.form.get("send_history") == "on" else "0",
                 "include_keywords": request.form.get("include_keywords", "").strip(),

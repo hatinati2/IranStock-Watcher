@@ -167,7 +167,7 @@
               <small class="date-hint">تقویم کاملاً شمسی است؛ ماه‌ها و روزهای هفته از شنبه تا جمعه نمایش داده می‌شوند.</small>
               <div class="two-col">
                 <div><label>فاصله TSETMC (ثانیه)</label><input name="poll_interval" type="number" min="20" max="600" value="{{ settings.poll_interval }}"></div>
-                <div><label>فاصله کدال (ثانیه)</label><input name="codal_interval" type="number" min="60" max="1800" value="{{ settings.codal_interval }}"></div>
+                <div><label>فاصله کدال (ثانیه)</label><input name="codal_interval" type="number" min="60" max="9999" value="{{ settings.codal_interval }}"></div>
               </div>
               <label class="check-line"><input type="checkbox" name="send_history" {% if settings.send_history == '1' %}checked{% endif %}> ارسال سوابق TSETMC از تاریخ انتخابی</label>
               <label class="check-line"><input type="checkbox" name="codal_enabled" {% if settings.codal_enabled == '1' %}checked{% endif %}> پایش کدال برای نمادهای انتخاب‌شده</label>
