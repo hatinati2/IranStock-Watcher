@@ -114,6 +114,13 @@ def brsapi_request_slot(
                 )
                 if remaining:
                     time.sleep(remaining)
+                # Persist the request start before network I/O so a hard
+                # process termination still leaves a safe next-request time.
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"{time.time():.6f}\n")
+                handle.flush()
+                os.fsync(handle.fileno())
                 try:
                     yield
                 finally:
