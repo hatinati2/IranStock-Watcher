@@ -227,6 +227,63 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(watcher.normalize_symbol("وسكاب"), watcher.normalize_symbol("وسکاب"))
 
 
+    def test_admin_can_save_a_priority_ordered_telegram_proxy_pool(self):
+        self.login()
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        pool = (
+            "socks5h://first.example:1080\\n"
+            "vless://11111111-1111-4111-8111-111111111111@second.example:443?security=tls"
+        )
+        response = self.client.post(
+            watcher.PANEL_PATH + "/settings",
+            data={
+                "csrf": csrf,
+                "telegram_token": "123456:TEST_TOKEN",
+                "telegram_chat_id": "111111",
+                "telegram_tsetmc_channel_id": "-100222222",
+                "telegram_codal_channel_id": "",
+                "telegram_proxy_pool": pool,
+                "telegram_api_id": "",
+                "telegram_api_hash": "",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        settings = watcher.get_settings()
+        self.assertEqual(settings["telegram_proxy_pool"], pool)
+        self.assertEqual(settings["telegram_proxy"], "socks5h://first.example:1080")
+
+    def test_admin_can_test_every_proxy_without_sending_a_message(self):
+        self.login()
+        watcher.save_settings({
+            "telegram_proxy_pool": (
+                "socks5h://first.example:1080\\n"
+                "vless://11111111-1111-4111-8111-111111111111@second.example:443?security=tls"
+            )
+        })
+        page = self.client.get(watcher.PANEL_PATH + "/")
+        match = re.search(rb'name="csrf" value="([^"]+)"', page.data)
+        self.assertIsNotNone(match)
+        csrf = match.group(1).decode()
+        with patch.object(watcher.TelegramProxyManager, "start", return_value=None):
+            with patch.object(
+                watcher.TelegramBotAPI, "get_me",
+                side_effect=[
+                    {"id": 101, "is_bot": True},
+                    {"id": 101, "is_bot": True},
+                ],
+            ) as get_me:
+                response = self.client.post(
+                    watcher.PANEL_PATH + "/test/telegram/proxies",
+                    data={"csrf": csrf},
+                )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(get_me.call_count, 2)
+        dashboard = self.client.get(watcher.PANEL_PATH + "/").get_data(as_text=True)
+        self.assertIn("۲ از ۲", dashboard)
+
     def test_tsetmc_and_codal_messages_route_to_separate_channels(self):
         settings = {
             "telegram_token": "123456:TEST_TOKEN",
