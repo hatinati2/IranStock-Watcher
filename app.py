@@ -1532,6 +1532,7 @@ def dashboard():
         watchlist=get_watchlist(), messages=get_message_rows(),
         running=get_worker().running, panel_path=PANEL_PATH,
         pending_count=pending_count(),
+        proxy_pool_test_summary=state_get("telegram_proxy_pool_last_test", {}),
     )
 
 
@@ -3232,11 +3233,19 @@ def test_telegram_proxies():
         labels = telegram_proxy_pool_summary(raw)
         results = []
         healthy = 0
+        tested = 0
         for index, proxy_raw in enumerate(entries):
             label = labels[index]["label"]
             parsed = parse_telegram_proxy(proxy_raw)
+            result = {
+                "index": index + 1,
+                "label": label,
+                "ok": False,
+                "status": "بررسی‌نشده",
+            }
             if parsed.get("kind") == "mtproto":
-                results.append(f"مسیر {index + 1} ({label}): نیازمند آزمون اختصاصی MTProto")
+                result["status"] = "نیازمند آزمون اختصاصی MTProto"
+                results.append(result)
                 continue
             manager = TelegramProxyManager(proxy_raw, data_dir=DATA_DIR)
             api = None
@@ -3251,20 +3260,34 @@ def test_telegram_proxies():
                 if not isinstance(identity, dict) or not identity.get("id") or not identity.get("is_bot"):
                     raise RuntimeError("invalid_bot_identity")
                 healthy += 1
-                results.append(f"مسیر {index + 1} ({label}): سالم")
+                tested += 1
+                result["ok"] = True
+                result["status"] = "سالم"
             except Exception as exc:
-                results.append(
-                    f"مسیر {index + 1} ({label}): ناموفق ({type(exc).__name__})"
-                )
+                tested += 1
+                result["status"] = f"ناموفق ({type(exc).__name__})"
             finally:
                 if api is not None:
                     api.close()
                 manager.close()
-        detail = " | ".join(results)
+            results.append(result)
+
+        summary = {
+            "tested_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "healthy": healthy,
+            "tested": tested,
+            "total": len(entries),
+            "results": results,
+        }
+        state_set("telegram_proxy_pool_last_test", summary)
+        detail = " | ".join(
+            f"مسیر {item['index']} ({item['label']}): {item['status']}"
+            for item in results
+        )
         if healthy:
             flash(
-                f"آزمایش مسیرها تمام شد؛ {healthy} از {len(entries)} مسیر سالم بود. {detail}",
-                "success" if healthy == len(entries) else "warning",
+                f"آزمایش مسیرها تمام شد؛ {healthy} از {tested} مسیر قابل‌آزمایش سالم بود. {detail}",
+                "success" if healthy == tested and tested == len(entries) else "warning",
             )
         else:
             flash("هیچ مسیر Bot API سالمی پیدا نشد. " + detail, "error")
