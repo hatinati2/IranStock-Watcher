@@ -1,5 +1,6 @@
 import io
 import os
+from datetime import timedelta
 import re
 import sqlite3
 import zipfile
@@ -426,7 +427,7 @@ class WatcherWebTests(unittest.TestCase):
             )
         settings = watcher.get_settings()
         watchlist = watcher.get_watchlist()
-        tomorrow = watcher.jdatetime.date.today() + watcher.jdatetime.timedelta(days=1)
+        tomorrow = watcher.jdatetime.date.today() + timedelta(days=1)
         payload = {
             "successful": True,
             "status": "success",
@@ -447,7 +448,10 @@ class WatcherWebTests(unittest.TestCase):
         }
         watcher.state_set("manager_brsapi_codal_baseline_epoch", watcher.time.time() - 3600)
         providers = {
-            "codal_order": list(watcher.read_api_provider_settings()["codal_order"]),
+            "codal_order": [
+                "brsapi_codal", "codal_search",
+                "tsetmc_prepared_symbol", "tsetmc_prepared_global",
+            ],
             "codal_enabled": ["brsapi_codal", "codal_search"],
             "brsapi_api_key": "test-key-not-real",
             "brsapi_pages_per_cycle": 10,
