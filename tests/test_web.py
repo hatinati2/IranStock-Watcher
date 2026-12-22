@@ -282,7 +282,7 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(get_me.call_count, 2)
         dashboard = self.client.get(watcher.PANEL_PATH + "/").get_data(as_text=True)
-        self.assertIn("۲ از ۲", dashboard)
+        self.assertIn("2 از 2", dashboard)
 
     def test_tsetmc_and_codal_messages_route_to_separate_channels(self):
         settings = {
