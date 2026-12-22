@@ -19,11 +19,22 @@ import jdatetime
 import requests
 
 from user_bot.database import UserBotDatabase
+from user_bot.api_providers import (
+    BRsAPI_CODAL_URL,
+    CODAL_PROVIDER_IDS,
+    DEFAULT_API_PROVIDERS_PATH,
+    DEFAULT_SETTINGS as DEFAULT_API_PROVIDER_SETTINGS,
+    read_api_provider_settings,
+)
 
 TSETMC_API_ROOT = "https://cdn.tsetmc.com/api"
 CODAL_API_URL = "https://search.codal.ir/api/search/v2/q"
 CODAL_PAGE_SIZE = 20
 CODAL_MAX_PAGES_PER_SYMBOL = 10
+BRSAPI_PAGE_SIZE = 20
+BRSAPI_HEAD_PAGES_PER_CYCLE = 5
+BRSAPI_BACKFILL_PAGES_PER_CYCLE = 5
+BRSAPI_MINIMUM_REQUEST_GAP_SECONDS = 0.36
 USER_BOT_MAX_NOTICE_AGE_SECONDS = 72 * 60 * 60
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -264,6 +275,7 @@ class UserMarketCollector:
         tsetmc_pause_seconds: float = 0.35,
         codal_pause_seconds: float = 4.0,
         tsetmc_request_gate: TSETMCRequestGate | None = None,
+        api_providers_config_path: str | None = None,
     ):
         self.db = database
         self.session = session or requests.Session()
@@ -277,6 +289,11 @@ class UserMarketCollector:
         )
         self._codal_lock = threading.Lock()
         self._last_codal_request = 0.0
+        self.api_providers_config_path = (
+            api_providers_config_path or str(DEFAULT_API_PROVIDERS_PATH)
+        )
+        self._brsapi_lock = threading.Lock()
+        self._brsapi_last_request_finished = 0.0
         self._codal_cooldown_until = 0.0
         self._codal_retry_after_header = None
         self._codal_retry_after_seconds = None
@@ -1070,6 +1087,401 @@ class UserMarketCollector:
                     symbol=str(instrument.get("symbol", "")),
                     error_type=type(exc).__name__,
                 )
+        return summary
+
+    def _brsapi_get_page(
+        self,
+        *,
+        api_key: str,
+        page: int,
+        date_start: str,
+        date_end: str,
+    ) -> dict:
+        """Fetch one BrsApi page without ever logging its key-bearing URL."""
+        with self._brsapi_lock:
+            delay = BRSAPI_MINIMUM_REQUEST_GAP_SECONDS - (
+                time.monotonic() - self._brsapi_last_request_finished
+            )
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                response = self.session.get(
+                    BRsAPI_CODAL_URL,
+                    params={
+                        "key": api_key,
+                        "date_field": "date_publish",
+                        "date_start": date_start,
+                        "date_end": date_end,
+                        "page": int(page),
+                    },
+                    timeout=20,
+                    headers={
+                        "User-Agent": USER_AGENT,
+                        "Accept": "application/json",
+                    },
+                )
+            except requests.RequestException as exc:
+                raise RuntimeError(
+                    "BrsApi request failed (" + type(exc).__name__ + ")."
+                ) from None
+            finally:
+                self._brsapi_last_request_finished = time.monotonic()
+
+        if response.status_code != 200:
+            if response.status_code == 429:
+                raise RuntimeError("BrsApi rate limit (HTTP 429).")
+            if response.status_code == 402:
+                raise RuntimeError("BrsApi quota or subscription limit (HTTP 402).")
+            raise RuntimeError(
+                f"BrsApi HTTP error ({int(response.status_code)})."
+            )
+        try:
+            payload = response.json()
+        except ValueError:
+            raise RuntimeError("BrsApi returned a non-JSON response.") from None
+        if not isinstance(payload, dict):
+            raise RuntimeError("BrsApi response structure is invalid.")
+        status = str(payload.get("status", ""))
+        if payload.get("successful") is not True:
+            raise RuntimeError(
+                "BrsApi rejected the request (status=" + (status or "unknown") + ")."
+            )
+        if status not in {"success", "no_data"}:
+            raise RuntimeError(
+                "BrsApi returned an unsupported status (" + (status or "unknown") + ")."
+            )
+        data = payload.get("data", [])
+        if not isinstance(data, list):
+            raise RuntimeError("BrsApi data field is not a list.")
+        payload["data"] = data
+        return payload
+
+    @staticmethod
+    def _brsapi_quota_allows_request(payload: dict, *, reserve: int = 10) -> bool:
+        account = payload.get("account")
+        if not isinstance(account, dict):
+            return True
+        try:
+            used = int(account.get("usage_today"))
+            limit = int(account.get("usage_today_limit"))
+            if limit > 0 and used >= limit - reserve:
+                return False
+        except (TypeError, ValueError):
+            pass
+        try:
+            used_5min = int(account.get("usage_5min"))
+            limit_5min = int(account.get("usage_5min_limit"))
+            if limit_5min > 0 and used_5min >= limit_5min - 10:
+                return False
+        except (TypeError, ValueError):
+            pass
+        return True
+
+    @staticmethod
+    def _brsapi_to_codal_report(item: dict) -> dict:
+        publish_date = str(item.get("date_publish") or "").strip()
+        publish_time = str(item.get("time_publish") or "").strip()
+        published = (publish_date + (" " + publish_time if publish_time else "")).strip()
+        return {
+            "tracing_no": item.get("tracing_no"),
+            "Symbol": item.get("l18") or "",
+            "CompanyName": item.get("l30") or "",
+            "Title": item.get("title") or "اطلاعیه جدید کدال",
+            "PublishDateTime": published,
+            "Url": item.get("link") or "",
+        }
+
+    def poll_brsapi_codal(self, target_symbols: set[str] | None = None) -> dict:
+        """Read the latest global Codal feed through BrsApi with a bounded cursor."""
+        settings = read_api_provider_settings(self.api_providers_config_path)
+        api_key = settings.get("brsapi_api_key", "")
+        if not api_key:
+            raise RuntimeError("BrsApi API key is not configured.")
+
+        unique_by_symbol = {}
+        for instrument in self.db.get_subscribed_symbols():
+            unique_by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
+        if target_symbols is not None:
+            allowed_symbols = {normalize_symbol(value) for value in target_symbols}
+            unique_by_symbol = {
+                key: value for key, value in unique_by_symbol.items()
+                if key in allowed_symbols
+            }
+        if not unique_by_symbol:
+            return {
+                "provider": "brsapi_codal", "symbols": 0, "reports_seen": 0,
+                "new_reports": 0, "deliveries_queued": 0, "pages_read": 0,
+                "pagination_truncated": False, "backfill_pending": False,
+                "quota_limited": False,
+            }
+
+        now_tehran = datetime.now(TEHRAN_TZ).date()
+        date_start = jdatetime.date.fromgregorian(
+            date=now_tehran - timedelta(days=3)
+        ).strftime("%Y-%m-%d")
+        date_end = jdatetime.date.fromgregorian(date=now_tehran).strftime("%Y-%m-%d")
+
+        baseline_epoch = self.db.get_state("brsapi_codal_baseline_epoch", None)
+        if baseline_epoch is None:
+            baseline_epoch = time.time()
+            self.db.set_state("brsapi_codal_baseline_epoch", baseline_epoch)
+        try:
+            baseline_epoch = float(baseline_epoch)
+        except (TypeError, ValueError):
+            baseline_epoch = 0.0
+
+        raw_seen = self.db.get_state("brsapi_codal_seen_ids", [])
+        seen_ids = set(str(value) for value in raw_seen) if isinstance(raw_seen, list) else set()
+        pending_page = self.db.get_state("brsapi_codal_backfill_page", None)
+        try:
+            pending_page = max(1, int(pending_page)) if pending_page else None
+        except (TypeError, ValueError):
+            pending_page = None
+
+        summary = {
+            "provider": "brsapi_codal",
+            "symbols": len(unique_by_symbol),
+            "reports_seen": 0,
+            "new_reports": 0,
+            "deliveries_queued": 0,
+            "pages_read": 0,
+            "pagination_truncated": False,
+            "backfill_pending": False,
+            "quota_limited": False,
+        }
+        total_pages = 0
+        head_new_ids = 0
+        latest_payload = None
+        cutoff = time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
+
+        def process_page(page_number: int) -> tuple[bool, int, int]:
+            nonlocal total_pages, latest_payload
+            payload = self._brsapi_get_page(
+                api_key=api_key,
+                page=page_number,
+                date_start=date_start,
+                date_end=date_end,
+            )
+            latest_payload = payload
+            summary["pages_read"] += 1
+            total_pages = max(
+                total_pages,
+                int(payload.get("count_page", 0) or 0),
+            )
+            page_data = payload.get("data", [])
+            summary["reports_seen"] += len(page_data)
+            page_has_known = False
+            newly_seen = 0
+            new_matching = 0
+            page_ids = []
+            for item in page_data:
+                if not isinstance(item, dict):
+                    continue
+                external_id = str(item.get("tracing_no") or "").strip()
+                if not external_id:
+                    continue
+                page_ids.append(external_id)
+                symbol = str(item.get("l18") or "").strip()
+                symbol_key = normalize_symbol(symbol)
+                known = (
+                    external_id in seen_ids
+                    or self.db.market_message_exists(
+                        source="codal", external_id=external_id
+                    )
+                )
+                if known:
+                    page_has_known = True
+                    continue
+                seen_ids.add(external_id)
+                newly_seen += 1
+                if symbol_key not in unique_by_symbol:
+                    continue
+                report = self._brsapi_to_codal_report(item)
+                published_epoch = codal_published_epoch(report)
+                if published_epoch is None or published_epoch < cutoff:
+                    continue
+                # The first scan is a quiet baseline. Existing Codal IDs from
+                # the legacy collector are still deduplicated by the database.
+                if baseline_epoch and published_epoch <= baseline_epoch:
+                    continue
+                link = str(item.get("link") or "").strip()
+                if not link:
+                    link = (
+                        "https://www.codal.ir/ReportList.aspx?search&TracingNo="
+                        + urllib.parse.quote(external_id, safe="")
+                    )
+                inserted, queued = self.db.enqueue_market_message(
+                    source="codal",
+                    external_id=external_id,
+                    ins_code=str(unique_by_symbol[symbol_key]["ins_code"]),
+                    symbol=symbol,
+                    title=str(item.get("title") or "اطلاعیه جدید کدال"),
+                    body=str(item.get("l30") or ""),
+                    published_at=codal_datetime_text(report),
+                    url=link,
+                    published_epoch=published_epoch,
+                )
+                if inserted:
+                    summary["new_reports"] += 1
+                    summary["deliveries_queued"] += queued
+                    new_matching += 1
+            self.db.set_state(
+                "brsapi_codal_seen_ids",
+                list(dict.fromkeys(page_ids + list(seen_ids)))[:10000],
+            )
+            return page_has_known, newly_seen, len(page_data)
+
+        first_payload = self._brsapi_get_page(
+            api_key=api_key,
+            page=1,
+            date_start=date_start,
+            date_end=date_end,
+        )
+        latest_payload = first_payload
+        summary["pages_read"] = 1
+        total_pages = max(0, int(first_payload.get("count_page", 0) or 0))
+        first_data = first_payload.get("data", [])
+        # Process page one without issuing a second HTTP call.
+        # The local helper below consumes already-fetched payloads from this point.
+        def process_loaded_page(payload: dict) -> tuple[bool, int, int]:
+            nonlocal latest_payload
+            latest_payload = payload
+            page_data = payload.get("data", [])
+            summary["reports_seen"] += len(page_data)
+            page_has_known = False
+            newly_seen = 0
+            page_ids = []
+            for item in page_data:
+                if not isinstance(item, dict):
+                    continue
+                external_id = str(item.get("tracing_no") or "").strip()
+                if not external_id:
+                    continue
+                page_ids.append(external_id)
+                symbol = str(item.get("l18") or "").strip()
+                symbol_key = normalize_symbol(symbol)
+                known = (
+                    external_id in seen_ids
+                    or self.db.market_message_exists(
+                        source="codal", external_id=external_id
+                    )
+                )
+                if known:
+                    page_has_known = True
+                    continue
+                seen_ids.add(external_id)
+                newly_seen += 1
+                if symbol_key not in unique_by_symbol:
+                    continue
+                report = self._brsapi_to_codal_report(item)
+                published_epoch = codal_published_epoch(report)
+                if published_epoch is None or published_epoch < cutoff:
+                    continue
+                if baseline_epoch and published_epoch <= baseline_epoch:
+                    continue
+                link = str(item.get("link") or "").strip()
+                if not link:
+                    link = (
+                        "https://www.codal.ir/ReportList.aspx?search&TracingNo="
+                        + urllib.parse.quote(external_id, safe="")
+                    )
+                inserted, queued = self.db.enqueue_market_message(
+                    source="codal",
+                    external_id=external_id,
+                    ins_code=str(unique_by_symbol[symbol_key]["ins_code"]),
+                    symbol=symbol,
+                    title=str(item.get("title") or "اطلاعیه جدید کدال"),
+                    body=str(item.get("l30") or ""),
+                    published_at=codal_datetime_text(report),
+                    url=link,
+                    published_epoch=published_epoch,
+                )
+                if inserted:
+                    summary["new_reports"] += 1
+                    summary["deliveries_queued"] += queued
+            self.db.set_state(
+                "brsapi_codal_seen_ids",
+                list(dict.fromkeys(page_ids + list(seen_ids)))[:10000],
+            )
+            return page_has_known, newly_seen, len(page_data)
+
+        page_has_known, newly_seen, page_length = process_loaded_page(first_payload)
+        head_new_ids += newly_seen
+        head_truncated = False
+        if first_payload.get("status") != "no_data" and first_payload.get("successful") is True:
+            if page_length == BRSAPI_PAGE_SIZE and total_pages > 1 and not page_has_known:
+                for page_number in range(2, min(total_pages, BRSAPI_HEAD_PAGES_PER_CYCLE) + 1):
+                    if latest_payload and not self._brsapi_quota_allows_request(latest_payload):
+                        summary["quota_limited"] = True
+                        break
+                    page_payload = self._brsapi_get_page(
+                        api_key=api_key,
+                        page=page_number,
+                        date_start=date_start,
+                        date_end=date_end,
+                    )
+                    summary["pages_read"] += 1
+                    page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
+                    head_new_ids += newly_seen
+                    if page_has_known or page_length < BRSAPI_PAGE_SIZE:
+                        break
+                    if page_number == min(total_pages, BRSAPI_HEAD_PAGES_PER_CYCLE):
+                        head_truncated = total_pages > page_number
+
+        shifted_pending = None
+        if pending_page is not None:
+            offset = (pending_page - 1) * BRSAPI_PAGE_SIZE + head_new_ids
+            shifted_pending = offset // BRSAPI_PAGE_SIZE + 1
+        if head_truncated and shifted_pending is None:
+            shifted_pending = BRSAPI_HEAD_PAGES_PER_CYCLE + 1
+        next_pending = shifted_pending
+
+        if (
+            next_pending is not None
+            and next_pending <= total_pages
+            and summary["pages_read"] < (
+                BRSAPI_HEAD_PAGES_PER_CYCLE + BRSAPI_BACKFILL_PAGES_PER_CYCLE
+            )
+        ):
+            page_number = next_pending
+            backfill_pages = 0
+            while (
+                page_number <= total_pages
+                and backfill_pages < BRSAPI_BACKFILL_PAGES_PER_CYCLE
+            ):
+                if latest_payload and not self._brsapi_quota_allows_request(latest_payload, reserve=50):
+                    summary["quota_limited"] = True
+                    break
+                page_payload = self._brsapi_get_page(
+                    api_key=api_key,
+                    page=page_number,
+                    date_start=date_start,
+                    date_end=date_end,
+                )
+                latest_payload = page_payload
+                summary["pages_read"] += 1
+                backfill_pages += 1
+                page_has_known, newly_seen, page_length = process_loaded_page(page_payload)
+                if page_has_known or page_length < BRSAPI_PAGE_SIZE:
+                    next_pending = None
+                    break
+                page_number += 1
+                next_pending = page_number
+            else:
+                if page_number > total_pages:
+                    next_pending = None
+            if next_pending is not None and next_pending <= total_pages:
+                summary["pagination_truncated"] = True
+
+        self.db.set_state("brsapi_codal_backfill_page", next_pending)
+        summary["backfill_pending"] = next_pending is not None
+        self._log(
+            "WARNING" if summary["pagination_truncated"] or summary["quota_limited"] else "INFO",
+            "codal_collector",
+            "brsapi_poll_cycle_completed",
+            "partial" if summary["pagination_truncated"] or summary["quota_limited"] else "ok",
+            **summary,
+        )
         return summary
 
     def poll_codal_with_fallback(self) -> dict:
