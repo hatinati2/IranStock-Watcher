@@ -1203,15 +1203,13 @@ class UserMarketCollector:
         if not api_key:
             raise RuntimeError("BrsApi API key is not configured.")
 
+        # This is a global feed and its pagination/seen-ID cursor is global.
+        # Always process all subscribed symbols, even when called as fallback
+        # for a subset, otherwise IDs for out-of-scope symbols could be marked
+        # seen and later be skipped when those symbols need fallback themselves.
         unique_by_symbol = {}
         for instrument in self.db.get_subscribed_symbols():
             unique_by_symbol.setdefault(normalize_symbol(instrument["symbol"]), instrument)
-        if target_symbols is not None:
-            allowed_symbols = {normalize_symbol(value) for value in target_symbols}
-            unique_by_symbol = {
-                key: value for key, value in unique_by_symbol.items()
-                if key in allowed_symbols
-            }
         if not unique_by_symbol:
             return {
                 "provider": "brsapi_codal", "symbols": 0, "reports_seen": 0,
@@ -1307,6 +1305,8 @@ class UserMarketCollector:
                 if baseline_epoch and published_epoch <= baseline_epoch:
                     continue
                 link = str(item.get("link") or "").strip()
+                if link and not link.startswith(("http://", "https://")):
+                    link = "https://www.codal.ir/" + link.lstrip("/")
                 if not link:
                     link = (
                         "https://www.codal.ir/ReportList.aspx?search&TracingNo="
