@@ -195,9 +195,9 @@ def read_api_provider_settings(path: str | Path = DEFAULT_API_PROVIDERS_PATH) ->
     try:
         pages_per_cycle = int(values.get("brsapi_pages_per_cycle", 10))
     except (TypeError, ValueError):
-        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید عددی بین ۱ تا ۱۰۰ باشد.")
-    if not 1 <= pages_per_cycle <= 100:
-        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید بین ۱ تا ۱۰۰ باشد.")
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید عددی بین ۲ تا ۱۰۰ باشد.")
+    if not 2 <= pages_per_cycle <= 100:
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید بین ۲ تا ۱۰۰ باشد.")
     values["brsapi_pages_per_cycle"] = pages_per_cycle
     if "brsapi_codal" in enabled and not values["brsapi_api_key"]:
         raise ApiProviderConfigurationError("برای فعال‌کردن BrsApi ابتدا کلید API را ثبت کن.")
@@ -238,9 +238,9 @@ def save_api_provider_settings(
             else int(brsapi_pages_per_cycle)
         )
     except (TypeError, ValueError):
-        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید عددی بین ۱ تا ۱۰۰ باشد.")
-    if not 1 <= pages_per_cycle <= 100:
-        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید بین ۱ تا ۱۰۰ باشد.")
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید عددی بین ۲ تا ۱۰۰ باشد.")
+    if not 2 <= pages_per_cycle <= 100:
+        raise ApiProviderConfigurationError("تعداد صفحات BrsApi باید بین ۲ تا ۱۰۰ باشد.")
 
     values = {
         "version": 1,
