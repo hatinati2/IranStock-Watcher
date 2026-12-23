@@ -369,6 +369,41 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(len(fake_session.calls), 1)
         self.assertIn("api.telegram.org/bot123456:TEST_TOKEN/sendMessage", fake_session.calls[0][0])
 
+    def test_dispatch_outbox_respects_telegram_retry_after(self):
+        now = 1_800_000_000.0
+        with watcher.db_connect() as con:
+            cursor = con.execute(
+                """INSERT INTO messages(
+                    source,external_id,symbol,title,body,published_at,url,created_at
+                ) VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    "tsetmc", "retry-after-test", "فولاد", "پیام آزمایشی", "",
+                    "1405/10/02", "https://example.test", "2026-12-23T12:00:00",
+                ),
+            )
+            message_id = cursor.lastrowid
+            con.execute(
+                """INSERT INTO deliveries(
+                    message_id,destination,status,attempts,next_attempt
+                ) VALUES(?,?,?,?,?)""",
+                (message_id, "111111", "pending", 0, now),
+            )
+
+        error = RuntimeError("محدودیت تلگرام؛ 37 ثانیه دیگر تلاش می‌شود.")
+        with patch.object(watcher.time, "time", return_value=now):
+            with patch.object(watcher, "send_telegram_batch", side_effect=error):
+                with patch.object(watcher, "report_alert"):
+                    watcher.dispatch_outbox()
+
+        with watcher.db_connect() as con:
+            delivery = con.execute(
+                "SELECT status,attempts,next_attempt FROM deliveries WHERE message_id=?",
+                (message_id,),
+            ).fetchone()
+        self.assertEqual(delivery["status"], "pending")
+        self.assertEqual(delivery["attempts"], 1)
+        self.assertEqual(delivery["next_attempt"], now + 39)
+
     def test_send_telegram_batch_handles_non_object_api_response(self):
         class FakeResponse:
             status_code = 200
