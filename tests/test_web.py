@@ -870,6 +870,57 @@ class WatcherWebTests(unittest.TestCase):
         self.assertNotIn("USER_BOT_TOKEN", setting_keys)
         self.assertNotIn("user_bot_token", setting_keys)
 
+    def test_user_bot_settings_display_separated_delivery_statistics(self):
+        with tempfile.TemporaryDirectory(prefix="user-bot-send-stats-") as temp_dir:
+            database_path = os.path.join(temp_dir, "user-bot.sqlite3")
+            with patch.object(watcher, "USER_BOT_DB_PATH", watcher.Path(database_path)):
+                user_db = UserBotDatabase(database_path)
+                user_db.initialize()
+                user_db.record_bot_send(status="sent")
+                user_db.record_bot_send(status="failed", error_type="RuntimeError")
+                user_db.upsert_user(user_id=876543210, chat_id=876543210)
+                now = __import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc
+                ).isoformat(timespec="seconds")
+                with user_db.connect() as con:
+                    codal_id = con.execute(
+                        """INSERT INTO user_bot_messages
+                           (source,external_id,ins_code,symbol,title,created_at)
+                           VALUES('codal','panel-stats-codal','c1','نماد','کدال',?)""",
+                        (now,),
+                    ).lastrowid
+                    observer_id = con.execute(
+                        """INSERT INTO user_bot_messages
+                           (source,external_id,ins_code,symbol,title,created_at)
+                           VALUES('tsetmc','panel-stats-observer','t1','نماد','ناظر',?)""",
+                        (now,),
+                    ).lastrowid
+                    con.execute(
+                        """INSERT INTO user_bot_deliveries
+                           (message_id,telegram_user_id,status,sent_at)
+                           VALUES(?,?,'sent',?)""",
+                        (codal_id, 876543210, now),
+                    )
+                    con.execute(
+                        """INSERT INTO user_bot_deliveries
+                           (message_id,telegram_user_id,status,failed_at)
+                           VALUES(?,?,'failed',?)""",
+                        (observer_id, 876543210, now),
+                    )
+
+                self.login()
+                response = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+                self.assertEqual(response.status_code, 200)
+                html = response.get_data(as_text=True)
+                self.assertIn("آمار ارسال پیام‌های ربات مستقل", html)
+                self.assertIn("اطلاعیه‌های کدال", html)
+                self.assertIn("پیام‌های ناظر", html)
+                self.assertIn("پیام‌های عادی ربات", html)
+                self.assertIn("مجموع همه پیام‌ها", html)
+                self.assertIn("ارسال موفق امروز", html)
+                self.assertIn("ارسال ناموفق امروز", html)
+                self.assertIn("در انتظار / تلاش مجدد", html)
+
     def test_empty_token_field_preserves_existing_token_and_explicit_clear_removes_it(self):
         self.login()
         token = "123456:ABCdefghij_0123456789-abcdefghijk"

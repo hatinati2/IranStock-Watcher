@@ -50,6 +50,73 @@
       <main class="main-column">
         <section class="panel">
           <div class="config-panel-heading">
+            <h2>آمار ارسال پیام‌های ربات مستقل</h2>
+            <span class="user-bot-state member">کلی و روزانه</span>
+          </div>
+          <div class="panel-body">
+            <div class="status-grid">
+              <div class="stat-card">
+                <span class="stat-label">مجموع ارسال موفق</span>
+                <strong class="ok">{{ statistics.total.sent|default(0) }}</strong>
+              </div>
+              <div class="stat-card">
+                <span class="stat-label">مجموع ارسال ناموفق نهایی</span>
+                <strong>{{ statistics.total.failed|default(0) }}</strong>
+              </div>
+              <div class="stat-card">
+                <span class="stat-label">ارسال موفق امروز</span>
+                <strong class="ok">{{ statistics.total.today_sent|default(0) }}</strong>
+              </div>
+              <div class="stat-card">
+                <span class="stat-label">ارسال ناموفق امروز</span>
+                <strong>{{ statistics.total.today_failed|default(0) }}</strong>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>نوع پیام</th>
+                    <th>موفق · کل</th>
+                    <th>ناموفق · کل</th>
+                    <th>موفق · امروز</th>
+                    <th>ناموفق · امروز</th>
+                    <th>در انتظار / تلاش مجدد</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for key, label in [
+                    ('codal', 'اطلاعیه‌های کدال'),
+                    ('tsetmc', 'پیام‌های ناظر'),
+                    ('bot', 'پیام‌های عادی ربات (منو، خوشامدگویی و پاسخ‌ها)')
+                  ] %}
+                    {% set row = statistics.categories[key] %}
+                    <tr>
+                      <td>{{ label }}</td>
+                      <td class="nowrap">{{ row.sent|default(0) }}</td>
+                      <td class="nowrap">{{ row.failed|default(0) }}</td>
+                      <td class="nowrap">{{ row.today_sent|default(0) }}</td>
+                      <td class="nowrap">{{ row.today_failed|default(0) }}</td>
+                      <td class="nowrap">{{ row.pending|default(0) }}</td>
+                    </tr>
+                  {% endfor %}
+                  <tr>
+                    <th>مجموع همه پیام‌ها</th>
+                    <th>{{ statistics.total.sent|default(0) }}</th>
+                    <th>{{ statistics.total.failed|default(0) }}</th>
+                    <th>{{ statistics.total.today_sent|default(0) }}</th>
+                    <th>{{ statistics.total.today_failed|default(0) }}</th>
+                    <th>{{ statistics.total.pending|default(0) }}</th>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="note">آمار بر اساس نتیجه نهایی هر ارسال در دیتابیس ربات مستقل محاسبه می‌شود. اعلان‌های کدال و پیام ناظر به‌ازای هر کاربر مقصد شمرده می‌شوند. خطاهای موقت که در صف تلاش مجدد هستند، در ستون «در انتظار» می‌آیند و ناموفق نهایی محسوب نمی‌شوند. پیام‌های عادی شامل منو، خوشامدگویی، راهنمایی و پاسخ دستورات است؛ ویرایش پیام قبلی ارسال جدید شمرده نمی‌شود. مبنای آمار روزانه، تاریخ تهران است. سابقه پیام‌های عادی ربات از زمان نصب این قابلیت ثبت می‌شود و سابقه قدیمی آن‌ها قابل بازسازی نیست.</p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="config-panel-heading">
             <h2>پیکربندی ربات تلگرام</h2>
             <span class="user-bot-state {{ 'member' if config.token_configured else 'pending' }}">{{ 'توکن ذخیره شده' if config.token_configured else 'توکن ثبت نشده' }}</span>
           </div>

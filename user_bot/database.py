@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+from zoneinfo import ZoneInfo
 
 
 MAX_NOTIFICATION_AGE_SECONDS = 72 * 60 * 60
@@ -169,6 +170,7 @@ class UserBotDatabase:
                     eligible_after REAL NOT NULL DEFAULT 0,
                     last_error TEXT NOT NULL DEFAULT '',
                     sent_at TEXT NOT NULL DEFAULT '',
+                    failed_at TEXT NOT NULL DEFAULT '',
                     UNIQUE(message_id, telegram_user_id),
                     FOREIGN KEY(message_id)
                         REFERENCES user_bot_messages(id) ON DELETE CASCADE,
@@ -177,6 +179,17 @@ class UserBotDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_user_bot_deliveries_pending
                     ON user_bot_deliveries(status, next_attempt);
+                CREATE INDEX IF NOT EXISTS idx_user_bot_deliveries_sent_at
+                    ON user_bot_deliveries(sent_at);
+
+                CREATE TABLE IF NOT EXISTS user_bot_bot_sends (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    status TEXT NOT NULL CHECK(status IN ('sent','failed')),
+                    occurred_at TEXT NOT NULL,
+                    error_type TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_bot_bot_sends_time
+                    ON user_bot_bot_sends(occurred_at, status);
 
                 CREATE TABLE IF NOT EXISTS user_bot_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -209,6 +222,23 @@ class UserBotDatabase:
                 con.execute(
                     "ALTER TABLE user_bot_deliveries ADD COLUMN eligible_after REAL NOT NULL DEFAULT 0"
                 )
+            if "failed_at" not in delivery_columns:
+                con.execute(
+                    "ALTER TABLE user_bot_deliveries ADD COLUMN failed_at TEXT NOT NULL DEFAULT ''"
+                )
+            # Older versions recorded final failures in the structured log but
+            # did not keep a timestamp on the delivery row. Recover the exact
+            # time where that log entry is still available.
+            con.execute(
+                """UPDATE user_bot_deliveries
+                   SET failed_at=COALESCE((
+                       SELECT MAX(l.timestamp) FROM user_bot_logs l
+                       WHERE l.correlation_id='delivery-' || user_bot_deliveries.id
+                         AND l.component='telegram_delivery'
+                         AND l.event='delivery_failed' AND l.result='failed'
+                   ), '')
+                   WHERE status='failed' AND failed_at=''"""
+            )
             con.execute(
                 """UPDATE user_bot_deliveries
                    SET status='skipped',
@@ -648,15 +678,19 @@ class UserBotDatabase:
                 return "missing"
             attempts = int(row["attempts"]) + 1
             status = "failed" if attempts >= max(1, int(max_attempts)) else "pending"
+            failed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             con.execute(
                 """UPDATE user_bot_deliveries
-                   SET status=?,attempts=?,next_attempt=?,last_error=?
+                   SET status=?,attempts=?,next_attempt=?,last_error=?,
+                       failed_at=CASE WHEN ?='failed' THEN ? ELSE failed_at END
                    WHERE id=?""",
                 (
                     status,
                     attempts,
                     time.time() + max(1.0, float(delay_seconds)),
                     str(error)[:500],
+                    status,
+                    failed_at,
                     int(delivery_id),
                 ),
             )
@@ -670,6 +704,97 @@ class UserBotDatabase:
                    WHERE id=? AND status='pending'""",
                 (str(reason)[:500], int(delivery_id)),
             )
+
+    def record_bot_send(self, *, status: str, error_type: str = "") -> None:
+        """Record one ordinary user-facing bot sendMessage attempt."""
+        if status not in {"sent", "failed"}:
+            raise ValueError("Invalid bot send status.")
+        occurred_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            con.execute(
+                """INSERT INTO user_bot_bot_sends(status,occurred_at,error_type)
+                   VALUES(?,?,?)""",
+                (status, occurred_at, str(error_type)[:80]),
+            )
+
+    def get_delivery_statistics(self) -> dict:
+        """Return lifetime and Tehran-day send counts for each user-bot category."""
+        try:
+            local_zone = ZoneInfo("Asia/Tehran")
+        except Exception:
+            local_zone = timezone.utc
+        local_now = datetime.now(local_zone)
+        today_start = local_now.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).astimezone(timezone.utc).isoformat(timespec="seconds")
+
+        def empty_counts():
+            return {
+                "sent": 0, "failed": 0, "pending": 0,
+                "today_sent": 0, "today_failed": 0,
+            }
+
+        categories = {
+            "codal": empty_counts(),
+            "tsetmc": empty_counts(),
+            "bot": empty_counts(),
+        }
+        with self.connect() as con:
+            tables = {
+                row["name"] for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "user_bot_deliveries" in tables and "user_bot_messages" in tables:
+                delivery_columns = {
+                    row["name"] for row in con.execute(
+                        "PRAGMA table_info(user_bot_deliveries)"
+                    )
+                }
+                failed_at_expr = (
+                    "COALESCE(d.failed_at,'')" if "failed_at" in delivery_columns else "''"
+                )
+                rows = con.execute(
+                    f"""SELECT m.source,
+                               SUM(CASE WHEN d.status='sent' THEN 1 ELSE 0 END) AS sent,
+                               SUM(CASE WHEN d.status='failed' THEN 1 ELSE 0 END) AS failed,
+                               SUM(CASE WHEN d.status='pending' THEN 1 ELSE 0 END) AS pending,
+                               SUM(CASE WHEN d.status='sent' AND d.sent_at>=? THEN 1 ELSE 0 END) AS today_sent,
+                               SUM(CASE WHEN d.status='failed' AND {failed_at_expr}>=? THEN 1 ELSE 0 END) AS today_failed
+                        FROM user_bot_deliveries d
+                        JOIN user_bot_messages m ON m.id=d.message_id
+                        GROUP BY m.source""",
+                    (today_start, today_start),
+                ).fetchall()
+                for row in rows:
+                    key = str(row["source"])
+                    if key not in categories:
+                        continue
+                    for field in categories[key]:
+                        categories[key][field] = int(row[field] or 0)
+
+            if "user_bot_bot_sends" in tables:
+                row = con.execute(
+                    """SELECT
+                           SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent,
+                           SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+                           SUM(CASE WHEN status='sent' AND occurred_at>=? THEN 1 ELSE 0 END) AS today_sent,
+                           SUM(CASE WHEN status='failed' AND occurred_at>=? THEN 1 ELSE 0 END) AS today_failed
+                       FROM user_bot_bot_sends""",
+                    (today_start, today_start),
+                ).fetchone()
+                for field in ("sent", "failed", "today_sent", "today_failed"):
+                    categories["bot"][field] = int(row[field] or 0)
+
+        total = empty_counts()
+        for row in categories.values():
+            for field in total:
+                total[field] += int(row[field])
+        return {
+            "timezone": "Asia/Tehran",
+            "categories": categories,
+            "total": total,
+        }
 
     def get_subscribed_ins_codes(self) -> list[str]:
         with self.connect() as con:
