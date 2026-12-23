@@ -873,7 +873,7 @@ class WatcherWebTests(unittest.TestCase):
     def test_user_bot_settings_display_separated_delivery_statistics(self):
         with tempfile.TemporaryDirectory(prefix="user-bot-send-stats-") as temp_dir:
             database_path = os.path.join(temp_dir, "user-bot.sqlite3")
-            with patch.object(watcher, "USER_BOT_DB_PATH", database_path):
+            with patch.object(watcher, "USER_BOT_DB_PATH", watcher.Path(database_path)):
                 user_db = UserBotDatabase(database_path)
                 user_db.initialize()
                 user_db.record_bot_send(status="sent")
