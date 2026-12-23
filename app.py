@@ -860,7 +860,7 @@ def dispatch_outbox():
                     )
                     attempts = int(row["attempts"]) + 1
                     delay = min(900, max(10, 2 ** min(attempts, 9)))
-                    retry_match = re.search(r"محدودیت تلگرام؛\\s*(\\d+)\\s*ثانیه", str(exc))
+                    retry_match = re.search(r"محدودیت تلگرام؛\s*(\d+)\s*ثانیه", str(exc))
                     if retry_match:
                         delay = max(delay, min(3600, int(retry_match.group(1)) + 2))
                     with db_connect() as con:
