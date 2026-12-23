@@ -3005,6 +3005,31 @@ def user_bot_logs():
     )
 
 
+def user_bot_delivery_statistics() -> dict:
+    """Read send statistics exclusively from the independent user-bot database."""
+    empty = {
+        "timezone": "Asia/Tehran",
+        "categories": {
+            key: {
+                "sent": 0, "failed": 0, "pending": 0,
+                "today_sent": 0, "today_failed": 0,
+            }
+            for key in ("codal", "tsetmc", "bot")
+        },
+        "total": {
+            "sent": 0, "failed": 0, "pending": 0,
+            "today_sent": 0, "today_failed": 0,
+        },
+    }
+    if USER_BOT_DB_PATH.is_symlink() or not USER_BOT_DB_PATH.is_file():
+        return empty
+    try:
+        return UserBotDatabase(USER_BOT_DB_PATH).get_delivery_statistics()
+    except (OSError, sqlite3.Error, ValueError):
+        app.logger.warning("Unable to read independent user-bot delivery statistics")
+        return empty
+
+
 @bp.route("/user-bot/settings", methods=["GET", "POST"])
 @login_required
 def user_bot_settings():
@@ -3049,6 +3074,7 @@ def user_bot_settings():
         panel_path=PANEL_PATH,
         config=user_bot_configuration_summary(),
         service=user_bot_service_status(),
+        statistics=user_bot_delivery_statistics(),
     )
 
 
