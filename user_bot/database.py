@@ -678,15 +678,19 @@ class UserBotDatabase:
                 return "missing"
             attempts = int(row["attempts"]) + 1
             status = "failed" if attempts >= max(1, int(max_attempts)) else "pending"
+            failed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             con.execute(
                 """UPDATE user_bot_deliveries
-                   SET status=?,attempts=?,next_attempt=?,last_error=?
+                   SET status=?,attempts=?,next_attempt=?,last_error=?,
+                       failed_at=CASE WHEN ?='failed' THEN ? ELSE failed_at END
                    WHERE id=?""",
                 (
                     status,
                     attempts,
                     time.time() + max(1.0, float(delay_seconds)),
                     str(error)[:500],
+                    status,
+                    failed_at,
                     int(delivery_id),
                 ),
             )
