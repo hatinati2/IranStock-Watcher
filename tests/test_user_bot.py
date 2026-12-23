@@ -1018,6 +1018,132 @@ class UserBotIsolationTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual({row["status"]: row["count"] for row in status}, {"sent": 2})
 
+    def test_ordinary_bot_messages_are_counted_as_successful_or_failed(self):
+        self.bot._send_bot_message(11111, "پیام عادی آزمایشی")
+        self.api.send_error = RuntimeError("network unavailable")
+        with self.assertRaisesRegex(RuntimeError, "network unavailable"):
+            self.bot._send_bot_message(11111, "پیام ناموفق آزمایشی")
+
+        stats = self.db.get_delivery_statistics()
+        self.assertEqual(stats["categories"]["bot"]["sent"], 1)
+        self.assertEqual(stats["categories"]["bot"]["failed"], 1)
+        self.assertEqual(stats["categories"]["bot"]["today_sent"], 1)
+        self.assertEqual(stats["categories"]["bot"]["today_failed"], 1)
+
+    def test_delivery_statistics_are_split_by_source_and_tehran_day(self):
+        user_ids = (70101, 70102, 70103, 70104, 70105)
+        for user_id in user_ids:
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
+        with self.db.connect() as con:
+            codal_sent = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('codal','stats-codal-sent','c1','نماد','کدال موفق',?)""",
+                (now,),
+            ).lastrowid
+            codal_failed = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('codal','stats-codal-failed','c1','نماد','کدال ناموفق',?)""",
+                (now,),
+            ).lastrowid
+            observer_sent = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','stats-observer-sent','t1','نماد','ناظر موفق',?)""",
+                (old,),
+            ).lastrowid
+            observer_failed = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','stats-observer-failed','t1','نماد','ناظر ناموفق',?)""",
+                (old,),
+            ).lastrowid
+            observer_pending = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','stats-observer-pending','t1','نماد','ناظر در صف',?)""",
+                (now,),
+            ).lastrowid
+            con.executemany(
+                """INSERT INTO user_bot_deliveries
+                   (message_id,telegram_user_id,status,sent_at,failed_at)
+                   VALUES(?,?,?,?,?)""",
+                [
+                    (codal_sent, user_ids[0], "sent", now, ""),
+                    (codal_failed, user_ids[1], "failed", "", now),
+                    (observer_sent, user_ids[2], "sent", old, ""),
+                    (observer_failed, user_ids[3], "failed", "", old),
+                    (observer_pending, user_ids[4], "pending", "", ""),
+                ],
+            )
+
+        self.db.record_bot_send(status="sent")
+        self.db.record_bot_send(status="failed", error_type="RuntimeError")
+        stats = self.db.get_delivery_statistics()
+
+        self.assertEqual(
+            stats["categories"]["codal"],
+            {
+                "sent": 1, "failed": 1, "pending": 0,
+                "today_sent": 1, "today_failed": 1,
+            },
+        )
+        self.assertEqual(
+            stats["categories"]["tsetmc"],
+            {
+                "sent": 1, "failed": 1, "pending": 1,
+                "today_sent": 0, "today_failed": 0,
+            },
+        )
+        self.assertEqual(
+            stats["categories"]["bot"],
+            {
+                "sent": 1, "failed": 1, "pending": 0,
+                "today_sent": 1, "today_failed": 1,
+            },
+        )
+        self.assertEqual(
+            stats["total"],
+            {
+                "sent": 3, "failed": 3, "pending": 1,
+                "today_sent": 2, "today_failed": 2,
+            },
+        )
+
+    def test_final_delivery_failure_records_failure_timestamp(self):
+        self.db.upsert_user(user_id=71234, chat_id=71234)
+        with self.db.connect() as con:
+            message_id = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('codal','stats-final-failure','c1','نماد','ناموفق نهایی',?)""",
+                (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
+            ).lastrowid
+            delivery_id = con.execute(
+                """INSERT INTO user_bot_deliveries(message_id,telegram_user_id,status)
+                   VALUES(?,?,'pending')""",
+                (message_id, 71234),
+            ).lastrowid
+
+        result = self.db.retry_delivery(
+            delivery_id=delivery_id,
+            error="permanent Telegram rejection",
+            delay_seconds=1,
+            max_attempts=1,
+        )
+        self.assertEqual(result, "failed")
+        with self.db.connect() as con:
+            row = con.execute(
+                "SELECT status,failed_at FROM user_bot_deliveries WHERE id=?",
+                (delivery_id,),
+            ).fetchone()
+        self.assertEqual(row["status"], "failed")
+        self.assertTrue(row["failed_at"])
+
     def test_dispatch_uses_separate_delivery_api_for_membership_and_send(self):
         delivery_api = FakeTelegramAPI()
         bot = UserBot(
