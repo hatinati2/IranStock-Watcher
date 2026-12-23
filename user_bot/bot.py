@@ -193,7 +193,7 @@ class UserBot:
         }
 
     def _send_membership_prompt(self, chat_id: int):
-        self.api.send_message(
+        self._send_bot_message(
             chat_id,
             "برای استفاده از ربات، ابتدا در کانال اطلاع‌رسانی عضو شو و سپس دکمه «بررسی عضویت» را بزن.",
             self._membership_keyboard(),
@@ -275,6 +275,26 @@ class UserBot:
             )
             return True
         return self.refresh_membership(user_id, chat_id, correlation_id) is True
+
+    def _record_bot_send_status(self, status: str, error_type: str = "") -> None:
+        # Statistics must never change the delivery outcome: a metrics write
+        # failure must not trigger a duplicate Telegram send.
+        try:
+            self.db.record_bot_send(status=status, error_type=error_type)
+        except Exception:
+            LOGGER.exception("Unable to record user-bot outbound message statistics")
+
+    def _send_bot_message(
+        self, chat_id: int, text: str, reply_markup: dict | None = None
+    ):
+        """Send and count one ordinary bot reply (not a market notification)."""
+        try:
+            result = self.api.send_message(chat_id, text, reply_markup)
+        except Exception as exc:
+            self._record_bot_send_status("failed", type(exc).__name__)
+            raise
+        self._record_bot_send_status("sent")
+        return result
 
     @staticmethod
     def _notification_text(message: dict) -> str:
@@ -568,7 +588,7 @@ class UserBot:
                     marker in description for marker in recoverable
                 ):
                     raise
-        return self.api.send_message(chat_id, text, reply_markup)
+        return self._send_bot_message(chat_id, text, reply_markup)
 
     def _send_new_symbol_flow(
         self, user_id: int, chat_id: int, text: str,
@@ -599,7 +619,7 @@ class UserBot:
                 ):
                     raise
 
-        result = self.api.send_message(chat_id, text, reply_markup)
+        result = self._send_bot_message(chat_id, text, reply_markup)
         saved_id = result.get("message_id") if isinstance(result, dict) else None
         if saved_id is None:
             self.db.clear_user_state(user_id, "symbol_flow_message_id")
@@ -832,7 +852,7 @@ class UserBot:
             self._search_and_send_results(user_id, chat_id, text, correlation_id)
             return
 
-        self.api.send_message(chat_id, "از منوی ربات استفاده کن یا دستور /menu را بفرست.")
+        self._send_bot_message(chat_id, "از منوی ربات استفاده کن یا دستور /menu را بفرست.")
 
     def _handle_callback(self, callback: dict, correlation_id: str):
         callback_id = str(callback.get("id") or "")
