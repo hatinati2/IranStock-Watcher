@@ -515,6 +515,30 @@ class UserBotDatabase:
             ).fetchone()
         return row is not None
 
+    def existing_market_message_ids(
+        self, source: str, external_ids: list[str]
+    ) -> set[str]:
+        """Return message IDs already stored, querying in bounded SQLite batches."""
+        if source not in {"tsetmc", "codal"}:
+            raise ValueError("Unsupported user-bot message source.")
+        values = list(dict.fromkeys(str(value) for value in external_ids if value))
+        if not values:
+            return set()
+
+        existing = set()
+        # Stay below SQLite's variable limit while avoiding one connection per ID.
+        with self.connect() as con:
+            for offset in range(0, len(values), 800):
+                chunk = values[offset:offset + 800]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    "SELECT external_id FROM user_bot_messages "
+                    f"WHERE source=? AND external_id IN ({placeholders})",
+                    [source, *chunk],
+                ).fetchall()
+                existing.update(str(row["external_id"]) for row in rows)
+        return existing
+
     def enqueue_market_message(
         self,
         *,

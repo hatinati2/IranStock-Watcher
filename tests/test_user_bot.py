@@ -1303,6 +1303,91 @@ class UserBotIsolationTests(unittest.TestCase):
             ["پیام جدید قدیمی‌تر", "پیام جدید تازه‌تر"],
         )
 
+    def test_tsetmc_large_history_cursor_and_existing_messages_are_batched(self):
+        import json
+        import sqlite3
+
+        ins_code = "ins-tse-large-history"
+        external_ids = [f"large-history-{index}" for index in range(5205)]
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        old_epoch = time.time() - 10 * 24 * 60 * 60
+
+        # Model the deployed state: the old cursor kept only 5,000 IDs, while
+        # all 5,205 source notices were already present in the durable message DB.
+        with self.db.connect() as con:
+            con.executemany(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,body,published_at,url,
+                    published_epoch,created_at)
+                   VALUES('tsetmc',?,?,?,'old notice','','','',?,?)""",
+                [
+                    (external_id, ins_code, "سفار", old_epoch, now)
+                    for external_id in external_ids
+                ],
+            )
+        self.db.set_state(f"tsetmc_seen_{ins_code}", external_ids[:5000])
+
+        session = FakeMarketSession()
+        session.tsetmc_messages = [{"tseMsgIdn": value} for value in external_ids]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        first = collector.poll_tsetmc_symbol({
+            "ins_code": ins_code, "symbol": "سفار"
+        })
+        self.assertEqual(first["new_messages"], 0)
+        self.assertEqual(first["already_stored_skipped"], 205)
+        cursor = self.db.get_state(f"tsetmc_seen_{ins_code}")
+        self.assertEqual(len(cursor), 5205)
+        self.assertEqual(cursor, external_ids)
+
+        # The next identical full-history response must not be reprocessed.
+        second = collector.poll_tsetmc_symbol({
+            "ins_code": ins_code, "symbol": "سفار"
+        })
+        self.assertEqual(second["new_messages"], 0)
+        self.assertEqual(second["already_stored_skipped"], 0)
+        self.assertEqual(len(self.db.get_state(f"tsetmc_seen_{ins_code}")), 5205)
+
+        with self.db.connect() as con:
+            stored = con.execute(
+                "SELECT COUNT(*) FROM user_bot_messages WHERE source='tsetmc' AND ins_code=?",
+                (ins_code,),
+            ).fetchone()[0]
+        self.assertEqual(stored, 5205)
+
+    def test_tsetmc_success_logs_are_aggregated_by_cycle(self):
+        self.db.upsert_user(user_id=66668, chat_id=66668)
+        self.db.add_symbol(user_id=66668, ins_code="ins-tse-log", symbol="نماد")
+        point = future_market_time(60)
+        session = FakeMarketSession()
+        session.tsetmc_messages = [{
+            "tseMsgIdn": "tse-log-baseline",
+            "dEven": point.strftime("%Y%m%d"),
+            "hEven": point.strftime("%H%M%S"),
+            "tseTitle": "پیام پایه",
+        }]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        result = collector.poll_tsetmc()
+        self.assertEqual(result["symbols"], 1)
+        with self.db.connect() as con:
+            cycle_count = con.execute(
+                """SELECT COUNT(*) FROM user_bot_logs
+                   WHERE component='tsetmc_collector'
+                     AND event='poll_cycle_completed'"""
+            ).fetchone()[0]
+            symbol_success_count = con.execute(
+                """SELECT COUNT(*) FROM user_bot_logs
+                   WHERE component='tsetmc_collector'
+                     AND event='symbol_poll_completed'"""
+            ).fetchone()[0]
+        self.assertEqual(cycle_count, 1)
+        self.assertEqual(symbol_success_count, 0)
+
     def test_codal_rate_limit_stops_the_cycle_and_records_cooldown(self):
         for user_id, symbol in ((77101, "نماد۱"), (77102, "نماد۲"), (77103, "نماد۳")):
             self.db.upsert_user(user_id=user_id, chat_id=user_id)
