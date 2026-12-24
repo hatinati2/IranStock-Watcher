@@ -1248,6 +1248,61 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(result["deliveries_queued"], 1)
         self.assertEqual(self.db.get_pending_deliveries()[0]["title"], "پیام جدید")
 
+    def test_tsetmc_collector_deduplicates_and_orders_only_new_messages(self):
+        self.db.upsert_user(user_id=66667, chat_id=66667)
+        self.db.add_symbol(user_id=66667, ins_code="ins-tse-order", symbol="فولاد")
+
+        session = FakeMarketSession()
+        baseline_time = future_market_time(60)
+        baseline_message = {
+            "tseMsgIdn": "tse-existing",
+            "dEven": baseline_time.strftime("%Y%m%d"),
+            "hEven": baseline_time.strftime("%H%M%S"),
+            "tseTitle": "پیام پایه",
+            "tseDesc": "متن",
+        }
+        session.tsetmc_messages = [baseline_message]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+        baseline = collector.poll_tsetmc_symbol({
+            "ins_code": "ins-tse-order", "symbol": "فولاد"
+        })
+        self.assertTrue(baseline["baseline"])
+
+        older_new_time = baseline_time + timedelta(seconds=5)
+        newer_new_time = baseline_time + timedelta(seconds=10)
+        older_new = {
+            "tseMsgIdn": "tse-new-older",
+            "dEven": older_new_time.strftime("%Y%m%d"),
+            "hEven": older_new_time.strftime("%H%M%S"),
+            "tseTitle": "پیام جدید قدیمی‌تر",
+            "tseDesc": "متن",
+        }
+        newer_new = {
+            "tseMsgIdn": "tse-new-newer",
+            "dEven": newer_new_time.strftime("%Y%m%d"),
+            "hEven": newer_new_time.strftime("%H%M%S"),
+            "tseTitle": "پیام جدید تازه‌تر",
+            "tseDesc": "متن",
+        }
+        # The API response order is deliberately mixed, and one row is repeated.
+        session.tsetmc_messages = [
+            newer_new,
+            baseline_message,
+            older_new,
+            newer_new,
+        ]
+        result = collector.poll_tsetmc_symbol({
+            "ins_code": "ins-tse-order", "symbol": "فولاد"
+        })
+        self.assertEqual(result["new_messages"], 2)
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(
+            [item["title"] for item in pending],
+            ["پیام جدید قدیمی‌تر", "پیام جدید تازه‌تر"],
+        )
+
     def test_codal_rate_limit_stops_the_cycle_and_records_cooldown(self):
         for user_id, symbol in ((77101, "نماد۱"), (77102, "نماد۲"), (77103, "نماد۳")):
             self.db.upsert_user(user_id=user_id, chat_id=user_id)
