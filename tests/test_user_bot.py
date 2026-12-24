@@ -961,6 +961,47 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual({row["telegram_user_id"] for row in pending}, {11111, 22222})
         self.assertNotIn(33333, {row["telegram_user_id"] for row in pending})
 
+    def test_tsetmc_batch_enqueue_uses_one_transaction_and_deduplicates(self):
+        for user_id in (11112, 22223):
+            self.db.upsert_user(user_id=user_id, chat_id=user_id)
+            self.db.add_symbol(user_id=user_id, ins_code="ins-batch", symbol="فولاد")
+        self.db.upsert_user(user_id=33334, chat_id=33334)
+        self.db.add_symbol(user_id=33334, ins_code="ins-other", symbol="خودرو")
+
+        published_epoch = time.time() + 30
+        messages = [
+            {
+                "external_id": "batch-1",
+                "title": "پیام دسته‌ای اول",
+                "body": "متن",
+                "published_at": "۱۴۰۵/۱۰/۰۱",
+                "published_epoch": published_epoch,
+            },
+            {
+                "external_id": "batch-2",
+                "title": "پیام دسته‌ای دوم",
+                "body": "متن",
+                "published_at": "۱۴۰۵/۱۰/۰۱",
+                "published_epoch": published_epoch + 1,
+            },
+        ]
+
+        inserted, queued = self.db.enqueue_tsetmc_messages(
+            ins_code="ins-batch", symbol="فولاد", messages=messages
+        )
+        self.assertEqual((inserted, queued), (2, 4))
+
+        inserted_again, queued_again = self.db.enqueue_tsetmc_messages(
+            ins_code="ins-batch", symbol="فولاد", messages=messages
+        )
+        self.assertEqual((inserted_again, queued_again), (0, 0))
+        pending = self.db.get_pending_deliveries(limit=20)
+        self.assertEqual(len(pending), 4)
+        self.assertEqual(
+            {row["telegram_user_id"] for row in pending},
+            {11112, 22223},
+        )
+
     def test_codal_event_routes_to_all_users_with_same_normalized_symbol(self):
         for user_id, code, symbol in (
             (80808, "ins-codal-a", "وسكاب"),
@@ -1247,6 +1288,57 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(result["new_messages"], 1)
         self.assertEqual(result["deliveries_queued"], 1)
         self.assertEqual(self.db.get_pending_deliveries()[0]["title"], "پیام جدید")
+
+    def test_tsetmc_collector_remembers_all_ids_from_large_history(self):
+        self.db.upsert_user(user_id=66668, chat_id=66668)
+        self.db.add_symbol(user_id=66668, ins_code="ins-tse-large", symbol="سفار")
+
+        session = FakeMarketSession()
+        old_time = datetime.now(TEHRAN_TZ) - timedelta(days=30)
+        session.tsetmc_messages = [
+            {
+                "tseMsgIdn": f"tse-history-{index}",
+                "dEven": old_time.strftime("%Y%m%d"),
+                "hEven": old_time.strftime("%H%M%S"),
+                "tseTitle": "پیام تاریخی",
+                "tseDesc": "متن تاریخی",
+            }
+            for index in range(6001)
+        ]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+        baseline = collector.poll_tsetmc_symbol({
+            "ins_code": "ins-tse-large", "symbol": "سفار"
+        })
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["messages_seen"], 6001)
+        self.assertEqual(baseline["new_messages"], 0)
+
+        repeated = collector.poll_tsetmc_symbol({
+            "ins_code": "ins-tse-large", "symbol": "سفار"
+        })
+        self.assertEqual(repeated["new_messages"], 0)
+        self.assertEqual(repeated["new_message_candidates"], 0)
+
+        fresh_time = future_market_time(90)
+        session.tsetmc_messages.insert(0, {
+            "tseMsgIdn": "tse-history-new",
+            "dEven": fresh_time.strftime("%Y%m%d"),
+            "hEven": fresh_time.strftime("%H%M%S"),
+            "tseTitle": "پیام جدید",
+            "tseDesc": "متن جدید",
+        })
+        fresh = collector.poll_tsetmc_symbol({
+            "ins_code": "ins-tse-large", "symbol": "سفار"
+        })
+        self.assertEqual(fresh["new_messages"], 1)
+        self.assertEqual(fresh["new_message_candidates"], 1)
+        self.assertEqual(fresh["deliveries_queued"], 1)
+        self.assertEqual(
+            self.db.get_pending_deliveries(limit=10)[0]["title"],
+            "پیام جدید",
+        )
 
     def test_tsetmc_collector_deduplicates_and_orders_only_new_messages(self):
         self.db.upsert_user(user_id=66667, chat_id=66667)
