@@ -416,9 +416,22 @@ class UserMarketCollector:
             sort_key = (published or date.max, raw_clock, index)
             new_items.append((sort_key, external_id, item))
 
+        # The durable message table has a UNIQUE(source, external_id) index.
+        # Use it in bounded batches to skip IDs that were already stored but
+        # dropped from the old 5,000-ID cursor. This avoids thousands of
+        # per-message SQLite connections after a truncated cursor.
+        already_stored = self.db.existing_market_message_ids(
+            "tsetmc", [external_id for _key, external_id, _item in new_items]
+        )
+        if already_stored:
+            new_items = [
+                entry for entry in new_items if entry[1] not in already_stored
+            ]
+
         new_items.sort(key=lambda entry: entry[0])
 
         queued = 0
+        inserted_messages = 0
         for _sort_key, external_id, item in new_items:
             published = parse_tsetmc_date(item)
             raw_clock = re.sub(r"\D", "", str(item.get("hEven") or item.get("time") or ""))[-6:].zfill(6)
@@ -438,24 +451,20 @@ class UserMarketCollector:
                 published_epoch=tsetmc_published_epoch(item),
             )
             if inserted:
+                inserted_messages += 1
                 queued += deliveries
 
-        # Preserve IDs still present in the current API response, then retain
-        # older cursor IDs that have temporarily fallen out of that response.
-        remembered_ids = current_ids[:5000]
-        if len(remembered_ids) < 5000:
-            for old_id in previous or []:
-                old_id = str(old_id)
-                if old_id not in current_id_set:
-                    remembered_ids.append(old_id)
-                    current_id_set.add(old_id)
-                    if len(remembered_ids) >= 5000:
-                        break
-        self.db.set_state(state_key, remembered_ids)
+        # Keep the complete set of IDs returned by the source. A hard 5,000-ID
+        # truncation made instruments with larger histories reprocess the same
+        # older notices on every polling cycle. IDs omitted by a temporary
+        # source-history shift remain protected by the message table's UNIQUE
+        # constraint and the batched existing-ID check above.
+        self.db.set_state(state_key, current_ids)
         return {
             "symbol": symbol,
             "messages_seen": messages_seen,
-            "new_messages": len(new_items),
+            "new_messages": inserted_messages,
+            "already_stored_skipped": len(already_stored),
             "deliveries_queued": queued,
             "baseline": previous is None,
         }
@@ -824,6 +833,8 @@ class UserMarketCollector:
             "new_messages": 0,
             "deliveries_queued": 0,
             "errors": 0,
+            "slow_symbols": 0,
+            "already_stored_skipped": 0,
         }
         for instrument in instruments:
             symbol_started = time.monotonic()
@@ -833,16 +844,20 @@ class UserMarketCollector:
                 summary["messages_seen"] += result["messages_seen"]
                 summary["new_messages"] += result["new_messages"]
                 summary["deliveries_queued"] += result["deliveries_queued"]
-                self._log(
-                    "INFO", "tsetmc_collector",
-                    "symbol_poll_completed",
-                    "baseline" if result["baseline"] else "ok",
-                    symbol=result["symbol"],
-                    messages_seen=result["messages_seen"],
-                    new_messages=result["new_messages"],
-                    deliveries_queued=result["deliveries_queued"],
-                    duration_ms=duration_ms,
+                summary["already_stored_skipped"] += result.get(
+                    "already_stored_skipped", 0
                 )
+                # Successful per-symbol records created ~70k SQLite log rows/day
+                # at the configured 180-second interval. Keep the aggregate
+                # cycle record and log only genuinely slow symbols individually.
+                if duration_ms >= 5000:
+                    summary["slow_symbols"] += 1
+                    self._log(
+                        "WARNING", "tsetmc_collector", "symbol_poll_slow", "slow",
+                        symbol=result["symbol"],
+                        messages_seen=result["messages_seen"],
+                        duration_ms=duration_ms,
+                    )
             except Exception as exc:
                 summary["errors"] += 1
                 self._log(
