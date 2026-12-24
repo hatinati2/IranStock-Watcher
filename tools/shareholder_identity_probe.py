@@ -152,6 +152,7 @@ def main():
     def fetch(symbol, day):
         nonlocal request_count
         with brsapi_request_slot():
+            request_count += 1  # Count every attempted request, including network failures.
             try:
                 response = session.get(
                     API_URL, params={"key": key, "l18": symbol, "date": day},
@@ -159,7 +160,6 @@ def main():
                 )
             except requests.RequestException as exc:
                 raise RuntimeError(f"خطای ارتباط برای {symbol} ({type(exc).__name__})") from None
-        request_count += 1
         if response.status_code != 200:
             raise RuntimeError(f"نماد {symbol}، تاریخ {day}: پاسخ HTTP {response.status_code}")
         try:
@@ -183,6 +183,7 @@ def main():
         repeated = fetch(symbols[0], dates[0])
     except RuntimeError as exc:
         print(f"خطا: {exc}", file=sys.stderr)
+        print(f"تعداد درخواست‌های شروع‌شده: {request_count} از سقف ۵", file=sys.stderr)
         return 3
     finally:
         session.close()
