@@ -418,44 +418,51 @@ class UserMarketCollector:
 
         new_items.sort(key=lambda entry: entry[0])
 
-        queued = 0
+        batch = []
         for _sort_key, external_id, item in new_items:
             published = parse_tsetmc_date(item)
-            raw_clock = re.sub(r"\D", "", str(item.get("hEven") or item.get("time") or ""))[-6:].zfill(6)
+            raw_clock = re.sub(r"\\D", "", str(item.get("hEven") or item.get("time") or ""))[-6:].zfill(6)
             clock = ""
             if raw_clock.strip("0"):
                 clock = f"{raw_clock[:2]}:{raw_clock[2:4]}:{raw_clock[4:6]}"
             title = str(item.get("tseTitle") or item.get("title") or "پیام جدید ناظر").strip()[:1000]
             body = str(item.get("tseDesc") or item.get("content") or item.get("desc") or "").strip()[:3000]
-            inserted, deliveries = self.db.enqueue_market_message(
-                source="tsetmc",
-                external_id=external_id,
-                ins_code=ins_code,
-                symbol=symbol,
-                title=title,
-                body=body,
-                published_at=jalali_datetime_text(published, clock),
-                published_epoch=tsetmc_published_epoch(item),
-            )
-            if inserted:
-                queued += deliveries
+            batch.append({
+                "external_id": external_id,
+                "title": title,
+                "body": body,
+                "published_at": jalali_datetime_text(published, clock),
+                "published_epoch": tsetmc_published_epoch(item),
+            })
 
-        # Preserve IDs still present in the current API response, then retain
-        # older cursor IDs that have temporarily fallen out of that response.
-        remembered_ids = current_ids[:5000]
-        if len(remembered_ids) < 5000:
-            for old_id in previous or []:
-                old_id = str(old_id)
-                if old_id not in current_id_set:
-                    remembered_ids.append(old_id)
-                    current_id_set.add(old_id)
-                    if len(remembered_ids) >= 5000:
-                        break
+        inserted_count, queued = self.db.enqueue_tsetmc_messages(
+            ins_code=ins_code,
+            symbol=symbol,
+            messages=batch,
+        )
+
+        # Keep every ID in the current API response. The endpoint returns full
+        # instrument history, so a fixed 5,000-ID cap causes older rows in a
+        # large response to be misclassified as new on every subsequent poll.
+        # Retain up to 5,000 additional IDs from older responses in case the
+        # endpoint temporarily drops rows from its current snapshot.
+        remembered_ids = list(current_ids)
+        retained_old_ids = 0
+        for old_id in previous or []:
+            old_id = str(old_id)
+            if old_id not in current_id_set:
+                remembered_ids.append(old_id)
+                current_id_set.add(old_id)
+                retained_old_ids += 1
+                if retained_old_ids >= 5000:
+                    break
         self.db.set_state(state_key, remembered_ids)
         return {
             "symbol": symbol,
             "messages_seen": messages_seen,
-            "new_messages": len(new_items),
+            "new_messages": inserted_count,
+            "new_message_candidates": len(new_items),
+            "duplicate_messages_suppressed": len(new_items) - inserted_count,
             "deliveries_queued": queued,
             "baseline": previous is None,
         }
