@@ -515,6 +515,91 @@ class UserBotDatabase:
             ).fetchone()
         return row is not None
 
+    def enqueue_tsetmc_messages(
+        self,
+        *,
+        ins_code: str,
+        symbol: str,
+        messages: list[dict],
+    ) -> tuple[int, int]:
+        """Insert a TSETMC batch and queue eligible deliveries in one transaction.
+
+        Collector responses can contain thousands of unseen historical rows.
+        Reusing enqueue_market_message for each row would open and commit one
+        SQLite connection per notice. The subscription set is common to the
+        whole instrument batch, so read it once and commit the batch once.
+        """
+        if not messages:
+            return 0, 0
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now_epoch = time.time()
+        inserted_count = 0
+        queued_count = 0
+
+        with self.connect() as con:
+            subscribers = con.execute(
+                """SELECT s.telegram_user_id,s.added_at,u.created_at
+                   FROM user_bot_symbols s
+                   JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
+                   WHERE s.ins_code=?""",
+                (str(ins_code),),
+            ).fetchall()
+
+            eligible_subscribers = []
+            for row in subscribers:
+                created_epoch = _iso_epoch(row["created_at"])
+                added_epoch = _iso_epoch(row["added_at"])
+                if created_epoch is None or added_epoch is None:
+                    continue
+                eligible_subscribers.append(
+                    (int(row["telegram_user_id"]), max(created_epoch, added_epoch))
+                )
+
+            for message in messages:
+                raw_epoch = message.get("published_epoch")
+                event_epoch = float(raw_epoch) if raw_epoch is not None else None
+                cursor = con.execute(
+                    """INSERT OR IGNORE INTO user_bot_messages
+                       (source,external_id,ins_code,symbol,title,body,published_at,url,published_epoch,created_at)
+                       VALUES('tsetmc',?,?,?,?,?,?, '',?,?)""",
+                    (
+                        str(message["external_id"]),
+                        str(ins_code),
+                        str(symbol)[:64],
+                        str(message.get("title") or "پیام جدید ناظر")[:1000],
+                        str(message.get("body") or "")[:3000],
+                        str(message.get("published_at") or "")[:64],
+                        event_epoch,
+                        now,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    continue
+
+                inserted_count += 1
+                # Match enqueue_market_message: persist historical/invalid rows
+                # for deduplication, but never notify users about stale events.
+                if (
+                    event_epoch is None
+                    or event_epoch < now_epoch - MAX_NOTIFICATION_AGE_SECONDS
+                    or event_epoch > now_epoch + 300
+                ):
+                    continue
+
+                for user_id, eligible_after in eligible_subscribers:
+                    if event_epoch < eligible_after:
+                        continue
+                    result = con.execute(
+                        """INSERT OR IGNORE INTO user_bot_deliveries
+                           (message_id,telegram_user_id,status,eligible_after)
+                           VALUES(?,?,'pending',?)""",
+                        (cursor.lastrowid, user_id, eligible_after),
+                    )
+                    queued_count += max(0, result.rowcount)
+
+        return inserted_count, queued_count
+
     def enqueue_market_message(
         self,
         *,
