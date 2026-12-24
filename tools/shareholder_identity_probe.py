@@ -115,7 +115,7 @@ def by_id(left, right):
 
 def main():
     parser = argparse.ArgumentParser(description="آزمایش مستقل شناسه سهامداران BrsApi؛ فقط خواندن، بدون تغییر پروژه.")
-    parser.add_argument("--symbols", nargs="+", default=["شتران", "فولاد"], help="۲ تا ۵ نماد؛ پیش‌فرض: شتران فولاد")
+    parser.add_argument("--symbols", nargs="+", default=["شتران", "فولاد"], help="دقیقاً ۲ نماد؛ پیش‌فرض: شتران فولاد")
     parser.add_argument("--dates", nargs="+", help="دو تاریخ شمسی YYYY-MM-DD؛ پیش‌فرض: امروز و روز قبل تهران")
     parser.add_argument("--project-dir", default="/opt/iranstock-watcher/app")
     parser.add_argument("--config", default="/opt/iranstock-watcher/data/api-providers.json")
@@ -123,8 +123,8 @@ def main():
     args = parser.parse_args()
 
     symbols = list(dict.fromkeys(str(x).strip() for x in args.symbols if str(x).strip()))
-    if not 2 <= len(symbols) <= 5:
-        parser.error("برای مقایسه ۲ تا ۵ نماد یکتا وارد کن.")
+    if len(symbols) != 2:
+        parser.error("برای کنترل سهمیه، دقیقاً ۲ نماد یکتا وارد کن.")
     dates = list(dict.fromkeys(normalize_date(x) for x in (args.dates or default_dates())))
     if len(dates) != 2:
         parser.error("دقیقاً دو تاریخ یکتا لازم است.")
@@ -244,7 +244,7 @@ def main():
         raise
 
     print("\n===== خلاصه آزمایش =====")
-    print(f"درخواست‌ها: {request_count} (حداکثر ۵ درخواست)")
+    print(f"درخواست‌ها: {request_count} از سقف آزمایش ۵ درخواست")
     print(f"نمادها: {'، '.join(symbols)} | تاریخ‌ها: {'، '.join(dates)}")
     print(f"فیلدهای برگشتی: {', '.join(sorted(all_fields)) or 'نامشخص'}")
     print(f"فیلدهای احتمالی نوع شخص: {', '.join(type_fields) if type_fields else 'در خروجی دیده نشد'}")
@@ -260,7 +260,7 @@ def main():
         changed = sum(not x["same_id"] for x in matches)
         print(f"  {symbol}: {len(matches) - changed} ثابت، {changed} تغییرکرده از {len(matches)} تطبیق نام")
     print(f"گزارش کامل (بدون کلید API): {output}")
-    print("این آزمایش فقط API را می‌خواند و به دیتابیس یا سرویس‌های پروژه دست نمی‌زند.")
+    print("این آزمایش دقیقاً حداکثر ۵ درخواست BrsApi دارد؛ فقط API را می‌خواند و به دیتابیس یا سرویس‌های پروژه دست نمی‌زند.")
     return 0
 
 
