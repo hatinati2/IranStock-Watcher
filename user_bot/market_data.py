@@ -382,28 +382,46 @@ class UserMarketCollector:
         if not isinstance(messages, list):
             raise RuntimeError("TSETMC message list is invalid.")
 
-        ordered = sorted(
-            (item for item in messages if isinstance(item, dict)),
-            key=lambda item: (
-                parse_tsetmc_date(item) or date.max,
-                re.sub(r"\D", "", str(item.get("hEven") or "")),
-            ),
-        )
         state_key = f"tsetmc_seen_{ins_code}"
         previous = self.db.get_state(state_key, None)
-        seen = set(previous or [])
-        current_ids = [self._tsetmc_external_id(item) for item in ordered]
+        seen = set(str(value) for value in (previous or []))
+
+        # The CDN response contains the full notice history for an instrument.
+        # Walk it once: the previous implementation sorted every historical
+        # row and then traversed it twice more to build IDs and detect updates.
+        # Only unseen notices need chronological sorting before delivery.
+        current_ids = []
+        current_id_set = set()
         new_items = []
-        if previous is not None:
-            for item in ordered:
-                external_id = self._tsetmc_external_id(item)
-                if external_id not in seen:
-                    new_items.append((external_id, item))
+        messages_seen = 0
+        for index, item in enumerate(messages):
+            if not isinstance(item, dict):
+                continue
+            messages_seen += 1
+            external_id = self._tsetmc_external_id(item)
+            if external_id not in current_id_set:
+                current_ids.append(external_id)
+                current_id_set.add(external_id)
+
+            if previous is None or external_id in seen:
+                continue
+
+            # Mark as seen while scanning so duplicate rows in one API response
+            # cannot be queued or counted more than once.
+            seen.add(external_id)
+            published = parse_tsetmc_date(item)
+            raw_clock = re.sub(
+                r"\\D", "", str(item.get("hEven") or item.get("time") or "")
+            )[-6:]
+            sort_key = (published or date.max, raw_clock, index)
+            new_items.append((sort_key, external_id, item))
+
+        new_items.sort(key=lambda entry: entry[0])
 
         queued = 0
-        for external_id, item in new_items:
+        for _sort_key, external_id, item in new_items:
             published = parse_tsetmc_date(item)
-            raw_clock = re.sub(r"\D", "", str(item.get("hEven") or item.get("time") or ""))[-6:].zfill(6)
+            raw_clock = re.sub(r"\\D", "", str(item.get("hEven") or item.get("time") or ""))[-6:].zfill(6)
             clock = ""
             if raw_clock.strip("0"):
                 clock = f"{raw_clock[:2]}:{raw_clock[2:4]}:{raw_clock[4:6]}"
@@ -422,10 +440,21 @@ class UserMarketCollector:
             if inserted:
                 queued += deliveries
 
-        self.db.set_state(state_key, list(dict.fromkeys(current_ids + list(seen)))[:5000])
+        # Preserve IDs still present in the current API response, then retain
+        # older cursor IDs that have temporarily fallen out of that response.
+        remembered_ids = current_ids[:5000]
+        if len(remembered_ids) < 5000:
+            for old_id in previous or []:
+                old_id = str(old_id)
+                if old_id not in current_id_set:
+                    remembered_ids.append(old_id)
+                    current_id_set.add(old_id)
+                    if len(remembered_ids) >= 5000:
+                        break
+        self.db.set_state(state_key, remembered_ids)
         return {
             "symbol": symbol,
-            "messages_seen": len(ordered),
+            "messages_seen": messages_seen,
             "new_messages": len(new_items),
             "deliveries_queued": queued,
             "baseline": previous is None,
@@ -787,11 +816,21 @@ class UserMarketCollector:
         }
 
     def poll_tsetmc(self) -> dict:
+        cycle_started = time.monotonic()
         instruments = self.db.get_subscribed_symbols()
-        summary = {"symbols": len(instruments), "new_messages": 0, "deliveries_queued": 0, "errors": 0}
+        summary = {
+            "symbols": len(instruments),
+            "messages_seen": 0,
+            "new_messages": 0,
+            "deliveries_queued": 0,
+            "errors": 0,
+        }
         for instrument in instruments:
+            symbol_started = time.monotonic()
             try:
                 result = self.poll_tsetmc_symbol(instrument)
+                duration_ms = round((time.monotonic() - symbol_started) * 1000)
+                summary["messages_seen"] += result["messages_seen"]
                 summary["new_messages"] += result["new_messages"]
                 summary["deliveries_queued"] += result["deliveries_queued"]
                 self._log(
@@ -802,6 +841,7 @@ class UserMarketCollector:
                     messages_seen=result["messages_seen"],
                     new_messages=result["new_messages"],
                     deliveries_queued=result["deliveries_queued"],
+                    duration_ms=duration_ms,
                 )
             except Exception as exc:
                 summary["errors"] += 1
@@ -809,9 +849,11 @@ class UserMarketCollector:
                     "ERROR", "tsetmc_collector", "symbol_poll_failed", "error",
                     symbol=str(instrument.get("symbol", "")),
                     error_type=type(exc).__name__,
+                    duration_ms=round((time.monotonic() - symbol_started) * 1000),
                 )
             # The shared request gate enforces the inter-request pause and
             # lets the next high-priority observer request queue immediately.
+        summary["duration_ms"] = round((time.monotonic() - cycle_started) * 1000)
         self._log(
             "INFO" if summary["errors"] == 0 else "WARNING",
             "tsetmc_collector", "poll_cycle_completed",
