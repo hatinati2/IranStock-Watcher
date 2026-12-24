@@ -411,7 +411,7 @@ class UserMarketCollector:
             seen.add(external_id)
             published = parse_tsetmc_date(item)
             raw_clock = re.sub(
-                r"\\D", "", str(item.get("hEven") or item.get("time") or "")
+                r"\D", "", str(item.get("hEven") or item.get("time") or "")
             )[-6:]
             sort_key = (published or date.max, raw_clock, index)
             new_items.append((sort_key, external_id, item))
@@ -421,7 +421,7 @@ class UserMarketCollector:
         queued = 0
         for _sort_key, external_id, item in new_items:
             published = parse_tsetmc_date(item)
-            raw_clock = re.sub(r"\\D", "", str(item.get("hEven") or item.get("time") or ""))[-6:].zfill(6)
+            raw_clock = re.sub(r"\D", "", str(item.get("hEven") or item.get("time") or ""))[-6:].zfill(6)
             clock = ""
             if raw_clock.strip("0"):
                 clock = f"{raw_clock[:2]}:{raw_clock[2:4]}:{raw_clock[4:6]}"
