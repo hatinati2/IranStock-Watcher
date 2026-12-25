@@ -2147,6 +2147,9 @@ class UserBotIsolationTests(unittest.TestCase):
             short_clock_epoch,
             places=3,
         )
+        self.assertIsNone(
+            tsetmc_published_epoch({"dEven": "20261222", "hEven": 0})
+        )
         self.assertIsNone(parse_tsetmc_date({"dEven": "۱۶۵۰/۰۱/۰۱"}))
 
     def test_codal_jalali_publication_date_converts_to_correct_tehran_epoch(self):
