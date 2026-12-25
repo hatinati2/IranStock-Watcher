@@ -1069,7 +1069,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(stats["categories"]["bot"]["today_failed"], 1)
 
     def test_delivery_statistics_are_split_by_source_and_tehran_day(self):
-        user_ids = (70101, 70102, 70103, 70104, 70105)
+        user_ids = (70101, 70102, 70103, 70104, 70105, 70106, 70107, 70108)
         for user_id in user_ids:
             self.db.upsert_user(user_id=user_id, chat_id=user_id)
 
@@ -1106,6 +1106,24 @@ class UserBotIsolationTests(unittest.TestCase):
                    VALUES('tsetmc','stats-observer-pending','t1','نماد','ناظر در صف',?)""",
                 (now,),
             ).lastrowid
+            state_sent = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','state-change:123456','t1','نماد','تغییر وضعیت موفق',?)""",
+                (now,),
+            ).lastrowid
+            state_failed = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','state-change:123457','t1','نماد','تغییر وضعیت ناموفق',?)""",
+                (now,),
+            ).lastrowid
+            state_pending = con.execute(
+                """INSERT INTO user_bot_messages
+                   (source,external_id,ins_code,symbol,title,created_at)
+                   VALUES('tsetmc','state-change:123458','t1','نماد','تغییر وضعیت در صف',?)""",
+                (now,),
+            ).lastrowid
             con.executemany(
                 """INSERT INTO user_bot_deliveries
                    (message_id,telegram_user_id,status,sent_at,failed_at)
@@ -1116,6 +1134,9 @@ class UserBotIsolationTests(unittest.TestCase):
                     (observer_sent, user_ids[2], "sent", old, ""),
                     (observer_failed, user_ids[3], "failed", "", old),
                     (observer_pending, user_ids[4], "pending", "", ""),
+                    (state_sent, user_ids[5], "sent", now, ""),
+                    (state_failed, user_ids[6], "failed", "", now),
+                    (state_pending, user_ids[7], "pending", "", ""),
                 ],
             )
 
@@ -1138,6 +1159,13 @@ class UserBotIsolationTests(unittest.TestCase):
             },
         )
         self.assertEqual(
+            stats["categories"]["tsetmc_state"],
+            {
+                "sent": 1, "failed": 1, "pending": 1,
+                "today_sent": 1, "today_failed": 1,
+            },
+        )
+        self.assertEqual(
             stats["categories"]["bot"],
             {
                 "sent": 1, "failed": 1, "pending": 0,
@@ -1147,8 +1175,8 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(
             stats["total"],
             {
-                "sent": 3, "failed": 3, "pending": 1,
-                "today_sent": 2, "today_failed": 2,
+                "sent": 4, "failed": 4, "pending": 2,
+                "today_sent": 3, "today_failed": 3,
             },
         )
 

@@ -3016,7 +3016,7 @@ def user_bot_delivery_statistics() -> dict:
                 "sent": 0, "failed": 0, "pending": 0,
                 "today_sent": 0, "today_failed": 0,
             }
-            for key in ("codal", "tsetmc", "bot")
+            for key in ("codal", "tsetmc", "tsetmc_state", "bot")
         },
         "total": {
             "sent": 0, "failed": 0, "pending": 0,
