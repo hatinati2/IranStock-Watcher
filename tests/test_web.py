@@ -882,6 +882,78 @@ class WatcherWebTests(unittest.TestCase):
             "codal_interval": "180",
         })
 
+    def test_admin_can_queue_manual_reminder_for_unverified_membership_users(self):
+        with tempfile.TemporaryDirectory(prefix="user-bot-manual-broadcast-") as temp_dir:
+            database_path = os.path.join(temp_dir, "user-bot.sqlite3")
+            with patch.object(watcher, "USER_BOT_DB_PATH", watcher.Path(database_path)):
+                with patch.object(
+                    watcher, "user_bot_service_status", return_value={"active": True}
+                ):
+                    user_db = UserBotDatabase(database_path)
+                    user_db.initialize()
+                    user_db.upsert_user(
+                        user_id=876543211, chat_id=876543211,
+                        username="not_checked", first_name="هنوز بررسی نکرده",
+                    )
+                    user_db.upsert_user(
+                        user_id=876543212, chat_id=876543212,
+                        username="confirmed", first_name="عضو تأییدشده",
+                    )
+                    user_db.record_membership(
+                        user_id=876543212,
+                        channel_id="@required_channel",
+                        member_status="member",
+                        is_member=True,
+                        valid_until=9999999999,
+                    )
+
+                    self.login()
+                    page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
+                    self.assertEqual(page.status_code, 200)
+                    html = page.get_data(as_text=True)
+                    self.assertIn("ارسال پیام دستی به کاربران با عضویت تأییدنشده", html)
+                    self.assertIn("1 گیرنده", html)
+                    self.assertIn('name="manual_message"', html)
+
+                    csrf = self._user_bot_csrf()
+                    response = self.client.post(
+                        watcher.PANEL_PATH + "/user-bot/manual-broadcast",
+                        data={
+                            "csrf": csrf,
+                            "manual_message": "برای تکمیل ثبت‌نام، عضویت کانال را بررسی کن.",
+                        },
+                    )
+                    self.assertEqual(response.status_code, 302)
+                    pending = user_db.get_pending_manual_broadcast_deliveries(limit=10)
+                    self.assertEqual(len(pending), 1)
+                    self.assertEqual(pending[0]["telegram_user_id"], 876543211)
+                    self.assertEqual(
+                        pending[0]["message"],
+                        "برای تکمیل ثبت‌نام، عضویت کانال را بررسی کن.",
+                    )
+                    overview = user_db.get_manual_broadcast_overview()
+                    self.assertEqual(overview["broadcasts"][0]["target_count"], 1)
+                    self.assertEqual(overview["broadcasts"][0]["pending_count"], 1)
+
+    def test_manual_broadcast_route_requires_active_user_bot_service(self):
+        with tempfile.TemporaryDirectory(prefix="user-bot-manual-offline-") as temp_dir:
+            database_path = os.path.join(temp_dir, "user-bot.sqlite3")
+            with patch.object(watcher, "USER_BOT_DB_PATH", watcher.Path(database_path)):
+                with patch.object(
+                    watcher, "user_bot_service_status", return_value={"active": False}
+                ):
+                    user_db = UserBotDatabase(database_path)
+                    user_db.initialize()
+                    user_db.upsert_user(user_id=876543213, chat_id=876543213)
+                    self.login()
+                    csrf = self._user_bot_csrf()
+                    response = self.client.post(
+                        watcher.PANEL_PATH + "/user-bot/manual-broadcast",
+                        data={"csrf": csrf, "manual_message": "پیام آزمایشی"},
+                    )
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(user_db.get_manual_broadcast_overview()["broadcasts"], [])
+
     def test_user_bot_settings_are_separate_private_and_masked(self):
         self.login()
         token = "123456:ABCdefghij_0123456789-abcdefghijk"
