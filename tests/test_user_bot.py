@@ -116,6 +116,7 @@ class FakeTelegramSession:
 class FakeMarketSession:
     def __init__(self):
         self.tsetmc_messages = []
+        self.tsetmc_state_changes = []
         self.codal_reports = []
         self.prepared_by_ins_code = {}
         self.prepared_global_reports = []
@@ -124,6 +125,8 @@ class FakeMarketSession:
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
+        if "/MarketData/GetInstrumentStateTop/" in url:
+            return FakeResponse({"instrumentState": list(self.tsetmc_state_changes)})
         if "/Msg/GetMsgByInsCode/" in url:
             return FakeResponse({"msg": list(self.tsetmc_messages)})
         if "GetPreparedDataByInsCode/" in url:
@@ -1303,6 +1306,78 @@ class UserBotIsolationTests(unittest.TestCase):
             ["پیام جدید قدیمی‌تر", "پیام جدید تازه‌تر"],
         )
 
+    def test_tsetmc_state_changes_are_incremental_and_deduplicated(self):
+        user_id = 66701
+        ins_code = "ins-state-change"
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=user_id, ins_code=ins_code, symbol="خساپا")
+
+        session = FakeMarketSession()
+        baseline_time = future_market_time(30)
+        baseline_row = {
+            "idn": 100,
+            "dEven": baseline_time.strftime("%Y%m%d"),
+            "hEven": int(baseline_time.strftime("%H%M%S")),
+            "insCode": ins_code,
+            "lVal18AFC": "خساپا",
+            "cEtaval": "A ",
+            "cEtavalTitle": "مجاز",
+            "underSupervision": 0,
+        }
+        session.tsetmc_state_changes = [baseline_row]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        # First poll seeds the 500-row global cursor and sends no history.
+        first = collector.poll_tsetmc()
+        self.assertTrue(first["state_baseline"])
+        self.assertEqual(first["state_messages_new"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        changed_at = future_market_time(90)
+        changed_row = {
+            "idn": 101,
+            "dEven": changed_at.strftime("%Y%m%d"),
+            "hEven": int(changed_at.strftime("%H%M%S")),
+            "insCode": ins_code,
+            "lVal18AFC": "خساپا",
+            "cEtaval": "I ",
+            "cEtavalTitle": "ممنوع",
+            "underSupervision": 1,
+        }
+        unrelated_row = {
+            **changed_row,
+            "idn": 102,
+            "insCode": "not-subscribed",
+            "lVal18AFC": "نماد دیگر",
+        }
+        session.tsetmc_state_changes = [
+            unrelated_row, changed_row, baseline_row
+        ]
+
+        second = collector.poll_tsetmc()
+        self.assertEqual(second["state_rows_new"], 2)
+        self.assertEqual(second["state_messages_new"], 1)
+        self.assertEqual(second["state_deliveries_queued"], 1)
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["title"], "تغییر وضعیت نماد خساپا")
+        self.assertIn("ممنوع", pending[0]["body"])
+        self.assertIn("تحت نظارت", pending[0]["body"])
+
+        # Repeated delivery of the same top rows does not enqueue a duplicate.
+        third = collector.poll_tsetmc()
+        self.assertEqual(third["state_messages_new"], 0)
+        self.assertEqual(third["state_deliveries_queued"], 0)
+        self.assertEqual(len(self.db.get_pending_deliveries(limit=10)), 1)
+
+        state_calls = [
+            url for url, _kwargs in session.calls
+            if "/MarketData/GetInstrumentStateTop/" in url
+        ]
+        self.assertEqual(len(state_calls), 3)
+
     def test_tsetmc_large_history_cursor_and_existing_messages_are_batched(self):
         import json
         import sqlite3
@@ -2059,6 +2134,17 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertAlmostEqual(
             tsetmc_published_epoch(jalali_message),
             expected_epoch,
+            places=3,
+        )
+
+        # State-change rows may serialize 06:01:30 as integer 60130.
+        short_clock_message = {"dEven": "20261222", "hEven": 60130}
+        short_clock_epoch = datetime(
+            2026, 12, 22, 6, 1, 30, tzinfo=TEHRAN_TZ,
+        ).timestamp()
+        self.assertAlmostEqual(
+            tsetmc_published_epoch(short_clock_message),
+            short_clock_epoch,
             places=3,
         )
         self.assertIsNone(parse_tsetmc_date({"dEven": "۱۶۵۰/۰۱/۰۱"}))
