@@ -2,7 +2,9 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - feature/tsetmc-instrument-state-alerts
   pull_request:
     branches: [main]
 
