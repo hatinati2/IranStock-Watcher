@@ -932,8 +932,8 @@ class UserMarketCollector:
                 row.get("cEtavalTitle") or row.get("cEtaval") or "نامشخص"
             ).strip()
             body = f"وضعیت نماد به «{status_title}» تغییر کرد."
-            under_supervision = digits_ascii(row.get("underSupervision")).strip()
-            if under_supervision not in {"", "0"}:
+            under_supervision = digits_ascii(row.get("underSupervision")).strip().casefold()
+            if under_supervision not in {"", "0", "false", "no"}:
                 body += "\nاین نماد تحت نظارت است."
 
             pending.append({
