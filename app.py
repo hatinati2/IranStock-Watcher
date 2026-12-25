@@ -1630,6 +1630,7 @@ def sync_user_bot_proxy_snapshot() -> None:
         required_channel=values["required_channel"],
         join_url=values["join_url"],
         tsetmc_interval=values["tsetmc_interval"],
+        tsetmc_state_interval=values["tsetmc_state_interval"],
         codal_interval=values["codal_interval"],
         telegram_proxy=shared_proxy,
     )
@@ -1672,6 +1673,7 @@ def user_bot_configuration_summary() -> dict:
             "required_channel": "",
             "join_url": "",
             "tsetmc_interval": "45",
+            "tsetmc_state_interval": "60",
             "codal_interval": "180",
             "ready": False,
             "conflict": False,
@@ -3053,6 +3055,7 @@ def user_bot_settings():
                 required_channel=request.form.get("required_channel", ""),
                 join_url=request.form.get("join_url", ""),
                 tsetmc_interval=request.form.get("tsetmc_interval", "45"),
+                tsetmc_state_interval=request.form.get("tsetmc_state_interval", "60"),
                 codal_interval=request.form.get("codal_interval", "180"),
                 clear_token=clear_token,
                 telegram_proxy=telegram_proxy_pool_text(get_settings()),

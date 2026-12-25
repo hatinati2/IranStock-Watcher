@@ -878,6 +878,7 @@ class WatcherWebTests(unittest.TestCase):
             "required_channel": "@required_channel",
             "join_url": "https://t.me/required_channel",
             "tsetmc_interval": "45",
+            "tsetmc_state_interval": "60",
             "codal_interval": "180",
         })
 
@@ -890,6 +891,7 @@ class WatcherWebTests(unittest.TestCase):
         self.assertEqual(watcher.USER_BOT_CONFIG_PATH.stat().st_mode & 0o777, 0o600)
         stored = watcher.USER_BOT_CONFIG_PATH.read_text(encoding="utf-8")
         self.assertIn("USER_BOT_TOKEN=" + token, stored)
+        self.assertIn("USER_BOT_TSETMC_STATE_INTERVAL=60", stored)
 
         page = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
         html = page.get_data(as_text=True)
@@ -897,6 +899,10 @@ class WatcherWebTests(unittest.TestCase):
         self.assertIn("توکن فعلی", html)
         self.assertIn("@required_channel", html)
         self.assertIn("تنظیمات ربات کاربران", html)
+        self.assertRegex(
+            html,
+            r'name="tsetmc_state_interval" type="number" min="20" max="600" value="60"',
+        )
 
         with watcher.db_connect() as con:
             setting_keys = {

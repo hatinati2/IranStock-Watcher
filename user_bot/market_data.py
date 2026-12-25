@@ -33,6 +33,8 @@ TSETMC_API_ROOT = "https://cdn.tsetmc.com/api"
 CODAL_API_URL = "https://search.codal.ir/api/search/v2/q"
 CODAL_PAGE_SIZE = 20
 CODAL_MAX_PAGES_PER_SYMBOL = 10
+TSETMC_STATE_TOP_LIMIT = 500
+TSETMC_STATE_CURSOR_KEY = "tsetmc_state_seen_ids"
 BRSAPI_PAGE_SIZE = 20
 BRSAPI_HEAD_PAGES_PER_CYCLE = 5
 BRSAPI_BACKFILL_PAGES_PER_CYCLE = 5
@@ -83,9 +85,10 @@ def tsetmc_published_epoch(message: dict) -> float | None:
     raw_clock = re.sub(
         r"\D", "", digits_ascii(message.get("hEven") or message.get("time") or "")
     )
-    if published is None or len(raw_clock) < 6:
+    if published is None or len(raw_clock) < 5 or not raw_clock.strip("0"):
         return None
-    raw_clock = raw_clock[-6:]
+    # TSETMC often serializes times like 06:01:30 as integer 60130.
+    raw_clock = raw_clock[-6:].zfill(6)
     try:
         hour, minute, second = int(raw_clock[:2]), int(raw_clock[2:4]), int(raw_clock[4:6])
         value = datetime.combine(
@@ -336,14 +339,22 @@ class UserMarketCollector:
             close()
 
     def _get_json(self, url: str) -> dict:
+        # Keep the auxiliary state feed from holding the shared TSETMC request
+        # gate for the full observer-message timeout when its endpoint stalls.
+        timeout = (3.05, 5.0) if "/MarketData/GetInstrumentStateTop/" in url else 20
         priority = (
-            "high" if "/Msg/GetMsgByInsCode/" in url else "normal"
+            "high"
+            if (
+                "/Msg/GetMsgByInsCode/" in url
+                or "/MarketData/GetInstrumentStateTop/" in url
+            )
+            else "normal"
         )
         response = self.tsetmc_request_gate.get(
             self.session,
             url,
             priority=priority,
-            timeout=20,
+            timeout=timeout,
             headers={
                 "User-Agent": USER_AGENT,
                 "Accept": "application/json,text/plain,*/*",
@@ -824,6 +835,155 @@ class UserMarketCollector:
             "baseline_backfill": baseline_backfill,
         }
 
+    def poll_tsetmc_state_changes(self, instruments: list[dict] | None = None) -> dict:
+        """Collect recent market-wide instrument-state changes once per cycle.
+
+        The first successful poll seeds the cursor without sending historical
+        state changes. Later polls only enqueue newly observed IDs for symbols
+        currently subscribed by at least one user.
+        """
+        instruments = (
+            self.db.get_subscribed_symbols() if instruments is None else instruments
+        )
+        subscribed_by_ins_code = {
+            str(item.get("ins_code") or ""): item
+            for item in instruments
+            if str(item.get("ins_code") or "")
+        }
+        result = {
+            "state_rows_seen": 0,
+            "state_rows_new": 0,
+            "state_messages_new": 0,
+            "state_deliveries_queued": 0,
+            "state_messages_skipped_existing": 0,
+            "state_baseline": False,
+        }
+        if not subscribed_by_ins_code:
+            return result
+
+        payload = self._get_json(
+            f"{TSETMC_API_ROOT}/MarketData/GetInstrumentStateTop/{TSETMC_STATE_TOP_LIMIT}"
+        )
+        rows = payload.get("instrumentState", [])
+        if not isinstance(rows, list):
+            raise RuntimeError("TSETMC instrument-state list is invalid.")
+        result["state_rows_seen"] = len(rows)
+
+        current_ids = []
+        current_id_set = set()
+        valid_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_id = digits_ascii(row.get("idn")).strip()
+            if not raw_id.isdigit() or int(raw_id) <= 0:
+                # The single-row empty response from the per-day endpoint uses
+                # idn=0 and insCode=0; ignore that sentinel if it appears here.
+                continue
+            external_id = str(int(raw_id))
+            if external_id in current_id_set:
+                continue
+            current_id_set.add(external_id)
+            current_ids.append(external_id)
+            valid_rows.append((external_id, row))
+
+        # An empty/malformed response is not a valid baseline and must not
+        # reset the cursor; retry it on the next scheduled cycle.
+        if not valid_rows:
+            return result
+
+        previous = self.db.get_state(TSETMC_STATE_CURSOR_KEY, None)
+        valid_previous = (
+            isinstance(previous, list)
+            and bool(previous)
+            and all(
+                str(value).strip().isdigit() and int(str(value).strip()) > 0
+                for value in previous
+            )
+        )
+        if not valid_previous:
+            # Missing, empty or malformed cursors must baseline rather than
+            # risk sending up to 500 historical rows as new notifications.
+            self.db.set_state(TSETMC_STATE_CURSOR_KEY, current_ids)
+            result["state_baseline"] = True
+            return result
+
+        previous_ids = {str(int(value)) for value in previous}
+        new_rows = [
+            (external_id, row)
+            for external_id, row in valid_rows
+            if external_id not in previous_ids
+        ]
+        result["state_rows_new"] = len(new_rows)
+
+        pending = []
+        for external_id, row in new_rows:
+            ins_code = str(row.get("insCode") or "").strip()
+            instrument = subscribed_by_ins_code.get(ins_code)
+            if instrument is None:
+                continue
+
+            published = parse_tsetmc_date(row)
+            published_epoch = tsetmc_published_epoch(row)
+            if published is None or published_epoch is None:
+                continue
+
+            raw_clock = re.sub(
+                r"\D", "", digits_ascii(row.get("hEven") or "")
+            )[-6:].zfill(6)
+            clock = f"{raw_clock[:2]}:{raw_clock[2:4]}:{raw_clock[4:6]}"
+            symbol = str(instrument.get("symbol") or row.get("lVal18AFC") or "").strip()
+            if not symbol:
+                continue
+
+            status_title = str(
+                row.get("cEtavalTitle") or row.get("cEtaval") or "نامشخص"
+            ).strip()
+            body = f"وضعیت نماد به «{status_title}» تغییر کرد."
+            under_supervision = digits_ascii(row.get("underSupervision")).strip().casefold()
+            if under_supervision not in {"", "0", "false", "no"}:
+                body += "\nاین نماد تحت نظارت است."
+
+            pending.append({
+                "external_id": f"state-change:{external_id}",
+                "ins_code": ins_code,
+                "symbol": symbol,
+                "title": f"تغییر وضعیت نماد {symbol}",
+                "body": body,
+                "published_at": jalali_datetime_text(published, clock),
+                "published_epoch": published_epoch,
+                "sort_key": (published_epoch, int(external_id)),
+            })
+
+        pending.sort(key=lambda item: item["sort_key"])
+        existing = self.db.existing_market_message_ids(
+            "tsetmc", [item["external_id"] for item in pending]
+        )
+        result["state_messages_skipped_existing"] = len(existing)
+
+        for item in pending:
+            if item["external_id"] in existing:
+                continue
+            inserted, deliveries = self.db.enqueue_market_message(
+                source="tsetmc",
+                external_id=item["external_id"],
+                ins_code=item["ins_code"],
+                symbol=item["symbol"],
+                title=item["title"],
+                body=item["body"],
+                published_at=item["published_at"],
+                published_epoch=item["published_epoch"],
+            )
+            if inserted:
+                result["state_messages_new"] += 1
+                result["state_deliveries_queued"] += deliveries
+
+        # The endpoint is a rolling top-N list, not a paginated history. Keep
+        # only its current IDs; the durable messages table protects against a
+        # row reappearing after it falls out of the top-N window.
+        self.db.set_state(TSETMC_STATE_CURSOR_KEY, current_ids)
+        return result
+
     def poll_tsetmc(self) -> dict:
         cycle_started = time.monotonic()
         instruments = self.db.get_subscribed_symbols()
@@ -836,6 +996,7 @@ class UserMarketCollector:
             "slow_symbols": 0,
             "already_stored_skipped": 0,
         }
+
         for instrument in instruments:
             symbol_started = time.monotonic()
             try:

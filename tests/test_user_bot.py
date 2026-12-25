@@ -116,6 +116,7 @@ class FakeTelegramSession:
 class FakeMarketSession:
     def __init__(self):
         self.tsetmc_messages = []
+        self.tsetmc_state_changes = []
         self.codal_reports = []
         self.prepared_by_ins_code = {}
         self.prepared_global_reports = []
@@ -124,6 +125,8 @@ class FakeMarketSession:
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
+        if "/MarketData/GetInstrumentStateTop/" in url:
+            return FakeResponse({"instrumentState": list(self.tsetmc_state_changes)})
         if "/Msg/GetMsgByInsCode/" in url:
             return FakeResponse({"msg": list(self.tsetmc_messages)})
         if "GetPreparedDataByInsCode/" in url:
@@ -281,6 +284,41 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertFalse(tsetmc_thread.is_alive())
         self.assertTrue(self.bot.tsetmc_collector.closed)
         self.assertTrue(self.bot.codal_collector.closed)
+
+    def test_tsetmc_state_worker_runs_independently_and_closes_its_collector(self):
+        stop_event = threading.Event()
+        polled = threading.Event()
+
+        class FakeStateCollector:
+            closed = False
+
+            def poll_tsetmc_state_changes(self):
+                polled.set()
+                stop_event.set()
+                return {"state_baseline": True, "state_rows_seen": 1}
+
+            def close(self):
+                self.closed = True
+
+        collector = FakeStateCollector()
+        self.bot.tsetmc_state_collector = collector
+        worker = threading.Thread(
+            target=self.bot._tsetmc_state_worker_loop,
+            args=(stop_event,),
+        )
+        worker.start()
+        worker.join(2)
+
+        self.assertTrue(polled.wait(0.1))
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(collector.closed)
+        with self.db.connect() as con:
+            completed = con.execute(
+                """SELECT COUNT(*) FROM user_bot_logs
+                   WHERE component='tsetmc_state_collector'
+                     AND event='poll_cycle_completed' AND result='baseline'"""
+            ).fetchone()[0]
+        self.assertEqual(completed, 1)
 
     def test_shared_tsetmc_request_gate_serializes_concurrent_sessions(self):
         gate = TSETMCRequestGate(minimum_interval_seconds=0)
@@ -1303,6 +1341,128 @@ class UserBotIsolationTests(unittest.TestCase):
             ["پیام جدید قدیمی‌تر", "پیام جدید تازه‌تر"],
         )
 
+    def test_tsetmc_state_changes_are_incremental_and_deduplicated(self):
+        user_id = 66701
+        ins_code = "ins-state-change"
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=user_id, ins_code=ins_code, symbol="خساپا")
+
+        session = FakeMarketSession()
+        baseline_time = future_market_time(30)
+        baseline_row = {
+            "idn": 100,
+            "dEven": baseline_time.strftime("%Y%m%d"),
+            "hEven": int(baseline_time.strftime("%H%M%S")),
+            "insCode": ins_code,
+            "lVal18AFC": "خساپا",
+            "cEtaval": "A ",
+            "cEtavalTitle": "مجاز",
+            "underSupervision": 0,
+        }
+        session.tsetmc_state_changes = [baseline_row]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        # The observer worker never touches the instrument-state endpoint.
+        observer_cycle = collector.poll_tsetmc()
+        self.assertEqual(observer_cycle["symbols"], 1)
+        self.assertEqual(
+            sum("/MarketData/GetInstrumentStateTop/" in url for url, _ in session.calls),
+            0,
+        )
+
+        # The dedicated state worker's first poll seeds the global cursor only.
+        first = collector.poll_tsetmc_state_changes()
+        self.assertTrue(first["state_baseline"])
+        self.assertEqual(first["state_messages_new"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        changed_at = future_market_time(90)
+        changed_row = {
+            "idn": 101,
+            "dEven": changed_at.strftime("%Y%m%d"),
+            "hEven": int(changed_at.strftime("%H%M%S")),
+            "insCode": ins_code,
+            "lVal18AFC": "خساپا",
+            "cEtaval": "I ",
+            "cEtavalTitle": "ممنوع",
+            "underSupervision": 1,
+        }
+        unrelated_row = {
+            **changed_row,
+            "idn": 102,
+            "insCode": "not-subscribed",
+            "lVal18AFC": "نماد دیگر",
+        }
+        session.tsetmc_state_changes = [
+            unrelated_row, changed_row, baseline_row
+        ]
+
+        second = collector.poll_tsetmc_state_changes()
+        self.assertEqual(second["state_rows_new"], 2)
+        self.assertEqual(second["state_messages_new"], 1)
+        self.assertEqual(second["state_deliveries_queued"], 1)
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["title"], "تغییر وضعیت نماد خساپا")
+        self.assertIn("ممنوع", pending[0]["body"])
+        self.assertIn("تحت نظارت", pending[0]["body"])
+
+        # Repeated delivery of the same top rows does not enqueue a duplicate.
+        third = collector.poll_tsetmc_state_changes()
+        self.assertEqual(third["state_messages_new"], 0)
+        self.assertEqual(third["state_deliveries_queued"], 0)
+        self.assertEqual(len(self.db.get_pending_deliveries(limit=10)), 1)
+
+        state_requests = [
+            kwargs for url, kwargs in session.calls
+            if "/MarketData/GetInstrumentStateTop/" in url
+        ]
+        self.assertEqual(len(state_requests), 3)
+        self.assertTrue(
+            all(kwargs.get("timeout") == (3.05, 5.0) for kwargs in state_requests)
+        )
+
+    def test_tsetmc_state_worker_rebaselines_malformed_cursor_without_history(self):
+        user_id = 66702
+        ins_code = "ins-state-malformed-cursor"
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=user_id, ins_code=ins_code, symbol="خودرو")
+
+        event_time = future_market_time(30)
+        row = {
+            "idn": 201,
+            "dEven": event_time.strftime("%Y%m%d"),
+            "hEven": int(event_time.strftime("%H%M%S")),
+            "insCode": ins_code,
+            "lVal18AFC": "خودرو",
+            "cEtavalTitle": "مجاز",
+        }
+        session = FakeMarketSession()
+        session.tsetmc_state_changes = [row]
+        self.db.set_state("tsetmc_state_seen_ids", ["not-an-id"])
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        baseline = collector.poll_tsetmc_state_changes()
+        self.assertTrue(baseline["state_baseline"])
+        self.assertEqual(baseline["state_messages_new"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        new_time = event_time + timedelta(seconds=5)
+        session.tsetmc_state_changes = [{
+            **row,
+            "idn": 202,
+            "dEven": new_time.strftime("%Y%m%d"),
+            "hEven": int(new_time.strftime("%H%M%S")),
+            "cEtavalTitle": "ممنوع",
+        }]
+        fresh = collector.poll_tsetmc_state_changes()
+        self.assertEqual(fresh["state_messages_new"], 1)
+        self.assertEqual(len(self.db.get_pending_deliveries()), 1)
+
     def test_tsetmc_large_history_cursor_and_existing_messages_are_batched(self):
         import json
         import sqlite3
@@ -1358,6 +1518,8 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(stored, 5205)
 
     def test_tsetmc_success_logs_are_aggregated_by_cycle(self):
+        import json
+
         self.db.upsert_user(user_id=66668, chat_id=66668)
         self.db.add_symbol(user_id=66668, ins_code="ins-tse-log", symbol="نماد")
         point = future_market_time(60)
@@ -1385,8 +1547,15 @@ class UserBotIsolationTests(unittest.TestCase):
                    WHERE component='tsetmc_collector'
                      AND event='symbol_poll_completed'"""
             ).fetchone()[0]
+            cycle_details = con.execute(
+                """SELECT details_json FROM user_bot_logs
+                   WHERE component='tsetmc_collector'
+                     AND event='poll_cycle_completed'
+                   ORDER BY id DESC LIMIT 1"""
+            ).fetchone()["details_json"]
         self.assertEqual(cycle_count, 1)
         self.assertEqual(symbol_success_count, 0)
+        self.assertNotIn("state_change_errors", json.loads(cycle_details))
 
     def test_codal_rate_limit_stops_the_cycle_and_records_cooldown(self):
         for user_id, symbol in ((77101, "نماد۱"), (77102, "نماد۲"), (77103, "نماد۳")):
@@ -2027,6 +2196,17 @@ class UserBotIsolationTests(unittest.TestCase):
                 BotConfig.from_env()
 
 
+    def test_tsetmc_state_worker_interval_is_loaded_from_environment(self):
+        with patch.dict("os.environ", {
+            "USER_BOT_TOKEN": "123456:TEST_TOKEN",
+            "USER_BOT_REQUIRED_CHANNEL": "@required_channel",
+            "USER_BOT_JOIN_URL": "https://t.me/required_channel",
+            "USER_BOT_DB_PATH": str(self.user_db_path),
+            "USER_BOT_TSETMC_STATE_INTERVAL": "95",
+        }, clear=False):
+            config = BotConfig.from_env()
+        self.assertEqual(config.tsetmc_state_interval_seconds, 95)
+
     def test_tsetmc_dates_accept_gregorian_api_and_jalali_values_but_display_shamsi(self):
         import jdatetime
 
@@ -2060,6 +2240,23 @@ class UserBotIsolationTests(unittest.TestCase):
             tsetmc_published_epoch(jalali_message),
             expected_epoch,
             places=3,
+        )
+
+        # State-change rows may serialize 06:01:30 as integer 60130.
+        short_clock_message = {"dEven": "20261222", "hEven": 60130}
+        short_clock_epoch = datetime(
+            2026, 12, 22, 6, 1, 30, tzinfo=TEHRAN_TZ,
+        ).timestamp()
+        self.assertAlmostEqual(
+            tsetmc_published_epoch(short_clock_message),
+            short_clock_epoch,
+            places=3,
+        )
+        self.assertIsNone(
+            tsetmc_published_epoch({"dEven": "20261222", "hEven": 0})
+        )
+        self.assertIsNone(
+            tsetmc_published_epoch({"dEven": "20261222", "hEven": 123})
         )
         self.assertIsNone(parse_tsetmc_date({"dEven": "۱۶۵۰/۰۱/۰۱"}))
 

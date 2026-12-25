@@ -58,6 +58,7 @@ DEFAULTS = {
     "required_channel": "",
     "join_url": "",
     "tsetmc_interval": "45",
+    "tsetmc_state_interval": "60",
     "codal_interval": "180",
     "database_path": "",
     "log_level": "INFO",
@@ -69,6 +70,7 @@ _ENV_TO_FIELD = {
     "USER_BOT_REQUIRED_CHANNEL": "required_channel",
     "USER_BOT_JOIN_URL": "join_url",
     "USER_BOT_TSETMC_INTERVAL": "tsetmc_interval",
+    "USER_BOT_TSETMC_STATE_INTERVAL": "tsetmc_state_interval",
     "USER_BOT_CODAL_INTERVAL": "codal_interval",
     "USER_BOT_DB_PATH": "database_path",
     "USER_BOT_LOG_LEVEL": "log_level",
@@ -172,6 +174,9 @@ def read_user_bot_configuration(path: str | Path) -> dict[str, str]:
     values["tsetmc_interval"] = _validate_interval(
         values["tsetmc_interval"], "TSETMC", 20, 600
     )
+    values["tsetmc_state_interval"] = _validate_interval(
+        values["tsetmc_state_interval"], "تغییر وضعیت نماد", 20, 600
+    )
     values["codal_interval"] = _validate_interval(
         values["codal_interval"], "کدال", 120, 3600
     )
@@ -198,6 +203,7 @@ def save_user_bot_configuration(
     join_url: str,
     tsetmc_interval: str,
     codal_interval: str,
+    tsetmc_state_interval: str = "60",
     clear_token: bool = False,
     telegram_proxy: str | None = None,
 ) -> dict[str, str]:
@@ -221,6 +227,9 @@ def save_user_bot_configuration(
         "required_channel": _validate_channel(required_channel),
         "join_url": _validate_join_url(join_url),
         "tsetmc_interval": _validate_interval(tsetmc_interval, "TSETMC", 20, 600),
+        "tsetmc_state_interval": _validate_interval(
+            tsetmc_state_interval, "تغییر وضعیت نماد", 20, 600
+        ),
         "codal_interval": _validate_interval(codal_interval, "کدال", 120, 3600),
         "database_path": previous["database_path"],
         "log_level": previous["log_level"],
@@ -234,7 +243,10 @@ def save_user_bot_configuration(
         raise UserBotConfigurationError("فایل تنظیمات ربات نباید پیوند نمادین باشد.")
 
     lines = []
-    for field in ("token", "required_channel", "join_url", "tsetmc_interval", "codal_interval", "database_path", "log_level"):
+    for field in (
+        "token", "required_channel", "join_url", "tsetmc_interval",
+        "tsetmc_state_interval", "codal_interval", "database_path", "log_level"
+    ):
         value = values[field]
         if field in {"token", "database_path"} and not value:
             continue
@@ -291,6 +303,7 @@ def public_user_bot_configuration(values: dict[str, str]) -> dict:
         "required_channel": values.get("required_channel", ""),
         "join_url": values.get("join_url", ""),
         "tsetmc_interval": values.get("tsetmc_interval", "45"),
+        "tsetmc_state_interval": values.get("tsetmc_state_interval", "60"),
         "codal_interval": values.get("codal_interval", "180"),
         "ready": ready,
     }
