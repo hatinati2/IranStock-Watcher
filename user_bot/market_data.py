@@ -890,17 +890,14 @@ class UserMarketCollector:
             return result
 
         previous = self.db.get_state(TSETMC_STATE_CURSOR_KEY, None)
-        if previous is None:
-            # Do not send up to 500 old market-wide state events on first deploy.
+        if not isinstance(previous, list):
+            # Missing or malformed cursors must baseline rather than risk
+            # sending up to 500 historical rows as new notifications.
             self.db.set_state(TSETMC_STATE_CURSOR_KEY, current_ids)
             result["state_baseline"] = True
             return result
 
-        previous_ids = (
-            {str(value) for value in previous}
-            if isinstance(previous, list)
-            else set()
-        )
+        previous_ids = {str(value) for value in previous}
         new_rows = [
             (external_id, row)
             for external_id, row in valid_rows
