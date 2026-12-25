@@ -177,6 +177,83 @@
         </section>
         <section class="panel">
           <div class="config-panel-heading">
+            <h2>ارسال پیام دستی به کاربران با عضویت تأییدنشده</h2>
+            <span class="user-bot-state pending">{{ manual_broadcast.unverified_count }} گیرنده</span>
+          </div>
+          <div class="panel-body">
+            <p class="note">
+              این پیام فقط برای کاربرانی فرستاده می‌شود که ربات را Start کرده‌اند اما عضویت کانال آن‌ها هنوز تأیید نشده است؛
+              از جمله کسانی که بررسی عضویت را انجام نداده‌اند. اعضای تأییدشده و حساب‌های مسدودشده در فهرست گیرندگان نیستند.
+            </p>
+            <div class="service-state-row">
+              <span>تعداد گیرندگان فعلی</span>
+              <strong>{{ manual_broadcast.unverified_count }}</strong>
+            </div>
+            <form method="post" action="{{ url_for('panel.user_bot_manual_broadcast') }}"
+                  class="settings-form"
+                  onsubmit="return confirm('این پیام برای {{ manual_broadcast.unverified_count }} کاربر با عضویت تأییدنشده در صف ارسال قرار می‌گیرد. ادامه می‌دهی؟')">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label for="user-bot-manual-message">متن پیام</label>
+              <textarea id="user-bot-manual-message" name="manual_message" rows="6"
+                        maxlength="4096" required
+                        placeholder="متن یادآوری یا راهنمای موردنظر را بنویس..."></textarea>
+              <small class="note">متن ساده تلگرام، حداکثر ۴۰۹۶ نویسه. پیام‌ها از صف ربات و با فاصلهٔ امن ارسال می‌شوند؛ با بستن صفحه یا ری‌استارت سرویس از صف حذف نمی‌شوند.</small>
+              <button class="primary full" type="submit"
+                      {% if not config.ready or not service.active or manual_broadcast.active or manual_broadcast.unverified_count == 0 %}disabled{% endif %}>
+                ثبت و ارسال پیام به کاربران تأییدنشده
+              </button>
+            </form>
+            {% if not service.active %}
+              <p class="note">برای فعال شدن ارسال دستی، سرویس ربات کاربران باید در حال اجرا باشد.</p>
+            {% elif manual_broadcast.active %}
+              <p class="note">یک ارسال دستی قبلی هنوز در صف یا در حال اجراست؛ تا پایان آن ارسال جدید ثبت نمی‌شود.</p>
+            {% endif %}
+            {% if manual_broadcast.broadcasts %}
+              <h3>وضعیت ارسال‌های دستی اخیر</h3>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>شناسه</th>
+                      <th>زمان ثبت</th>
+                      <th>گیرندگان</th>
+                      <th>موفق</th>
+                      <th>ناموفق</th>
+                      <th>در صف / تلاش مجدد</th>
+                      <th>وضعیت</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {% for item in manual_broadcast.broadcasts %}
+                      <tr>
+                        <td>{{ item.id }}</td>
+                        <td class="nowrap">{{ item.created_at }}</td>
+                        <td>{{ item.target_count }}</td>
+                        <td>{{ item.sent_count|default(0) }}</td>
+                        <td>{{ item.failed_count|default(0) }}</td>
+                        <td>{{ item.pending_count|default(0) }}</td>
+                        <td>
+                          {% if item.status == 'queued' %}در صف
+                          {% elif item.status == 'sending' %}در حال ارسال
+                          {% elif item.status == 'completed' %}تکمیل‌شده
+                          {% else %}تکمیل با خطا{% endif %}
+                        </td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+            {% endif %}
+            <p class="note config-security-note">
+              این ابزار فقط پیام متنی به فهرست «عضویت تأیید نشده» می‌فرستد؛ عضویت کاربران را تغییر نمی‌دهد،
+              آن‌ها را به واچ‌لیست اضافه نمی‌کند و پیام خودکار یا دوره‌ای ارسال نمی‌کند.
+              اگر کاربری ربات را مسدود کرده باشد یا چت او در دسترس نباشد، ارسال نهایی ناموفق ثبت می‌شود.
+            </p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="config-panel-heading">
             <h2>منابع سه‌گانه دریافت اطلاعیه کدال</h2>
             <span class="user-bot-state member">تعویض خودکار</span>
           </div>

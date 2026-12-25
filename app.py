@@ -3007,6 +3007,18 @@ def user_bot_logs():
     )
 
 
+def user_bot_manual_broadcast_overview() -> dict:
+    """Read the current unverified-user target count and recent manual sends."""
+    empty = {"unverified_count": 0, "broadcasts": [], "active": False}
+    if USER_BOT_DB_PATH.is_symlink() or not USER_BOT_DB_PATH.is_file():
+        return empty
+    try:
+        return UserBotDatabase(USER_BOT_DB_PATH).get_manual_broadcast_overview()
+    except (OSError, sqlite3.Error, ValueError):
+        app.logger.warning("Unable to read manual user-bot broadcast overview")
+        return empty
+
+
 def user_bot_delivery_statistics() -> dict:
     """Read send statistics exclusively from the independent user-bot database."""
     empty = {
@@ -3078,7 +3090,40 @@ def user_bot_settings():
         config=user_bot_configuration_summary(),
         service=user_bot_service_status(),
         statistics=user_bot_delivery_statistics(),
+        manual_broadcast=user_bot_manual_broadcast_overview(),
     )
+
+
+@bp.route("/user-bot/manual-broadcast", methods=["POST"])
+@login_required
+def user_bot_manual_broadcast():
+    service = user_bot_service_status()
+    if not service.get("active"):
+        flash("برای ارسال دستی، ابتدا سرویس ربات کاربران را روشن کن.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+    if USER_BOT_DB_PATH.is_symlink() or not USER_BOT_DB_PATH.is_file():
+        flash("دیتابیس ربات کاربران در دسترس نیست؛ ابتدا سرویس ربات را بررسی کن.", "error")
+        return redirect(url_for("panel.user_bot_settings"))
+
+    message = request.form.get("manual_message", "").strip()
+    try:
+        broadcast_id, target_count = UserBotDatabase(
+            USER_BOT_DB_PATH
+        ).create_manual_unverified_broadcast(message)
+        if target_count <= 0 or broadcast_id is None:
+            flash("در حال حاضر کاربری با وضعیت «عضویت تأیید نشده» برای ارسال وجود ندارد.", "error")
+        else:
+            flash(
+                f"ارسال دستی شمارهٔ {broadcast_id} برای {target_count} کاربر در صف قرار گرفت؛ "
+                "ربات پیام‌ها را به‌تدریج ارسال می‌کند. نتیجه در همین صفحه قابل پیگیری است.",
+                "success",
+            )
+    except ValueError as exc:
+        flash(str(exc), "error")
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        app.logger.warning("Manual user-bot broadcast enqueue failed (%s)", type(exc).__name__)
+        flash("ثبت ارسال دستی ناموفق بود؛ وضعیت دیتابیس ربات را بررسی کن.", "error")
+    return redirect(url_for("panel.user_bot_settings"))
 
 
 @bp.route("/user-bot/test", methods=["POST"])

@@ -431,6 +431,80 @@ class UserBot:
             )
         return summary
 
+    def dispatch_manual_broadcasts(self, *, limit: int = 5) -> dict:
+        """Deliver queued admin messages to users without verified membership."""
+        deliveries = self.db.get_pending_manual_broadcast_deliveries(limit=limit)
+        summary = {"checked": 0, "sent": 0, "retrying": 0, "failed": 0}
+        for item in deliveries:
+            summary["checked"] += 1
+            delivery_id = int(item["delivery_id"])
+            user_id = int(item["telegram_user_id"])
+            broadcast_id = int(item["broadcast_id"])
+            correlation_id = f"manual-broadcast-{broadcast_id}-{delivery_id}"
+            try:
+                self.delivery_api.send_message(
+                    int(item["chat_id"]),
+                    str(item["message"]),
+                )
+            except Exception as exc:
+                error_code = exc.error_code if isinstance(exc, TelegramAPIError) else None
+                retry_after = exc.retry_after if isinstance(exc, TelegramAPIError) else None
+                transient = (
+                    error_code == 429
+                    or (error_code is not None and 500 <= error_code <= 599)
+                    or error_code is None
+                )
+                attempts = int(item.get("attempts", 0)) + 1
+                delay = max(
+                    1,
+                    int(retry_after or min(900, 2 ** min(attempts, 9))),
+                )
+                status = self.db.retry_manual_broadcast_delivery(
+                    delivery_id=delivery_id,
+                    error=f"Telegram manual broadcast error ({error_code or type(exc).__name__}).",
+                    delay_seconds=delay,
+                    max_attempts=8 if transient else 1,
+                )
+                summary["retrying" if status == "pending" else "failed"] += 1
+                self._log(
+                    "ERROR" if status == "failed" else "WARNING",
+                    "manual_broadcast",
+                    "manual_broadcast_delivery_failed",
+                    status,
+                    user_id=user_id,
+                    correlation_id=correlation_id,
+                    details={
+                        **self._telegram_error_details(exc),
+                        "error_type": type(exc).__name__,
+                        "retry_delay_seconds": delay if status == "pending" else 0,
+                        "attempt": attempts,
+                    },
+                )
+            else:
+                marked = self.db.mark_manual_broadcast_delivery_sent(delivery_id)
+                if marked:
+                    summary["sent"] += 1
+                    self._log(
+                        "INFO",
+                        "manual_broadcast",
+                        "manual_broadcast_delivery_sent",
+                        "ok",
+                        user_id=user_id,
+                        correlation_id=correlation_id,
+                    )
+                # Keep admin reminders well below Telegram's broadcast limits.
+                time.sleep(0.7)
+
+        if any(summary.values()):
+            self._log(
+                "INFO" if summary["failed"] == 0 else "WARNING",
+                "manual_broadcast",
+                "manual_broadcast_dispatch_completed",
+                "partial" if summary["failed"] else "ok",
+                details=summary,
+            )
+        return summary
+
     def _run_periodic_collector(
         self,
         stop_event,
@@ -516,6 +590,7 @@ class UserBot:
             while not stop_event.is_set():
                 try:
                     self.dispatch_pending(limit=10)
+                    self.dispatch_manual_broadcasts(limit=5)
                 except Exception as exc:
                     self._log(
                         "ERROR", "delivery_queue", "dispatch_cycle_crashed", "error",
