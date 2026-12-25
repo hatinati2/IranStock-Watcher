@@ -140,10 +140,14 @@
               <label for="user-bot-join-url">لینک عضویت کانال</label>
               <input id="user-bot-join-url" name="join_url" type="url" value="{{ config.join_url }}" placeholder="https://t.me/channel_name" dir="ltr" required>
 
-              <div class="two-col">
+              <div class="three-col">
                 <div>
-                  <label for="user-bot-tsetmc-interval">فاصله بررسی TSETMC (ثانیه)</label>
+                  <label for="user-bot-tsetmc-interval">فاصله بررسی پیام‌های ناظر (ثانیه)</label>
                   <input id="user-bot-tsetmc-interval" name="tsetmc_interval" type="number" min="20" max="600" value="{{ config.tsetmc_interval }}" required>
+                </div>
+                <div>
+                  <label for="user-bot-state-interval">فاصله بررسی تغییر وضعیت نماد (ثانیه)</label>
+                  <input id="user-bot-state-interval" name="tsetmc_state_interval" type="number" min="20" max="600" value="{{ config.tsetmc_state_interval }}" required>
                 </div>
                 <div>
                   <label for="user-bot-codal-interval">فاصله بررسی کدال (ثانیه)</label>
