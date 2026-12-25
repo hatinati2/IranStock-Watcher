@@ -85,7 +85,7 @@ def tsetmc_published_epoch(message: dict) -> float | None:
     raw_clock = re.sub(
         r"\D", "", digits_ascii(message.get("hEven") or message.get("time") or "")
     )
-    if published is None or not raw_clock or not raw_clock.strip("0"):
+    if published is None or len(raw_clock) < 5 or not raw_clock.strip("0"):
         return None
     # TSETMC often serializes times like 06:01:30 as integer 60130.
     raw_clock = raw_clock[-6:].zfill(6)
@@ -893,14 +893,22 @@ class UserMarketCollector:
             return result
 
         previous = self.db.get_state(TSETMC_STATE_CURSOR_KEY, None)
-        if not isinstance(previous, list):
-            # Missing or malformed cursors must baseline rather than risk
-            # sending up to 500 historical rows as new notifications.
+        valid_previous = (
+            isinstance(previous, list)
+            and bool(previous)
+            and all(
+                str(value).strip().isdigit() and int(str(value).strip()) > 0
+                for value in previous
+            )
+        )
+        if not valid_previous:
+            # Missing, empty or malformed cursors must baseline rather than
+            # risk sending up to 500 historical rows as new notifications.
             self.db.set_state(TSETMC_STATE_CURSOR_KEY, current_ids)
             result["state_baseline"] = True
             return result
 
-        previous_ids = {str(value) for value in previous}
+        previous_ids = {str(int(value)) for value in previous}
         new_rows = [
             (external_id, row)
             for external_id, row in valid_rows
