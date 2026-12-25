@@ -1424,6 +1424,45 @@ class UserBotIsolationTests(unittest.TestCase):
             all(kwargs.get("timeout") == (3.05, 5.0) for kwargs in state_requests)
         )
 
+    def test_tsetmc_state_worker_rebaselines_malformed_cursor_without_history(self):
+        user_id = 66702
+        ins_code = "ins-state-malformed-cursor"
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=user_id, ins_code=ins_code, symbol="خودرو")
+
+        event_time = future_market_time(30)
+        row = {
+            "idn": 201,
+            "dEven": event_time.strftime("%Y%m%d"),
+            "hEven": int(event_time.strftime("%H%M%S")),
+            "insCode": ins_code,
+            "lVal18AFC": "خودرو",
+            "cEtavalTitle": "مجاز",
+        }
+        session = FakeMarketSession()
+        session.tsetmc_state_changes = [row]
+        self.db.set_state("tsetmc_state_seen_ids", ["not-an-id"])
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        baseline = collector.poll_tsetmc_state_changes()
+        self.assertTrue(baseline["state_baseline"])
+        self.assertEqual(baseline["state_messages_new"], 0)
+        self.assertEqual(self.db.get_pending_deliveries(), [])
+
+        new_time = event_time + timedelta(seconds=5)
+        session.tsetmc_state_changes = [{
+            **row,
+            "idn": 202,
+            "dEven": new_time.strftime("%Y%m%d"),
+            "hEven": int(new_time.strftime("%H%M%S")),
+            "cEtavalTitle": "ممنوع",
+        }]
+        fresh = collector.poll_tsetmc_state_changes()
+        self.assertEqual(fresh["state_messages_new"], 1)
+        self.assertEqual(len(self.db.get_pending_deliveries()), 1)
+
     def test_tsetmc_large_history_cursor_and_existing_messages_are_batched(self):
         import json
         import sqlite3
@@ -2206,6 +2245,9 @@ class UserBotIsolationTests(unittest.TestCase):
         )
         self.assertIsNone(
             tsetmc_published_epoch({"dEven": "20261222", "hEven": 0})
+        )
+        self.assertIsNone(
+            tsetmc_published_epoch({"dEven": "20261222", "hEven": 123})
         )
         self.assertIsNone(parse_tsetmc_date({"dEven": "۱۶۵۰/۰۱/۰۱"}))
 
