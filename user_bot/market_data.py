@@ -1031,9 +1031,9 @@ class UserMarketCollector:
             # lets the next high-priority observer request queue immediately.
         summary["duration_ms"] = round((time.monotonic() - cycle_started) * 1000)
         self._log(
-            "INFO" if summary["errors"] == 0 and summary["state_change_errors"] == 0 else "WARNING",
+            "INFO" if summary["errors"] == 0 else "WARNING",
             "tsetmc_collector", "poll_cycle_completed",
-            "ok" if summary["errors"] == 0 and summary["state_change_errors"] == 0 else "partial",
+            "ok" if summary["errors"] == 0 else "partial",
             **summary,
         )
         return summary
