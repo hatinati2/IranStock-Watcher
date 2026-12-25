@@ -1518,6 +1518,8 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(stored, 5205)
 
     def test_tsetmc_success_logs_are_aggregated_by_cycle(self):
+        import json
+
         self.db.upsert_user(user_id=66668, chat_id=66668)
         self.db.add_symbol(user_id=66668, ins_code="ins-tse-log", symbol="نماد")
         point = future_market_time(60)
@@ -1545,8 +1547,15 @@ class UserBotIsolationTests(unittest.TestCase):
                    WHERE component='tsetmc_collector'
                      AND event='symbol_poll_completed'"""
             ).fetchone()[0]
+            cycle_details = con.execute(
+                """SELECT details_json FROM user_bot_logs
+                   WHERE component='tsetmc_collector'
+                     AND event='poll_cycle_completed'
+                   ORDER BY id DESC LIMIT 1"""
+            ).fetchone()["details_json"]
         self.assertEqual(cycle_count, 1)
         self.assertEqual(symbol_success_count, 0)
+        self.assertNotIn("state_change_errors", json.loads(cycle_details))
 
     def test_codal_rate_limit_stops_the_cycle_and_records_cooldown(self):
         for user_id, symbol in ((77101, "نماد۱"), (77102, "نماد۲"), (77103, "نماد۳")):
