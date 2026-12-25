@@ -916,7 +916,7 @@ class UserMarketCollector:
                 continue
 
             raw_clock = re.sub(
-                r"\\D", "", digits_ascii(row.get("hEven") or "")
+                r"\D", "", digits_ascii(row.get("hEven") or "")
             )[-6:].zfill(6)
             clock = f"{raw_clock[:2]}:{raw_clock[2:4]}:{raw_clock[4:6]}"
             symbol = str(instrument.get("symbol") or row.get("lVal18AFC") or "").strip()
@@ -929,7 +929,7 @@ class UserMarketCollector:
             body = f"وضعیت نماد به «{status_title}» تغییر کرد."
             under_supervision = digits_ascii(row.get("underSupervision")).strip()
             if under_supervision not in {"", "0"}:
-                body += "\\nاین نماد تحت نظارت است."
+                body += "\nاین نماد تحت نظارت است."
 
             pending.append({
                 "external_id": f"state-change:{external_id}",
