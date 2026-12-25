@@ -35,6 +35,7 @@ class BotConfig:
     telegram_proxy: str = ""
     membership_cache_seconds: int = MEMBERSHIP_CACHE_SECONDS
     tsetmc_interval_seconds: int = 45
+    tsetmc_state_interval_seconds: int = 60
     codal_interval_seconds: int = 180
 
     @classmethod
@@ -60,12 +61,16 @@ class BotConfig:
         )
         try:
             tsetmc_interval = max(20, min(600, int(os.environ.get("USER_BOT_TSETMC_INTERVAL", "45"))))
+            tsetmc_state_interval = max(
+                20, min(600, int(os.environ.get("USER_BOT_TSETMC_STATE_INTERVAL", "60")))
+            )
             codal_interval = max(120, min(3600, int(os.environ.get("USER_BOT_CODAL_INTERVAL", "180"))))
         except (TypeError, ValueError) as exc:
             raise RuntimeError("User-bot collector intervals must be integers.") from exc
         return cls(
             token, channel, join_url, database_path, telegram_proxy=telegram_proxy,
             tsetmc_interval_seconds=tsetmc_interval,
+            tsetmc_state_interval_seconds=tsetmc_state_interval,
             codal_interval_seconds=codal_interval,
         )
 
@@ -89,17 +94,21 @@ class UserBot:
         self.symbol_search = symbol_search or search_tsetmc_symbols
         self.market_collector = None
         self.tsetmc_collector = None
+        self.tsetmc_state_collector = None
         self.codal_collector = None
         self.tsetmc_request_gate = None
         self._running = False
 
     def _initialize_market_collectors(self):
-        # Both collectors use separate requests.Session instances. Only their
-        # TSETMC HTTP requests share this gate, including Codal fallback calls.
+        # Each collector owns its requests.Session. All TSETMC requests share
+        # one gate so the separate workers cannot overload the CDN concurrently.
         self.tsetmc_request_gate = TSETMCRequestGate(
             minimum_interval_seconds=0.35
         )
         self.tsetmc_collector = UserMarketCollector(
+            self.db, tsetmc_request_gate=self.tsetmc_request_gate
+        )
+        self.tsetmc_state_collector = UserMarketCollector(
             self.db, tsetmc_request_gate=self.tsetmc_request_gate
         )
         self.codal_collector = UserMarketCollector(
@@ -461,6 +470,20 @@ class UserBot:
         finally:
             collector.close()
             self._log("INFO", "worker_health", "tsetmc_worker_stopped", "ok")
+
+    def _tsetmc_state_worker_loop(self, stop_event):
+        collector = self.tsetmc_state_collector
+        self._log("INFO", "worker_health", "tsetmc_state_worker_started", "ok")
+        try:
+            self._run_periodic_collector(
+                stop_event,
+                poll_method=collector.poll_tsetmc_state_changes,
+                interval_seconds=self.config.tsetmc_state_interval_seconds,
+                component="tsetmc_state_collector",
+            )
+        finally:
+            collector.close()
+            self._log("INFO", "worker_health", "tsetmc_state_worker_stopped", "ok")
 
     def _codal_worker_loop(self, stop_event):
         collector = self.codal_collector
@@ -1025,6 +1048,12 @@ class UserBot:
                 target=self._tsetmc_worker_loop,
                 args=(stop_event,),
                 name="iranstock-userbot-tsetmc-worker",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._tsetmc_state_worker_loop,
+                args=(stop_event,),
+                name="iranstock-userbot-tsetmc-state-worker",
                 daemon=True,
             ),
             threading.Thread(
