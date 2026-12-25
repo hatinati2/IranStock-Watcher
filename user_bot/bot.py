@@ -474,10 +474,21 @@ class UserBot:
     def _tsetmc_state_worker_loop(self, stop_event):
         collector = self.tsetmc_state_collector
         self._log("INFO", "worker_health", "tsetmc_state_worker_started", "ok")
+
+        def poll_state_changes():
+            summary = collector.poll_tsetmc_state_changes()
+            self._log(
+                "INFO",
+                "tsetmc_state_collector",
+                "poll_cycle_completed",
+                "baseline" if summary.get("state_baseline") else "ok",
+                details=summary,
+            )
+
         try:
             self._run_periodic_collector(
                 stop_event,
-                poll_method=collector.poll_tsetmc_state_changes,
+                poll_method=poll_state_changes,
                 interval_seconds=self.config.tsetmc_state_interval_seconds,
                 component="tsetmc_state_collector",
             )
