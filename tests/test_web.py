@@ -936,6 +936,12 @@ class WatcherWebTests(unittest.TestCase):
                            VALUES('tsetmc','panel-stats-observer','t1','نماد','ناظر',?)""",
                         (now,),
                     ).lastrowid
+                    state_id = con.execute(
+                        """INSERT INTO user_bot_messages
+                           (source,external_id,ins_code,symbol,title,created_at)
+                           VALUES('tsetmc','state-change:panel-stats','t1','نماد','تغییر وضعیت',?)""",
+                        (now,),
+                    ).lastrowid
                     con.execute(
                         """INSERT INTO user_bot_deliveries
                            (message_id,telegram_user_id,status,sent_at)
@@ -948,6 +954,12 @@ class WatcherWebTests(unittest.TestCase):
                            VALUES(?,?,'failed',?)""",
                         (observer_id, 876543210, now),
                     )
+                    con.execute(
+                        """INSERT INTO user_bot_deliveries
+                           (message_id,telegram_user_id,status,sent_at)
+                           VALUES(?,?,'sent',?)""",
+                        (state_id, 876543210, now),
+                    )
 
                 self.login()
                 response = self.client.get(watcher.PANEL_PATH + "/user-bot/settings")
@@ -956,6 +968,7 @@ class WatcherWebTests(unittest.TestCase):
                 self.assertIn("آمار ارسال پیام‌های ربات مستقل", html)
                 self.assertIn("اطلاعیه‌های کدال", html)
                 self.assertIn("پیام‌های ناظر", html)
+                self.assertIn("تغییر وضعیت نمادها", html)
                 self.assertIn("پیام‌های عادی ربات", html)
                 self.assertIn("مجموع همه پیام‌ها", html)
                 self.assertIn("ارسال موفق امروز", html)
