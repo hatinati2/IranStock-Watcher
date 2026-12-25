@@ -984,27 +984,7 @@ class UserMarketCollector:
             "errors": 0,
             "slow_symbols": 0,
             "already_stored_skipped": 0,
-            "state_rows_seen": 0,
-            "state_rows_new": 0,
-            "state_messages_new": 0,
-            "state_deliveries_queued": 0,
-            "state_messages_skipped_existing": 0,
-            "state_baseline": False,
-            "state_change_errors": 0,
-            "state_change_error_type": "",
         }
-        try:
-            state_result = self.poll_tsetmc_state_changes(instruments)
-            for key, value in state_result.items():
-                summary[key] = value
-            summary["new_messages"] += state_result["state_messages_new"]
-            summary["deliveries_queued"] += state_result["state_deliveries_queued"]
-        except Exception as exc:
-            # Status collection is independent: a temporary failure must not
-            # prevent the existing per-symbol observer-message collector. Its
-            # error is included in the cycle summary instead of a separate log.
-            summary["state_change_errors"] += 1
-            summary["state_change_error_type"] = type(exc).__name__
 
         for instrument in instruments:
             symbol_started = time.monotonic()
