@@ -213,7 +213,7 @@ class UserBotIsolationTests(unittest.TestCase):
             {item["telegram_user_id"] for item in pending},
             {81101, 81102},
         )
-        with self.assertRaisesRegex(ValueError, "ارسال دستی قبلی"):
+        with self.assertRaisesRegex(ValueError, "یک ارسال دستی هنوز"):
             self.db.create_manual_unverified_broadcast("ارسال تکراری")
 
         with patch("user_bot.bot.time.sleep"):
