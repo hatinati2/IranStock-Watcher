@@ -295,6 +295,7 @@ class UserBotIsolationTests(unittest.TestCase):
             def poll_tsetmc_state_changes(self):
                 polled.set()
                 stop_event.set()
+                return {"state_baseline": True, "state_rows_seen": 1}
 
             def close(self):
                 self.closed = True
@@ -311,6 +312,13 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertTrue(polled.wait(0.1))
         self.assertFalse(worker.is_alive())
         self.assertTrue(collector.closed)
+        with self.db.connect() as con:
+            completed = con.execute(
+                """SELECT COUNT(*) FROM user_bot_logs
+                   WHERE component='tsetmc_state_collector'
+                     AND event='poll_cycle_completed' AND result='baseline'"""
+            ).fetchone()[0]
+        self.assertEqual(completed, 1)
 
     def test_shared_tsetmc_request_gate_serializes_concurrent_sessions(self):
         gate = TSETMCRequestGate(minimum_interval_seconds=0)
@@ -1407,11 +1415,14 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(third["state_deliveries_queued"], 0)
         self.assertEqual(len(self.db.get_pending_deliveries(limit=10)), 1)
 
-        state_calls = [
-            url for url, _kwargs in session.calls
+        state_requests = [
+            kwargs for url, kwargs in session.calls
             if "/MarketData/GetInstrumentStateTop/" in url
         ]
-        self.assertEqual(len(state_calls), 3)
+        self.assertEqual(len(state_requests), 3)
+        self.assertTrue(
+            all(kwargs.get("timeout") == (3.05, 5.0) for kwargs in state_requests)
+        )
 
     def test_tsetmc_large_history_cursor_and_existing_messages_are_batched(self):
         import json
