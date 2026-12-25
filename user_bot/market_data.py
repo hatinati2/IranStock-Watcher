@@ -884,6 +884,11 @@ class UserMarketCollector:
             current_ids.append(external_id)
             valid_rows.append((external_id, row))
 
+        # An empty/malformed response is not a valid baseline and must not
+        # reset the cursor; retry it on the next scheduled cycle.
+        if not valid_rows:
+            return result
+
         previous = self.db.get_state(TSETMC_STATE_CURSOR_KEY, None)
         if previous is None:
             # Do not send up to 500 old market-wide state events on first deploy.
@@ -989,6 +994,7 @@ class UserMarketCollector:
             "state_messages_skipped_existing": 0,
             "state_baseline": False,
             "state_change_errors": 0,
+            "state_change_error_type": "",
         }
         try:
             state_result = self.poll_tsetmc_state_changes(instruments)
@@ -998,12 +1004,10 @@ class UserMarketCollector:
             summary["deliveries_queued"] += state_result["state_deliveries_queued"]
         except Exception as exc:
             # Status collection is independent: a temporary failure must not
-            # prevent the existing per-symbol observer-message collector.
+            # prevent the existing per-symbol observer-message collector. Its
+            # error is included in the cycle summary instead of a separate log.
             summary["state_change_errors"] += 1
-            self._log(
-                "ERROR", "tsetmc_state_collector", "state_poll_failed", "error",
-                error_type=type(exc).__name__,
-            )
+            summary["state_change_error_type"] = type(exc).__name__
 
         for instrument in instruments:
             symbol_started = time.monotonic()
