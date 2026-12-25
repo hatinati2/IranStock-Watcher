@@ -285,6 +285,33 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertTrue(self.bot.tsetmc_collector.closed)
         self.assertTrue(self.bot.codal_collector.closed)
 
+    def test_tsetmc_state_worker_runs_independently_and_closes_its_collector(self):
+        stop_event = threading.Event()
+        polled = threading.Event()
+
+        class FakeStateCollector:
+            closed = False
+
+            def poll_tsetmc_state_changes(self):
+                polled.set()
+                stop_event.set()
+
+            def close(self):
+                self.closed = True
+
+        collector = FakeStateCollector()
+        self.bot.tsetmc_state_collector = collector
+        worker = threading.Thread(
+            target=self.bot._tsetmc_state_worker_loop,
+            args=(stop_event,),
+        )
+        worker.start()
+        worker.join(2)
+
+        self.assertTrue(polled.wait(0.1))
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(collector.closed)
+
     def test_shared_tsetmc_request_gate_serializes_concurrent_sessions(self):
         gate = TSETMCRequestGate(minimum_interval_seconds=0)
         state_lock = threading.Lock()
@@ -1329,8 +1356,16 @@ class UserBotIsolationTests(unittest.TestCase):
             self.db, session=session, tsetmc_pause_seconds=0
         )
 
-        # First poll seeds the 500-row global cursor and sends no history.
-        first = collector.poll_tsetmc()
+        # The observer worker never touches the instrument-state endpoint.
+        observer_cycle = collector.poll_tsetmc()
+        self.assertEqual(observer_cycle["symbols"], 1)
+        self.assertEqual(
+            sum("/MarketData/GetInstrumentStateTop/" in url for url, _ in session.calls),
+            0,
+        )
+
+        # The dedicated state worker's first poll seeds the global cursor only.
+        first = collector.poll_tsetmc_state_changes()
         self.assertTrue(first["state_baseline"])
         self.assertEqual(first["state_messages_new"], 0)
         self.assertEqual(self.db.get_pending_deliveries(), [])
@@ -1356,7 +1391,7 @@ class UserBotIsolationTests(unittest.TestCase):
             unrelated_row, changed_row, baseline_row
         ]
 
-        second = collector.poll_tsetmc()
+        second = collector.poll_tsetmc_state_changes()
         self.assertEqual(second["state_rows_new"], 2)
         self.assertEqual(second["state_messages_new"], 1)
         self.assertEqual(second["state_deliveries_queued"], 1)
@@ -1367,7 +1402,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertIn("تحت نظارت", pending[0]["body"])
 
         # Repeated delivery of the same top rows does not enqueue a duplicate.
-        third = collector.poll_tsetmc()
+        third = collector.poll_tsetmc_state_changes()
         self.assertEqual(third["state_messages_new"], 0)
         self.assertEqual(third["state_deliveries_queued"], 0)
         self.assertEqual(len(self.db.get_pending_deliveries(limit=10)), 1)
@@ -2101,6 +2136,17 @@ class UserBotIsolationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 BotConfig.from_env()
 
+
+    def test_tsetmc_state_worker_interval_is_loaded_from_environment(self):
+        with patch.dict("os.environ", {
+            "USER_BOT_TOKEN": "123456:TEST_TOKEN",
+            "USER_BOT_REQUIRED_CHANNEL": "@required_channel",
+            "USER_BOT_JOIN_URL": "https://t.me/required_channel",
+            "USER_BOT_DB_PATH": str(self.user_db_path),
+            "USER_BOT_TSETMC_STATE_INTERVAL": "95",
+        }, clear=False):
+            config = BotConfig.from_env()
+        self.assertEqual(config.tsetmc_state_interval_seconds, 95)
 
     def test_tsetmc_dates_accept_gregorian_api_and_jalali_values_but_display_shamsi(self):
         import jdatetime
