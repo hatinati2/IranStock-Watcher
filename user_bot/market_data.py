@@ -85,7 +85,7 @@ def tsetmc_published_epoch(message: dict) -> float | None:
     raw_clock = re.sub(
         r"\D", "", digits_ascii(message.get("hEven") or message.get("time") or "")
     )
-    if published is None or not raw_clock:
+    if published is None or not raw_clock or not raw_clock.strip("0"):
         return None
     # TSETMC often serializes times like 06:01:30 as integer 60130.
     raw_clock = raw_clock[-6:].zfill(6)
