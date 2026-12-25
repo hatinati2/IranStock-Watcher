@@ -761,6 +761,7 @@ class UserBotDatabase:
         categories = {
             "codal": empty_counts(),
             "tsetmc": empty_counts(),
+            "tsetmc_state": empty_counts(),
             "bot": empty_counts(),
         }
         with self.connect() as con:
@@ -779,7 +780,11 @@ class UserBotDatabase:
                     "COALESCE(d.failed_at,'')" if "failed_at" in delivery_columns else "''"
                 )
                 rows = con.execute(
-                    f"""SELECT m.source,
+                    f"""SELECT CASE
+                               WHEN m.source='tsetmc' AND m.external_id LIKE 'state-change:%'
+                               THEN 'tsetmc_state'
+                               ELSE m.source
+                           END AS source,
                                SUM(CASE WHEN d.status='sent' THEN 1 ELSE 0 END) AS sent,
                                SUM(CASE WHEN d.status='failed' THEN 1 ELSE 0 END) AS failed,
                                SUM(CASE WHEN d.status='pending' THEN 1 ELSE 0 END) AS pending,
@@ -787,7 +792,11 @@ class UserBotDatabase:
                                SUM(CASE WHEN d.status='failed' AND {failed_at_expr}>=? THEN 1 ELSE 0 END) AS today_failed
                         FROM user_bot_deliveries d
                         JOIN user_bot_messages m ON m.id=d.message_id
-                        GROUP BY m.source""",
+                        GROUP BY CASE
+                            WHEN m.source='tsetmc' AND m.external_id LIKE 'state-change:%'
+                            THEN 'tsetmc_state'
+                            ELSE m.source
+                        END""",
                     (today_start, today_start),
                 ).fetchall()
                 for row in rows:
