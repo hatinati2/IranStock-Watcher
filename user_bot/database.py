@@ -182,6 +182,40 @@ class UserBotDatabase:
                 CREATE INDEX IF NOT EXISTS idx_user_bot_deliveries_sent_at
                     ON user_bot_deliveries(sent_at);
 
+                CREATE TABLE IF NOT EXISTS user_bot_manual_broadcasts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message TEXT NOT NULL,
+                    target TEXT NOT NULL DEFAULT 'unverified_membership'
+                        CHECK(target='unverified_membership'),
+                    status TEXT NOT NULL DEFAULT 'queued'
+                        CHECK(status IN ('queued','sending','completed','completed_with_errors')),
+                    target_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS user_bot_manual_broadcast_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    broadcast_id INTEGER NOT NULL,
+                    telegram_user_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending','sent','failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    sent_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE(broadcast_id, telegram_user_id),
+                    FOREIGN KEY(broadcast_id)
+                        REFERENCES user_bot_manual_broadcasts(id) ON DELETE CASCADE,
+                    FOREIGN KEY(telegram_user_id)
+                        REFERENCES user_bot_users(telegram_user_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_bot_manual_delivery_pending
+                    ON user_bot_manual_broadcast_deliveries(status, next_attempt, id);
+                CREATE INDEX IF NOT EXISTS idx_user_bot_manual_broadcasts_recent
+                    ON user_bot_manual_broadcasts(id DESC);
+
                 CREATE TABLE IF NOT EXISTS user_bot_bot_sends (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     status TEXT NOT NULL CHECK(status IN ('sent','failed')),
@@ -740,6 +774,184 @@ class UserBotDatabase:
                    VALUES(?,?,?)""",
                 (status, occurred_at, str(error_type)[:80]),
             )
+
+    def count_unverified_users(self) -> int:
+        """Count users shown as not having confirmed the required channel membership."""
+        with self.connect() as con:
+            row = con.execute(
+                """SELECT COUNT(*) AS count
+                   FROM user_bot_users u
+                   LEFT JOIN user_bot_memberships m
+                     ON m.telegram_user_id=u.telegram_user_id
+                   WHERE COALESCE(m.is_member,0)=0
+                     AND u.access_state<>'blocked'"""
+            ).fetchone()
+        return int(row["count"] or 0)
+
+    def create_manual_unverified_broadcast(self, message: str) -> tuple[int | None, int]:
+        """Queue one admin-authored message for all currently unverified users."""
+        text = str(message or "").strip()
+        if not text:
+            raise ValueError("متن پیام خالی است.")
+        if len(text) > 4096:
+            raise ValueError("متن پیام نباید بیشتر از ۴۰۹۶ نویسه باشد.")
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            # Serialize concurrent admin submissions so double-clicks or two
+            # browser sessions cannot create overlapping active campaigns.
+            con.execute("BEGIN IMMEDIATE")
+            active = con.execute(
+                """SELECT id FROM user_bot_manual_broadcasts
+                   WHERE status IN ('queued','sending') LIMIT 1"""
+            ).fetchone()
+            if active:
+                raise ValueError("یک ارسال دستی هنوز در صف یا در حال اجراست؛ ابتدا نتیجه آن را بررسی کن.")
+
+            recipients = con.execute(
+                """SELECT COUNT(*) AS count
+                   FROM user_bot_users u
+                   LEFT JOIN user_bot_memberships m
+                     ON m.telegram_user_id=u.telegram_user_id
+                   WHERE COALESCE(m.is_member,0)=0
+                     AND u.access_state<>'blocked'"""
+            ).fetchone()
+            target_count = int(recipients["count"] or 0)
+            if target_count <= 0:
+                return None, 0
+
+            cursor = con.execute(
+                """INSERT INTO user_bot_manual_broadcasts
+                   (message,target,status,target_count,created_at)
+                   VALUES(?,'unverified_membership','queued',?,?)""",
+                (text, target_count, now),
+            )
+            broadcast_id = int(cursor.lastrowid)
+            inserted = con.execute(
+                """INSERT INTO user_bot_manual_broadcast_deliveries
+                   (broadcast_id,telegram_user_id,chat_id,status)
+                   SELECT ?,u.telegram_user_id,u.chat_id,'pending'
+                   FROM user_bot_users u
+                   LEFT JOIN user_bot_memberships m
+                     ON m.telegram_user_id=u.telegram_user_id
+                   WHERE COALESCE(m.is_member,0)=0
+                     AND u.access_state<>'blocked'
+                   ORDER BY u.telegram_user_id""",
+                (broadcast_id,),
+            )
+            if int(inserted.rowcount) != target_count:
+                raise RuntimeError("فهرست گیرندگان هنگام ثبت ارسال تغییر کرد؛ دوباره تلاش کن.")
+        return broadcast_id, target_count
+
+    def get_pending_manual_broadcast_deliveries(
+        self, *, limit: int = 5, now: float | None = None
+    ) -> list[dict]:
+        timestamp = time.time() if now is None else float(now)
+        with self.connect() as con:
+            rows = con.execute(
+                """SELECT d.id AS delivery_id,d.broadcast_id,d.telegram_user_id,
+                          d.chat_id,d.attempts,b.message
+                   FROM user_bot_manual_broadcast_deliveries d
+                   JOIN user_bot_manual_broadcasts b ON b.id=d.broadcast_id
+                   WHERE d.status='pending' AND d.next_attempt<=?
+                     AND b.status IN ('queued','sending')
+                   ORDER BY d.id LIMIT ?""",
+                (timestamp, max(1, min(int(limit), 50))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _refresh_manual_broadcast_status(con: sqlite3.Connection, broadcast_id: int) -> None:
+        counts = con.execute(
+            """SELECT
+                   SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
+                   SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed
+               FROM user_bot_manual_broadcast_deliveries
+               WHERE broadcast_id=?""",
+            (int(broadcast_id),),
+        ).fetchone()
+        pending = int(counts["pending"] or 0)
+        failed = int(counts["failed"] or 0)
+        if pending:
+            con.execute(
+                """UPDATE user_bot_manual_broadcasts
+                   SET status='sending',completed_at='' WHERE id=?""",
+                (int(broadcast_id),),
+            )
+        else:
+            status = "completed_with_errors" if failed else "completed"
+            completed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            con.execute(
+                """UPDATE user_bot_manual_broadcasts
+                   SET status=?,completed_at=? WHERE id=?""",
+                (status, completed_at, int(broadcast_id)),
+            )
+
+    def mark_manual_broadcast_delivery_sent(self, delivery_id: int) -> bool:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as con:
+            row = con.execute(
+                """SELECT broadcast_id FROM user_bot_manual_broadcast_deliveries
+                   WHERE id=? AND status='pending'""",
+                (int(delivery_id),),
+            ).fetchone()
+            if not row:
+                return False
+            result = con.execute(
+                """UPDATE user_bot_manual_broadcast_deliveries
+                   SET status='sent',attempts=attempts+1,last_error='',sent_at=?
+                   WHERE id=? AND status='pending'""",
+                (now, int(delivery_id)),
+            )
+            self._refresh_manual_broadcast_status(con, int(row["broadcast_id"]))
+        return result.rowcount == 1
+
+    def retry_manual_broadcast_delivery(
+        self, *, delivery_id: int, error: str, delay_seconds: float,
+        max_attempts: int = 8,
+    ) -> str:
+        with self.connect() as con:
+            row = con.execute(
+                """SELECT broadcast_id,attempts
+                   FROM user_bot_manual_broadcast_deliveries
+                   WHERE id=? AND status='pending'""",
+                (int(delivery_id),),
+            ).fetchone()
+            if not row:
+                return "missing"
+            attempts = int(row["attempts"]) + 1
+            status = "failed" if attempts >= max(1, int(max_attempts)) else "pending"
+            next_attempt = time.time() + max(1.0, float(delay_seconds))
+            con.execute(
+                """UPDATE user_bot_manual_broadcast_deliveries
+                   SET status=?,attempts=?,next_attempt=?,last_error=?
+                   WHERE id=?""",
+                (status, attempts, next_attempt, str(error)[:500], int(delivery_id)),
+            )
+            self._refresh_manual_broadcast_status(con, int(row["broadcast_id"]))
+        return status
+
+    def get_manual_broadcast_overview(self, *, limit: int = 5) -> dict:
+        unverified_count = self.count_unverified_users()
+        with self.connect() as con:
+            rows = con.execute(
+                """SELECT b.id,b.message,b.target_count,b.status,b.created_at,b.completed_at,
+                          SUM(CASE WHEN d.status='sent' THEN 1 ELSE 0 END) AS sent_count,
+                          SUM(CASE WHEN d.status='failed' THEN 1 ELSE 0 END) AS failed_count,
+                          SUM(CASE WHEN d.status='pending' THEN 1 ELSE 0 END) AS pending_count
+                   FROM user_bot_manual_broadcasts b
+                   LEFT JOIN user_bot_manual_broadcast_deliveries d
+                     ON d.broadcast_id=b.id
+                   GROUP BY b.id
+                   ORDER BY b.id DESC LIMIT ?""",
+                (max(1, min(int(limit), 20)),),
+            ).fetchall()
+        broadcasts = [dict(row) for row in rows]
+        return {
+            "unverified_count": unverified_count,
+            "broadcasts": broadcasts,
+            "active": any(item["status"] in {"queued", "sending"} for item in broadcasts),
+        }
 
     def get_delivery_statistics(self) -> dict:
         """Return lifetime and Tehran-day send counts for each user-bot category."""
