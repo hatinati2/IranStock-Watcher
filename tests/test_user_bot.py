@@ -178,6 +178,80 @@ class UserBotIsolationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_manual_broadcast_targets_unverified_users_and_dispatches_durably(self):
+        # A user without any membership check and one explicitly not a member
+        # are both shown as unverified. Confirmed and administratively blocked
+        # users must never be included.
+        self.db.upsert_user(user_id=81101, chat_id=81101, first_name="بدون بررسی")
+        self.db.upsert_user(user_id=81102, chat_id=81102, first_name="تأییدنشده")
+        self.db.record_membership(
+            user_id=81102,
+            channel_id="@required_channel",
+            member_status="left",
+            is_member=False,
+            valid_until=0,
+        )
+        self.db.upsert_user(user_id=81103, chat_id=81103, first_name="عضو")
+        self.db.record_membership(
+            user_id=81103,
+            channel_id="@required_channel",
+            member_status="member",
+            is_member=True,
+            valid_until=time.time() + 300,
+        )
+        self.db.upsert_user(user_id=81104, chat_id=81104, first_name="مسدود")
+        self.db.set_access_state(81104, "blocked")
+
+        self.assertEqual(self.db.count_unverified_users(), 2)
+        broadcast_id, target_count = self.db.create_manual_unverified_broadcast(
+            "سلام؛ عضویت کانال را بررسی و سپس ادامه بده."
+        )
+        self.assertIsNotNone(broadcast_id)
+        self.assertEqual(target_count, 2)
+        pending = self.db.get_pending_manual_broadcast_deliveries(limit=10)
+        self.assertEqual(
+            {item["telegram_user_id"] for item in pending},
+            {81101, 81102},
+        )
+        with self.assertRaisesRegex(ValueError, "ارسال دستی قبلی"):
+            self.db.create_manual_unverified_broadcast("ارسال تکراری")
+
+        with patch("user_bot.bot.time.sleep"):
+            summary = self.bot.dispatch_manual_broadcasts(limit=10)
+        self.assertEqual(summary, {"checked": 2, "sent": 2, "retrying": 0, "failed": 0})
+        self.assertEqual(
+            {chat_id for chat_id, text, markup in self.api.messages},
+            {81101, 81102},
+        )
+        self.assertTrue(
+            all(text == "سلام؛ عضویت کانال را بررسی و سپس ادامه بده."
+                for chat_id, text, markup in self.api.messages)
+        )
+        overview = self.db.get_manual_broadcast_overview()
+        self.assertEqual(overview["unverified_count"], 2)
+        self.assertFalse(overview["active"])
+        self.assertEqual(overview["broadcasts"][0]["id"], broadcast_id)
+        self.assertEqual(overview["broadcasts"][0]["status"], "completed")
+        self.assertEqual(overview["broadcasts"][0]["sent_count"], 2)
+        self.assertEqual(overview["broadcasts"][0]["failed_count"], 0)
+        self.assertEqual(overview["broadcasts"][0]["pending_count"], 0)
+
+    def test_manual_broadcast_marks_permanent_telegram_errors_as_failed(self):
+        self.db.upsert_user(user_id=81201, chat_id=81201)
+        broadcast_id, target_count = self.db.create_manual_unverified_broadcast(
+            "پیام آزمایشی"
+        )
+        self.assertEqual(target_count, 1)
+        self.api.send_error = TelegramAPIError(403, "bot was blocked by the user")
+
+        summary = self.bot.dispatch_manual_broadcasts(limit=10)
+        self.assertEqual(summary["failed"], 1)
+        overview = self.db.get_manual_broadcast_overview()
+        self.assertFalse(overview["active"])
+        self.assertEqual(overview["broadcasts"][0]["id"], broadcast_id)
+        self.assertEqual(overview["broadcasts"][0]["status"], "completed_with_errors")
+        self.assertEqual(overview["broadcasts"][0]["failed_count"], 1)
+
     def test_user_database_uses_wal_for_concurrent_workers(self):
         with self.db.connect() as con:
             self.assertEqual(
