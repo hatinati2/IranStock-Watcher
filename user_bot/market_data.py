@@ -414,11 +414,24 @@ class UserMarketCollector:
                 current_ids.append(external_id)
                 current_id_set.add(external_id)
 
-            if previous is None or external_id in seen:
+            published_epoch = tsetmc_published_epoch(item)
+            is_recent_notice = (
+                published_epoch is not None
+                and published_epoch >= time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
+                and published_epoch <= time.time() + 300
+            )
+            if external_id in seen and not is_recent_notice:
+                continue
+            if previous is None and not is_recent_notice:
+                # First scan is a history baseline: suppress old history, but do
+                # not silently discard notices that are still within the normal
+                # notification-age window.
+                seen.add(external_id)
                 continue
 
-            # Mark as seen while scanning so duplicate rows in one API response
-            # cannot be queued or counted more than once.
+            # The cursor is not a delivery ledger. A previous baseline may have
+            # marked a recent notice as seen without persisting it in the durable
+            # message table; recent IDs are reconsidered until stored.
             seen.add(external_id)
             published = parse_tsetmc_date(item)
             raw_clock = re.sub(
