@@ -1419,19 +1419,34 @@ class UserBotIsolationTests(unittest.TestCase):
         self.db.upsert_user(user_id=66666, chat_id=66666)
         self.db.add_symbol(user_id=66666, ins_code="ins-tse", symbol="فولاد")
         session = FakeMarketSession()
+        old_time = future_market_time(-4 * 24 * 60 * 60)
         first_time = future_market_time(90)
         second_time = first_time + timedelta(seconds=10)
-        session.tsetmc_messages = [{
-            "tseMsgIdn": "tse-1",
-            "dEven": first_time.strftime("%Y%m%d"),
-            "hEven": first_time.strftime("%H%M%S"),
-            "tseTitle": "پیام قبلی",
-            "tseDesc": "متن",
-        }]
+        session.tsetmc_messages = [
+            {
+                "tseMsgIdn": "tse-old",
+                "dEven": old_time.strftime("%Y%m%d"),
+                "hEven": old_time.strftime("%H%M%S"),
+                "tseTitle": "پیام تاریخی",
+                "tseDesc": "متن تاریخی",
+            },
+            {
+                "tseMsgIdn": "tse-1",
+                "dEven": first_time.strftime("%Y%m%d"),
+                "hEven": first_time.strftime("%H%M%S"),
+                "tseTitle": "پیام تازه در اسکن اولیه",
+                "tseDesc": "متن تازه",
+            },
+        ]
         collector = UserMarketCollector(self.db, session=session, tsetmc_pause_seconds=0)
         baseline = collector.poll_tsetmc_symbol({"ins_code": "ins-tse", "symbol": "فولاد"})
         self.assertTrue(baseline["baseline"])
-        self.assertEqual(baseline["deliveries_queued"], 0)
+        self.assertEqual(baseline["new_messages"], 1)
+        self.assertEqual(baseline["deliveries_queued"], 1)
+        self.assertEqual(
+            [item["title"] for item in self.db.get_pending_deliveries()],
+            ["پیام تازه در اسکن اولیه"],
+        )
 
         session.tsetmc_messages.append({
             "tseMsgIdn": "tse-2",
@@ -1443,7 +1458,61 @@ class UserBotIsolationTests(unittest.TestCase):
         result = collector.poll_tsetmc_symbol({"ins_code": "ins-tse", "symbol": "فولاد"})
         self.assertEqual(result["new_messages"], 1)
         self.assertEqual(result["deliveries_queued"], 1)
-        self.assertEqual(self.db.get_pending_deliveries()[0]["title"], "پیام جدید")
+        self.assertEqual(
+            [item["title"] for item in self.db.get_pending_deliveries()],
+            ["پیام تازه در اسکن اولیه", "پیام جدید"],
+        )
+
+    def test_tsetmc_collector_recovers_recent_notices_already_in_cursor(self):
+        user_id = 66669
+        ins_code = "ins-tse-recover"
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(user_id=user_id, ins_code=ins_code, symbol="خودرو")
+
+        first_time = future_market_time(90)
+        missed_time = first_time + timedelta(seconds=10)
+        first_notice = {
+            "tseMsgIdn": "tse-first-stored",
+            "dEven": first_time.strftime("%Y%m%d"),
+            "hEven": first_time.strftime("%H%M%S"),
+            "tseTitle": "پیام ثبت‌شده",
+            "tseDesc": "متن اول",
+        }
+        missed_notice = {
+            "tseMsgIdn": "tse-seen-but-not-stored",
+            "dEven": missed_time.strftime("%Y%m%d"),
+            "hEven": missed_time.strftime("%H%M%S"),
+            "tseTitle": "پیام جاافتاده",
+            "tseDesc": "متن دوم",
+        }
+        session = FakeMarketSession()
+        session.tsetmc_messages = [first_notice]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        baseline = collector.poll_tsetmc_symbol({
+            "ins_code": ins_code, "symbol": "خودرو"
+        })
+        self.assertTrue(baseline["baseline"])
+        self.assertEqual(baseline["deliveries_queued"], 1)
+
+        # Reproduce the old cursor behavior: an ID is marked seen even though
+        # no durable message row exists for it.
+        session.tsetmc_messages.append(missed_notice)
+        self.db.set_state(
+            f"tsetmc_seen_{ins_code}",
+            ["tse-first-stored", "tse-seen-but-not-stored"],
+        )
+        recovered = collector.poll_tsetmc_symbol({
+            "ins_code": ins_code, "symbol": "خودرو"
+        })
+        self.assertEqual(recovered["new_messages"], 1)
+        self.assertEqual(recovered["deliveries_queued"], 1)
+        self.assertEqual(
+            {item["title"] for item in self.db.get_pending_deliveries(limit=10)},
+            {"پیام ثبت‌شده", "پیام جاافتاده"},
+        )
 
     def test_tsetmc_collector_deduplicates_and_orders_only_new_messages(self):
         self.db.upsert_user(user_id=66667, chat_id=66667)
