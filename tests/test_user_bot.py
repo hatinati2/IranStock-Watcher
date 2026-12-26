@@ -1083,8 +1083,8 @@ class UserBotIsolationTests(unittest.TestCase):
             external_id="tsetmc-original-id",
             ins_code="ins-duplicate",
             symbol="خودرو",
-            title="آغاز دوره معاملاتی اختیار خودرو",
-            body="متن اطلاعیه شامل جزئیات قراردادها",
+            title="آغاز دوره معاملاتي اختيار خودرو",
+            body="متن اطلاعیه شامل جزئيات قراردادها",
             published_at="۱۴۰۵/۱۰/۰۵ ۰۹:۵۴:۰۳",
             published_epoch=published_epoch,
         )
