@@ -359,6 +359,71 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertTrue(self.bot.tsetmc_collector.closed)
         self.assertTrue(self.bot.codal_collector.closed)
 
+    def test_periodic_collector_logs_http_response_diagnostics(self):
+        import json
+        from types import SimpleNamespace
+        from requests import HTTPError
+
+        request_url = (
+            "https://cdn.tsetmc.com/api/MarketData/GetInstrumentStateTop/500"
+            "?private_parameter=must-not-be-logged"
+        )
+        request = SimpleNamespace(method="GET", url=request_url)
+        response = SimpleNamespace(
+            status_code=429,
+            reason="Too Many Requests",
+            url=request_url,
+            request=request,
+            headers={
+                "Retry-After": "60",
+                "Content-Type": "text/html",
+                "Server": "cloudflare",
+                "Via": "edge-cache",
+            },
+            elapsed=timedelta(milliseconds=237),
+            text="rate limit\\nplease retry later",
+        )
+        error = HTTPError("429 Client Error")
+        error.response = response
+        error.request = request
+
+        stop_event = threading.Event()
+
+        def fail_poll():
+            stop_event.set()
+            raise error
+
+        self.bot._run_periodic_collector(
+            stop_event,
+            poll_method=fail_poll,
+            interval_seconds=60,
+            component="tsetmc_state_collector",
+        )
+
+        with self.db.connect() as con:
+            row = con.execute(
+                """SELECT details_json FROM user_bot_logs
+                   WHERE component='tsetmc_state_collector'
+                     AND event='poll_cycle_crashed'
+                   ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+
+        self.assertIsNotNone(row)
+        details = json.loads(row["details_json"])
+        self.assertEqual(details["error_type"], "HTTPError")
+        self.assertEqual(details["http_status"], 429)
+        self.assertEqual(details["http_reason"], "Too Many Requests")
+        self.assertEqual(
+            details["request_url"],
+            "https://cdn.tsetmc.com/api/MarketData/GetInstrumentStateTop/500",
+        )
+        self.assertNotIn("must-not-be-logged", details["request_url"])
+        self.assertEqual(details["request_method"], "GET")
+        self.assertEqual(details["retry_after"], "60")
+        self.assertEqual(details["response_time_ms"], 237)
+        self.assertEqual(
+            details["response_body_excerpt"], "rate limit please retry later"
+        )
     def test_tsetmc_state_worker_runs_independently_and_closes_its_collector(self):
         stop_event = threading.Event()
         polled = threading.Event()
