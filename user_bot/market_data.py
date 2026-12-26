@@ -405,6 +405,8 @@ class UserMarketCollector:
         current_id_set = set()
         new_items = []
         messages_seen = 0
+        now_epoch = time.time()
+        recent_cutoff_epoch = now_epoch - USER_BOT_MAX_NOTICE_AGE_SECONDS
         for index, item in enumerate(messages):
             if not isinstance(item, dict):
                 continue
@@ -417,8 +419,8 @@ class UserMarketCollector:
             published_epoch = tsetmc_published_epoch(item)
             is_recent_notice = (
                 published_epoch is not None
-                and published_epoch >= time.time() - USER_BOT_MAX_NOTICE_AGE_SECONDS
-                and published_epoch <= time.time() + 300
+                and published_epoch >= recent_cutoff_epoch
+                and published_epoch <= now_epoch + 300
             )
             if external_id in seen and not is_recent_notice:
                 continue
