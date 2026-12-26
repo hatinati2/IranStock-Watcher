@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,20 @@ _SENSITIVE_LOG_KEYS = re.compile(r"(token|secret|password|api[_-]?hash|authoriza
 def _normalized_symbol_key(value) -> str:
     translation = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "‌": "", "‍": ""})
     return re.sub(r"\s+", "", str(value or "").translate(translation)).lower()
+
+
+def _normalized_tsetmc_content(value) -> str:
+    """Normalize harmless text differences before identifying repeated TSETMC notices."""
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = text.translate(str.maketrans({
+        "ي": "ی",
+        "ى": "ی",
+        "ك": "ک",
+        "‌": "",
+        "‍": "",
+        "\ufeff": "",
+    }))
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _redact_log_value(value):
@@ -249,6 +264,13 @@ class UserBotDatabase:
             }
             if "published_epoch" not in message_columns:
                 con.execute("ALTER TABLE user_bot_messages ADD COLUMN published_epoch REAL")
+            # TSETMC can reissue an existing notice with a different external ID.
+            # This index keeps content-level duplicate checks cheap on large DBs.
+            con.execute(
+                """CREATE INDEX IF NOT EXISTS idx_user_bot_tsetmc_content_lookup
+                   ON user_bot_messages(ins_code, published_epoch)
+                   WHERE source='tsetmc' AND published_epoch IS NOT NULL"""
+            )
             delivery_columns = {
                 row["name"] for row in con.execute("PRAGMA table_info(user_bot_deliveries)")
             }
@@ -589,16 +611,41 @@ class UserBotDatabase:
         if source not in {"tsetmc", "codal"}:
             raise ValueError("Unsupported user-bot message source.")
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        message_ins_code = str(ins_code)
+        message_title = str(title)[:1000]
+        message_body = str(body)[:3000]
+        event_epoch = float(published_epoch) if published_epoch is not None else None
         with self.connect() as con:
+            if source == "tsetmc" and event_epoch is not None:
+                # The TSETMC message ID is not a stable content identity. The
+                # same notice may reappear with a new ID; compare its instrument,
+                # near-identical publication second, normalized title and body.
+                candidates = con.execute(
+                    """SELECT title,body
+                       FROM user_bot_messages
+                       WHERE source='tsetmc'
+                         AND ins_code=?
+                         AND published_epoch BETWEEN ? AND ?""",
+                    (message_ins_code, event_epoch - 2, event_epoch + 2),
+                ).fetchall()
+                normalized_title = _normalized_tsetmc_content(message_title)
+                normalized_body = _normalized_tsetmc_content(message_body)
+                if any(
+                    _normalized_tsetmc_content(row["title"]) == normalized_title
+                    and _normalized_tsetmc_content(row["body"]) == normalized_body
+                    for row in candidates
+                ):
+                    return False, 0
+
             inserted = con.execute(
                 """INSERT OR IGNORE INTO user_bot_messages
                    (source,external_id,ins_code,symbol,title,body,published_at,url,published_epoch,created_at)
                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    source, str(external_id), str(ins_code), str(symbol)[:64],
-                    str(title)[:1000], str(body)[:3000], str(published_at)[:64],
+                    source, str(external_id), message_ins_code, str(symbol)[:64],
+                    message_title, message_body, str(published_at)[:64],
                     str(url)[:1000],
-                    float(published_epoch) if published_epoch is not None else None,
+                    event_epoch,
                     now,
                 ),
             )
@@ -607,7 +654,6 @@ class UserBotDatabase:
             message_id = inserted.lastrowid
             # Fail closed when publication time is missing, too old, or
             # implausibly in the future. New subscriptions never receive history.
-            event_epoch = float(published_epoch) if published_epoch is not None else None
             now_epoch = time.time()
             if (
                 event_epoch is None
