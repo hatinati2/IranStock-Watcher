@@ -151,6 +151,21 @@ class UserBot:
             if retry_after is not None:
                 log_message += " telegram_retry_after_seconds=%s"
                 log_values += (retry_after,)
+        if log_details.get("http_status") is not None:
+            log_message += " http_status=%s request_url=%s"
+            log_values += (
+                log_details.get("http_status"),
+                log_details.get("request_url", ""),
+            )
+            if log_details.get("http_reason"):
+                log_message += " http_reason=%r"
+                log_values += (log_details["http_reason"],)
+            if log_details.get("retry_after"):
+                log_message += " retry_after=%s"
+                log_values += (log_details["retry_after"],)
+            if log_details.get("response_time_ms") is not None:
+                log_message += " response_time_ms=%s"
+                log_values += (log_details["response_time_ms"],)
         getattr(LOGGER, level.lower(), LOGGER.info)(log_message, *log_values)
 
     def _telegram_error_details(self, exc):
@@ -505,6 +520,75 @@ class UserBot:
             )
         return summary
 
+    @staticmethod
+    def _http_error_details(exc):
+        """Extract bounded, credential-safe diagnostics from an HTTP failure."""
+        response = getattr(exc, "response", None)
+        request = getattr(response, "request", None) or getattr(exc, "request", None)
+        details = {}
+
+        request_url = getattr(response, "url", None) or getattr(request, "url", None)
+        if request_url:
+            try:
+                parsed_url = urlparse(str(request_url))
+                # Query strings and fragments are omitted to avoid recording tokens
+                # or other caller-provided values in logs.
+                details["request_url"] = parsed_url._replace(
+                    query="", fragment=""
+                ).geturl()[:500]
+            except Exception:
+                details["request_url"] = str(request_url).split("?", 1)[0][:500]
+
+        request_method = getattr(request, "method", None)
+        if request_method:
+            details["request_method"] = str(request_method)[:16].upper()
+
+        if response is None:
+            return details
+
+        status_code = getattr(response, "status_code", None)
+        if status_code is not None:
+            details["http_status"] = status_code
+
+        reason = getattr(response, "reason", None)
+        if reason:
+            details["http_reason"] = str(reason)[:120]
+
+        headers = getattr(response, "headers", {}) or {}
+        for header_name, detail_name in (
+            ("Retry-After", "retry_after"),
+            ("Content-Type", "response_content_type"),
+            ("Server", "response_server"),
+            ("Via", "response_via"),
+            ("X-Cache", "response_cache"),
+        ):
+            value = headers.get(header_name) or headers.get(header_name.lower())
+            if value:
+                details[detail_name] = str(value)[:160]
+
+        elapsed = getattr(response, "elapsed", None)
+        if elapsed is not None:
+            try:
+                details["response_time_ms"] = round(
+                    elapsed.total_seconds() * 1000
+                )
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pass
+
+        body = getattr(response, "text", None)
+        if not body:
+            raw_body = getattr(response, "content", b"")
+            if isinstance(raw_body, bytes):
+                body = raw_body.decode("utf-8", errors="replace")
+            elif raw_body:
+                body = str(raw_body)
+        if body:
+            details["response_body_excerpt"] = re.sub(
+                r"\s+", " ", str(body)
+            ).strip()[:240]
+
+        return details
+
     def _run_periodic_collector(
         self,
         stop_event,
@@ -525,9 +609,11 @@ class UserBot:
             try:
                 poll_method()
             except Exception as exc:
+                details = {"error_type": type(exc).__name__}
+                details.update(self._http_error_details(exc))
                 self._log(
                     "ERROR", component, "poll_cycle_crashed", "error",
-                    details={"error_type": type(exc).__name__},
+                    details=details,
                 )
             next_poll_at = time.monotonic() + max(1, int(interval_seconds))
 
