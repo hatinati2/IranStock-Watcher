@@ -584,7 +584,7 @@ class UserBot:
                 body = str(raw_body)
         if body:
             details["response_body_excerpt"] = re.sub(
-                r"\\s+", " ", str(body)
+                r"\s+", " ", str(body)
             ).strip()[:240]
 
         return details
