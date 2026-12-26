@@ -1519,7 +1519,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.db.add_symbol(user_id=66667, ins_code="ins-tse-order", symbol="فولاد")
 
         session = FakeMarketSession()
-        baseline_time = future_market_time(60)
+        baseline_time = future_market_time(-4 * 24 * 60 * 60)
         baseline_message = {
             "tseMsgIdn": "tse-existing",
             "dEven": baseline_time.strftime("%Y%m%d"),
@@ -1536,8 +1536,8 @@ class UserBotIsolationTests(unittest.TestCase):
         })
         self.assertTrue(baseline["baseline"])
 
-        older_new_time = baseline_time + timedelta(seconds=5)
-        newer_new_time = baseline_time + timedelta(seconds=10)
+        older_new_time = future_market_time(60)
+        newer_new_time = older_new_time + timedelta(seconds=5)
         older_new = {
             "tseMsgIdn": "tse-new-older",
             "dEven": older_new_time.strftime("%Y%m%d"),
