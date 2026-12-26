@@ -381,7 +381,7 @@ class UserBotIsolationTests(unittest.TestCase):
                 "Via": "edge-cache",
             },
             elapsed=timedelta(milliseconds=237),
-            text="rate limit\\nplease retry later",
+            text="rate limit\nplease retry later",
         )
         error = HTTPError("429 Client Error")
         error.response = response
@@ -424,6 +424,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(
             details["response_body_excerpt"], "rate limit please retry later"
         )
+
     def test_tsetmc_state_worker_runs_independently_and_closes_its_collector(self):
         stop_event = threading.Event()
         polled = threading.Event()
