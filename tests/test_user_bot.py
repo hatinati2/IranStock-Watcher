@@ -393,11 +393,18 @@ class UserBotIsolationTests(unittest.TestCase):
             stop_event.set()
             raise error
 
-        self.bot._run_periodic_collector(
-            stop_event,
-            poll_method=fail_poll,
-            interval_seconds=60,
-            component="tsetmc_state_collector",
+        with self.assertLogs("iranstock_user_bot", level="ERROR") as captured:
+            self.bot._run_periodic_collector(
+                stop_event,
+                poll_method=fail_poll,
+                interval_seconds=60,
+                component="tsetmc_state_collector",
+            )
+        journal_entry = "\\n".join(captured.output)
+        self.assertIn("http_status=429", journal_entry)
+        self.assertIn(
+            "https://cdn.tsetmc.com/api/MarketData/GetInstrumentStateTop/500",
+            journal_entry,
         )
 
         with self.db.connect() as con:
