@@ -1073,6 +1073,63 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual({row["telegram_user_id"] for row in pending}, {11111, 22222})
         self.assertNotIn(33333, {row["telegram_user_id"] for row in pending})
 
+    def test_tsetmc_reissued_external_id_does_not_duplicate_same_notice(self):
+        self.db.upsert_user(user_id=18101, chat_id=18101)
+        self.db.add_symbol(user_id=18101, ins_code="ins-duplicate", symbol="خودرو")
+        published_epoch = time.time() + 10
+
+        inserted, queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="tsetmc-original-id",
+            ins_code="ins-duplicate",
+            symbol="خودرو",
+            title="آغاز دوره معاملاتی اختیار خودرو",
+            body="متن اطلاعیه شامل جزئیات قراردادها",
+            published_at="۱۴۰۵/۱۰/۰۵ ۰۹:۵۴:۰۳",
+            published_epoch=published_epoch,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 1)
+
+        # TSETMC sometimes returns a different external ID for the same notice.
+        # Arabic/Persian character and whitespace differences are not new content.
+        duplicate_inserted, duplicate_queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="tsetmc-reissued-id",
+            ins_code="ins-duplicate",
+            symbol="خودرو",
+            title="آغاز دوره معاملاتی اختیار خودرو",
+            body="متن اطلاعیه شامل   جزئیات قراردادها",
+            published_at="۱۴۰۵/۱۰/۰۵ ۰۹:۵۴:۰۴",
+            published_epoch=published_epoch + 1,
+        )
+        self.assertFalse(duplicate_inserted)
+        self.assertEqual(duplicate_queued, 0)
+
+        # A real content change must still be accepted as a separate notice.
+        changed_inserted, changed_queued = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="tsetmc-updated-content-id",
+            ins_code="ins-duplicate",
+            symbol="خودرو",
+            title="آغاز دوره معاملاتی اختیار خودرو",
+            body="متن اصلاح‌شده اطلاعیه شامل جزئیات قراردادها",
+            published_at="۱۴۰۵/۱۰/۰۵ ۰۹:۵۴:۰۴",
+            published_epoch=published_epoch + 1,
+        )
+        self.assertTrue(changed_inserted)
+        self.assertEqual(changed_queued, 1)
+
+        with self.db.connect() as con:
+            message_count = con.execute(
+                "SELECT COUNT(*) FROM user_bot_messages WHERE source='tsetmc' AND ins_code='ins-duplicate'"
+            ).fetchone()[0]
+            delivery_count = con.execute(
+                "SELECT COUNT(*) FROM user_bot_deliveries"
+            ).fetchone()[0]
+        self.assertEqual(message_count, 2)
+        self.assertEqual(delivery_count, 2)
+
     def test_codal_event_routes_to_all_users_with_same_normalized_symbol(self):
         for user_id, code, symbol in (
             (80808, "ins-codal-a", "وسكاب"),
