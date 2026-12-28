@@ -436,6 +436,53 @@ class UserBotIsolationTests(unittest.TestCase):
             details["response_body_excerpt"], "rate limit please retry later"
         )
 
+    def test_periodic_collector_backs_off_after_errors_and_resets_on_success(self):
+        delays = []
+
+        class StopAfterThreeWaits:
+            def is_set(self):
+                return False
+
+            def wait(self, timeout):
+                delays.append(timeout)
+                return len(delays) >= 3
+
+        stop_event = StopAfterThreeWaits()
+        calls = 0
+
+        def poll():
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RuntimeError("temporary upstream failure")
+
+        with self.assertLogs("iranstock_user_bot", level="ERROR"):
+            self.bot._run_periodic_collector(
+                stop_event,
+                poll_method=poll,
+                interval_seconds=60,
+                component="tsetmc_state_collector",
+                error_backoff_initial_seconds=120,
+                error_backoff_max_seconds=600,
+            )
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(delays, [120, 240, 60])
+
+    def test_tsetmc_state_request_uses_a_bounded_extended_read_timeout(self):
+        session = FakeMarketSession()
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        payload = collector._get_json(
+            "https://cdn.tsetmc.com/api/MarketData/GetInstrumentStateTop/500"
+        )
+
+        self.assertEqual(payload, {"instrumentState": []})
+        self.assertEqual(session.calls[-1][1]["timeout"], (3.05, 12.0))
+        collector.close()
+
     def test_tsetmc_state_worker_runs_independently_and_closes_its_collector(self):
         stop_event = threading.Event()
         polled = threading.Event()

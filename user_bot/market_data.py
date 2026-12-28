@@ -341,9 +341,10 @@ class UserMarketCollector:
             close()
 
     def _get_json(self, url: str) -> dict:
-        # Keep the auxiliary state feed from holding the shared TSETMC request
-        # gate for the full observer-message timeout when its endpoint stalls.
-        timeout = (3.05, 5.0) if "/MarketData/GetInstrumentStateTop/" in url else 20
+        # The state endpoint can be slow while building its top-500 response.
+        # Allow a little more read time, but keep it below the observer-feed
+        # timeout so it cannot monopolize the shared TSETMC request gate.
+        timeout = (3.05, 12.0) if "/MarketData/GetInstrumentStateTop/" in url else 20
         priority = (
             "high"
             if (

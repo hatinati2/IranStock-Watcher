@@ -596,26 +596,40 @@ class UserBot:
         poll_method,
         interval_seconds: int,
         component: str,
+        error_backoff_initial_seconds: int = 0,
+        error_backoff_max_seconds: int = 0,
     ):
-        # Schedule the next poll from completion of the previous poll, matching
-        # the previous interval semantics without coupling the two collectors.
-        next_poll_at = 0.0
+        # Poll immediately, then wait from completion. Selected collectors can
+        # opt into bounded exponential backoff so a failing upstream endpoint
+        # is not hammered on every ordinary polling interval.
+        interval = max(1, int(interval_seconds))
+        backoff_initial = max(0, int(error_backoff_initial_seconds))
+        backoff_max = max(backoff_initial, int(error_backoff_max_seconds))
+        consecutive_failures = 0
+
         while not stop_event.is_set():
-            now = time.monotonic()
-            if now < next_poll_at:
-                if stop_event.wait(min(1.0, next_poll_at - now)):
-                    break
-                continue
             try:
                 poll_method()
             except Exception as exc:
+                consecutive_failures += 1
                 details = {"error_type": type(exc).__name__}
                 details.update(self._http_error_details(exc))
+                if backoff_initial:
+                    exponent = min(consecutive_failures - 1, 10)
+                    delay = min(backoff_max, backoff_initial * (2 ** exponent))
+                    details["retry_in_seconds"] = delay
+                else:
+                    delay = interval
                 self._log(
                     "ERROR", component, "poll_cycle_crashed", "error",
                     details=details,
                 )
-            next_poll_at = time.monotonic() + max(1, int(interval_seconds))
+            else:
+                consecutive_failures = 0
+                delay = interval
+
+            if stop_event.wait(delay):
+                break
 
     def _tsetmc_worker_loop(self, stop_event):
         collector = self.tsetmc_collector
@@ -651,6 +665,8 @@ class UserBot:
                 poll_method=poll_state_changes,
                 interval_seconds=self.config.tsetmc_state_interval_seconds,
                 component="tsetmc_state_collector",
+                error_backoff_initial_seconds=120,
+                error_backoff_max_seconds=600,
             )
         finally:
             collector.close()
