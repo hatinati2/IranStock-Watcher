@@ -1019,10 +1019,9 @@ class UserMarketCollector:
             if symbol_key:
                 symbols_by_key.setdefault(symbol_key, display_symbol)
 
-        # Extract parenthesized ticker tokens once per notice and look them
-        # up in the subscribed-symbol map. Compiling/searching one regex per
-        # subscribed symbol made the first global scan scale as symbols × feed rows.
-        subscribed_symbol_keys = set(symbols_by_key)
+        # Extract parenthesized ticker tokens once per notice and use dictionary
+        # lookups. This keeps matching proportional to tokens in the feed, not
+        # to the number of subscribed symbols multiplied by feed rows.
         summary = {
             "symbols": len(symbols_by_key),
             "messages_seen": 0,
@@ -1032,7 +1031,7 @@ class UserMarketCollector:
             "deliveries_queued": 0,
             "already_stored_skipped": 0,
         }
-        if not subscribed_symbol_keys:
+        if not symbols_by_key:
             summary["duration_ms"] = round((time.monotonic() - cycle_started) * 1000)
             self._log(
                 "INFO", "tsetmc_collector", "poll_cycle_completed", "no_subscriptions",
@@ -1105,19 +1104,20 @@ class UserMarketCollector:
             ).strip()[:3000]
             searchable_text = normalize_symbol(digits_ascii(title + " " + body))
             matched_keys = set()
+            matched_symbols = []
             for ticker_match in re.finditer(r"\(([^()]*)\)", searchable_text):
                 ticker_key = normalize_symbol(ticker_match.group(1))
-                if ticker_key in subscribed_symbol_keys:
-                    matched_keys.add(ticker_key)
-                # TSETMC also emits an optional trailing "1" for some notices.
-                # Preserve the old exact (SYMBOL)/(SYMBOL1) behavior without
-                # stripping other numeric suffixes such as 07.
-                if ticker_key.endswith("1") and ticker_key[:-1] in subscribed_symbol_keys:
-                    matched_keys.add(ticker_key[:-1])
-            matched_symbols = [
-                display for key, display in symbols_by_key.items()
-                if key in matched_keys
-            ]
+                candidate_keys = [ticker_key]
+                # TSETMC sometimes appends one "1" to a ticker in notices.
+                # Keep the old exact (SYMBOL)/(SYMBOL1) rule, without stripping
+                # other numeric suffixes such as 07.
+                if ticker_key.endswith("1"):
+                    candidate_keys.append(ticker_key[:-1])
+                for candidate_key in candidate_keys:
+                    display_symbol = symbols_by_key.get(candidate_key)
+                    if display_symbol and candidate_key not in matched_keys:
+                        matched_keys.add(candidate_key)
+                        matched_symbols.append(display_symbol)
             if not matched_symbols:
                 continue
 
