@@ -1884,7 +1884,7 @@ class UserBotIsolationTests(unittest.TestCase):
         ]
         self.assertEqual(len(state_requests), 3)
         self.assertTrue(
-            all(kwargs.get("timeout") == (3.05, 5.0) for kwargs in state_requests)
+            all(kwargs.get("timeout") == (3.05, 12.0) for kwargs in state_requests)
         )
 
     def test_tsetmc_state_worker_rebaselines_malformed_cursor_without_history(self):
