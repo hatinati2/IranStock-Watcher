@@ -1808,6 +1808,15 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 2)
         self.assertEqual(len(self.db.get_pending_deliveries(limit=20)), 6)
 
+    def test_global_tsetmc_content_lookup_index_exists(self):
+        with self.db.connect() as con:
+            indexes = {
+                row["name"] for row in con.execute(
+                    "PRAGMA index_list(user_bot_messages)"
+                )
+            }
+        self.assertIn("idx_user_bot_tsetmc_global_content_lookup", indexes)
+
     def test_tsetmc_state_changes_are_incremental_and_deduplicated(self):
         user_id = 66701
         ins_code = "ins-state-change"

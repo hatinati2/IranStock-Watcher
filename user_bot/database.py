@@ -271,6 +271,15 @@ class UserBotDatabase:
                    ON user_bot_messages(ins_code, published_epoch)
                    WHERE source='tsetmc' AND published_epoch IS NOT NULL"""
             )
+            # The global-flow content dedupe query has no ins_code predicate,
+            # so the composite per-instrument index above cannot serve it.
+            # Index publication time directly to avoid a full history scan per
+            # newly-seen global notice.
+            con.execute(
+                """CREATE INDEX IF NOT EXISTS idx_user_bot_tsetmc_global_content_lookup
+                   ON user_bot_messages(published_epoch)
+                   WHERE source='tsetmc' AND published_epoch IS NOT NULL"""
+            )
             delivery_columns = {
                 row["name"] for row in con.execute("PRAGMA table_info(user_bot_deliveries)")
             }
