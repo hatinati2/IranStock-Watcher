@@ -116,6 +116,7 @@ class FakeTelegramSession:
 class FakeMarketSession:
     def __init__(self):
         self.tsetmc_messages = []
+        self.tsetmc_flow_messages = None
         self.tsetmc_state_changes = []
         self.codal_reports = []
         self.prepared_by_ins_code = {}
@@ -127,6 +128,9 @@ class FakeMarketSession:
         self.calls.append((url, kwargs))
         if "/MarketData/GetInstrumentStateTop/" in url:
             return FakeResponse({"instrumentState": list(self.tsetmc_state_changes)})
+        if "/Msg/GetMsgByFlow/" in url:
+            rows = self.tsetmc_messages if self.tsetmc_flow_messages is None else self.tsetmc_flow_messages
+            return FakeResponse({"msg": list(rows)})
         if "/Msg/GetMsgByInsCode/" in url:
             return FakeResponse({"msg": list(self.tsetmc_messages)})
         if "GetPreparedDataByInsCode/" in url:
@@ -1641,6 +1645,117 @@ class UserBotIsolationTests(unittest.TestCase):
             [item["title"] for item in pending],
             ["پیام جدید قدیمی‌تر", "پیام جدید تازه‌تر"],
         )
+
+    def test_tsetmc_global_flow_uses_one_request_and_routes_multi_symbol_notices(self):
+        # One user follows both underlying stocks; delivery must be unique per
+        # user even when both symbols occur in one supervisor notice.
+        self.db.upsert_user(user_id=66711, chat_id=66711)
+        self.db.add_symbol(user_id=66711, ins_code="ins-folad", symbol="فولاد")
+        self.db.add_symbol(user_id=66711, ins_code="ins-tasi-a", symbol="تاصیکو")
+
+        self.db.upsert_user(user_id=66712, chat_id=66712)
+        self.db.add_symbol(user_id=66712, ins_code="ins-tasi-b", symbol="تاصیکو")
+
+        self.db.upsert_user(user_id=66713, chat_id=66713)
+        self.db.add_symbol(user_id=66713, ins_code="ins-folad", symbol="فولاد")
+
+        # غفارس and غفارس07 are different tickers. The optional suffix "1"
+        # must not make the base symbol match a two-digit suffix such as 07.
+        self.db.upsert_user(user_id=66714, chat_id=66714)
+        self.db.add_symbol(user_id=66714, ins_code="ins-ghafars", symbol="غفارس")
+        self.db.upsert_user(user_id=66715, chat_id=66715)
+        self.db.add_symbol(user_id=66715, ins_code="ins-ghafars07", symbol="غفارس07")
+
+        first_time = future_market_time(60)
+        second_time = first_time + timedelta(seconds=5)
+        third_time = second_time + timedelta(seconds=5)
+
+        first_notice = {
+            "tseMsgIdn": "global-multi",
+            "dEven": first_time.strftime("%Y%m%d"),
+            "hEven": first_time.strftime("%H%M%S"),
+            "tseTitle": "عدم تاييد معاملات قرارداد اختيار معامله (ضفلا1013)",
+            "tseDesc": "شرکت فولاد (فولاد) و سرمايه‌گذاری صدر تامين (تاصيكو)",
+        }
+        second_notice = {
+            "tseMsgIdn": "global-suffix-one",
+            "dEven": second_time.strftime("%Y%m%d"),
+            "hEven": second_time.strftime("%H%M%S"),
+            "tseTitle": "توقف نماد معاملاتی (فولاد1)",
+            "tseDesc": "",
+        }
+        third_notice = {
+            "tseMsgIdn": "global-suffix-07",
+            "dEven": third_time.strftime("%Y%m%d"),
+            "hEven": third_time.strftime("%H%M%S"),
+            "tseTitle": "مرابحه شيرپگاه فارس (غفارس07)",
+            "tseDesc": "",
+        }
+
+        # Simulate the old collector having saved the first notice against just
+        # فولاد. The global poll must enrich that row with تاصیکو subscribers.
+        inserted, initial_deliveries = self.db.enqueue_market_message(
+            source="tsetmc",
+            external_id="global-multi",
+            ins_code="ins-folad",
+            symbol="فولاد",
+            title=first_notice["tseTitle"],
+            body=first_notice["tseDesc"],
+            published_at=jalali_market_time(first_time),
+            published_epoch=first_time.timestamp(),
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(initial_deliveries, 2)
+
+        session = FakeMarketSession()
+        session.tsetmc_flow_messages = [first_notice, second_notice, third_notice]
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+
+        first = collector.poll_tsetmc()
+        self.assertEqual(first["symbols"], 4)
+        self.assertEqual(first["messages_seen"], 3)
+        self.assertEqual(first["messages_matched"], 3)
+        self.assertEqual(first["multi_symbol_messages"], 1)
+        self.assertEqual(first["new_messages"], 2)
+        self.assertEqual(first["deliveries_queued"], 4)
+        self.assertEqual(len(session.calls), 1)
+        self.assertTrue(session.calls[0][0].endswith("/Msg/GetMsgByFlow/0/300"))
+        self.assertFalse(any("/Msg/GetMsgByInsCode/" in url for url, _ in session.calls))
+
+        pending = self.db.get_pending_deliveries(limit=20)
+        self.assertEqual(len(pending), 6)
+        recipients_by_title = {}
+        for delivery in pending:
+            recipients_by_title.setdefault(delivery["title"], set()).add(
+                delivery["telegram_user_id"]
+            )
+        self.assertEqual(
+            recipients_by_title[first_notice["tseTitle"]],
+            {66711, 66712, 66713},
+        )
+        self.assertEqual(
+            recipients_by_title[second_notice["tseTitle"]],
+            {66711, 66713},
+        )
+        self.assertEqual(
+            recipients_by_title[third_notice["tseTitle"]],
+            {66715},
+        )
+        with self.db.connect() as con:
+            stored_symbol = con.execute(
+                "SELECT symbol FROM user_bot_messages WHERE source='tsetmc' AND external_id='global-multi'"
+            ).fetchone()["symbol"]
+        self.assertEqual(stored_symbol, "فولاد، تاصیکو")
+
+        # Recent items are revisited to repair interrupted queue writes, but the
+        # UNIQUE delivery key prevents duplicate notifications.
+        second = collector.poll_tsetmc()
+        self.assertEqual(second["new_messages"], 0)
+        self.assertEqual(second["deliveries_queued"], 0)
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(len(self.db.get_pending_deliveries(limit=20)), 6)
 
     def test_tsetmc_state_changes_are_incremental_and_deduplicated(self):
         user_id = 66701

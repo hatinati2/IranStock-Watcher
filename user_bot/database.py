@@ -704,6 +704,150 @@ class UserBotDatabase:
                 queued += max(0, result.rowcount)
         return True, queued
 
+    def enqueue_market_message_for_symbols(
+        self,
+        *,
+        external_id: str,
+        symbols: list[str],
+        title: str,
+        body: str = "",
+        published_at: str = "",
+        published_epoch: float | None = None,
+    ) -> tuple[bool, int]:
+        """Store one global TSETMC notice and queue it once per eligible user.
+
+        A notice can name multiple underlying stocks. The message row remains
+        unique, while delivery recipients are the union of subscribers to every
+        matched symbol. Existing per-symbol rows are enriched instead of being
+        discarded, so switching collectors does not lose recipients.
+        """
+        display_symbols = list(dict.fromkeys(
+            str(value).strip() for value in symbols if str(value).strip()
+        ))
+        symbol_keys = {_normalized_symbol_key(value) for value in display_symbols}
+        symbol_keys.discard("")
+        if not symbol_keys:
+            return False, 0
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        message_title = str(title)[:1000]
+        message_body = str(body)[:3000]
+        event_epoch = float(published_epoch) if published_epoch is not None else None
+        symbol_text = "، ".join(display_symbols)[:64]
+        inserted_new_message = False
+
+        with self.connect() as con:
+            existing = con.execute(
+                """SELECT id FROM user_bot_messages
+                   WHERE source='tsetmc' AND external_id=? LIMIT 1""",
+                (str(external_id),),
+            ).fetchone()
+
+            # TSETMC may reissue the same notice under a different ID. Reuse an
+            # exact content match in the same publication window, independent
+            # of the old per-symbol ins_code stored on that row.
+            if existing is None and event_epoch is not None:
+                candidates = con.execute(
+                    """SELECT id,title,body FROM user_bot_messages
+                       WHERE source='tsetmc'
+                         AND published_epoch BETWEEN ? AND ?
+                       ORDER BY id DESC""",
+                    (event_epoch - 2, event_epoch + 2),
+                ).fetchall()
+                normalized_title = _normalized_tsetmc_content(message_title)
+                normalized_body = _normalized_tsetmc_content(message_body)
+                existing = next(
+                    (
+                        row for row in candidates
+                        if _normalized_tsetmc_content(row["title"]) == normalized_title
+                        and _normalized_tsetmc_content(row["body"]) == normalized_body
+                    ),
+                    None,
+                )
+
+            if existing is not None:
+                message_id = int(existing["id"])
+                # Keep the display record useful when a previously stored
+                # single-symbol notice is rediscovered in the global feed.
+                con.execute(
+                    "UPDATE user_bot_messages SET symbol=? WHERE id=?",
+                    (symbol_text, message_id),
+                )
+            else:
+                result = con.execute(
+                    """INSERT OR IGNORE INTO user_bot_messages
+                       (source,external_id,ins_code,symbol,title,body,published_at,url,
+                        published_epoch,created_at)
+                       VALUES('tsetmc',?,'global',?,?,?,'','',?,?)""",
+                    (
+                        str(external_id),
+                        symbol_text,
+                        message_title,
+                        message_body,
+                        event_epoch,
+                        now,
+                    ),
+                )
+                if result.rowcount == 1:
+                    message_id = int(result.lastrowid)
+                    inserted_new_message = True
+                else:
+                    existing = con.execute(
+                        """SELECT id FROM user_bot_messages
+                           WHERE source='tsetmc' AND external_id=? LIMIT 1""",
+                        (str(external_id),),
+                    ).fetchone()
+                    if existing is None:
+                        return False, 0
+                    message_id = int(existing["id"])
+                    con.execute(
+                        "UPDATE user_bot_messages SET symbol=? WHERE id=?",
+                        (symbol_text, message_id),
+                    )
+
+            # Fail closed for missing, stale, or implausibly future publication
+            # times. The message is still retained for deduplication.
+            now_epoch = time.time()
+            if (
+                event_epoch is None
+                or event_epoch < now_epoch - MAX_NOTIFICATION_AGE_SECONDS
+                or event_epoch > now_epoch + 300
+            ):
+                return inserted_new_message, 0
+
+            candidates = con.execute(
+                """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
+                   FROM user_bot_symbols s
+                   JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id"""
+            ).fetchall()
+            eligible_by_user = {}
+            for row in candidates:
+                if _normalized_symbol_key(row["symbol"]) not in symbol_keys:
+                    continue
+                created_epoch = _iso_epoch(row["created_at"])
+                added_epoch = _iso_epoch(row["added_at"])
+                if created_epoch is None or added_epoch is None:
+                    continue
+                eligible_after = max(created_epoch, added_epoch)
+                if event_epoch < eligible_after:
+                    continue
+                uid = int(row["telegram_user_id"])
+                current = eligible_by_user.get(uid)
+                if current is None or eligible_after < current:
+                    eligible_by_user[uid] = eligible_after
+
+            queued = 0
+            for uid, eligible_after in eligible_by_user.items():
+                result = con.execute(
+                    """INSERT OR IGNORE INTO user_bot_deliveries
+                       (message_id,telegram_user_id,status,eligible_after)
+                       VALUES(?,?,'pending',?)""",
+                    (message_id, uid, eligible_after),
+                )
+                queued += max(0, result.rowcount)
+
+        return inserted_new_message, queued
+
     def get_pending_deliveries(self, *, limit: int = 50, now: float | None = None) -> list[dict]:
         import time as _time
         timestamp = _time.time() if now is None else float(now)

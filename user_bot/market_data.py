@@ -35,6 +35,8 @@ CODAL_PAGE_SIZE = 20
 CODAL_MAX_PAGES_PER_SYMBOL = 10
 TSETMC_STATE_TOP_LIMIT = 500
 TSETMC_STATE_CURSOR_KEY = "tsetmc_state_seen_ids"
+TSETMC_GLOBAL_MESSAGE_CURSOR_KEY = "tsetmc_global_message_seen_ids"
+TSETMC_FLOW_LIMIT = 300
 BRSAPI_PAGE_SIZE = 20
 BRSAPI_HEAD_PAGES_PER_CYCLE = 5
 BRSAPI_BACKFILL_PAGES_PER_CYCLE = 5
@@ -346,6 +348,7 @@ class UserMarketCollector:
             "high"
             if (
                 "/Msg/GetMsgByInsCode/" in url
+                or "/Msg/GetMsgByFlow/" in url
                 or "/MarketData/GetInstrumentStateTop/" in url
             )
             else "normal"
@@ -1000,55 +1003,164 @@ class UserMarketCollector:
         return result
 
     def poll_tsetmc(self) -> dict:
+        """Collect the latest market-supervisor notices with one market-wide request.
+
+        TSETMC's flow feed is a rolling top-N list. Match subscribed symbols
+        only as parenthesized tickers in the title or body: (SYMBOL) or
+        (SYMBOL1). A numeric contract suffix such as 07 is not stripped.
+        """
         cycle_started = time.monotonic()
         instruments = self.db.get_subscribed_symbols()
+        symbols_by_key = {}
+        for instrument in instruments:
+            display_symbol = str(instrument.get("symbol") or "").strip()
+            symbol_key = normalize_symbol(digits_ascii(display_symbol))
+            if symbol_key:
+                symbols_by_key.setdefault(symbol_key, display_symbol)
+
+        patterns = {
+            key: re.compile(r"\(" + re.escape(key) + r"(?:1)?\)")
+            for key in symbols_by_key
+        }
         summary = {
-            "symbols": len(instruments),
+            "symbols": len(symbols_by_key),
             "messages_seen": 0,
+            "messages_matched": 0,
+            "multi_symbol_messages": 0,
             "new_messages": 0,
             "deliveries_queued": 0,
-            "errors": 0,
-            "slow_symbols": 0,
             "already_stored_skipped": 0,
         }
+        if not patterns:
+            summary["duration_ms"] = round((time.monotonic() - cycle_started) * 1000)
+            self._log(
+                "INFO", "tsetmc_collector", "poll_cycle_completed", "no_subscriptions",
+                **summary,
+            )
+            return summary
 
-        for instrument in instruments:
-            symbol_started = time.monotonic()
-            try:
-                result = self.poll_tsetmc_symbol(instrument)
-                duration_ms = round((time.monotonic() - symbol_started) * 1000)
-                summary["messages_seen"] += result["messages_seen"]
-                summary["new_messages"] += result["new_messages"]
-                summary["deliveries_queued"] += result["deliveries_queued"]
-                summary["already_stored_skipped"] += result.get(
-                    "already_stored_skipped", 0
-                )
-                # Successful per-symbol records created ~70k SQLite log rows/day
-                # at the configured 180-second interval. Keep the aggregate
-                # cycle record and log only genuinely slow symbols individually.
-                if duration_ms >= 5000:
-                    summary["slow_symbols"] += 1
-                    self._log(
-                        "WARNING", "tsetmc_collector", "symbol_poll_slow", "slow",
-                        symbol=result["symbol"],
-                        messages_seen=result["messages_seen"],
-                        duration_ms=duration_ms,
-                    )
-            except Exception as exc:
-                summary["errors"] += 1
-                self._log(
-                    "ERROR", "tsetmc_collector", "symbol_poll_failed", "error",
-                    symbol=str(instrument.get("symbol", "")),
-                    error_type=type(exc).__name__,
-                    duration_ms=round((time.monotonic() - symbol_started) * 1000),
-                )
-            # The shared request gate enforces the inter-request pause and
-            # lets the next high-priority observer request queue immediately.
+        # Exactly one TSETMC notice request per poll. There is deliberately no
+        # per-symbol fallback: the global feed is the method being evaluated.
+        payload = self._get_json(
+            f"{TSETMC_API_ROOT}/Msg/GetMsgByFlow/0/{TSETMC_FLOW_LIMIT}"
+        )
+        messages = payload.get("msg", [])
+        if not isinstance(messages, list):
+            raise RuntimeError("TSETMC global message list is invalid.")
+        if not messages:
+            # An empty response is not a trustworthy cursor baseline. Keep the
+            # old cursor so the same window can be retried on the next cycle.
+            summary["feed_empty"] = True
+            summary["duration_ms"] = round((time.monotonic() - cycle_started) * 1000)
+            self._log(
+                "WARNING", "tsetmc_collector", "poll_cycle_empty", "empty",
+                **summary,
+            )
+            return summary
+        summary["feed_at_limit"] = len(messages) >= TSETMC_FLOW_LIMIT
+
+        previous = self.db.get_state(TSETMC_GLOBAL_MESSAGE_CURSOR_KEY, None)
+        if not isinstance(previous, list):
+            previous = None
+        seen = {str(value) for value in (previous or [])}
+        current_ids = []
+        current_id_set = set()
+        candidates = []
+        now_epoch = time.time()
+        recent_cutoff_epoch = now_epoch - USER_BOT_MAX_NOTICE_AGE_SECONDS
+
+        for index, item in enumerate(messages):
+            if not isinstance(item, dict):
+                continue
+            summary["messages_seen"] += 1
+            external_id = self._tsetmc_external_id(item)
+            if external_id in current_id_set:
+                continue
+            current_id_set.add(external_id)
+            current_ids.append(external_id)
+
+            published_epoch = tsetmc_published_epoch(item)
+            is_recent_notice = (
+                published_epoch is not None
+                and published_epoch >= recent_cutoff_epoch
+                and published_epoch <= now_epoch + 300
+            )
+            if previous is None and not is_recent_notice:
+                # The first global scan establishes a baseline for old history,
+                # while still recovering notices from the normal 72-hour window.
+                continue
+            if external_id in seen and not is_recent_notice:
+                continue
+
+            title = str(
+                item.get("tseTitle") or item.get("title") or "پیام جدید ناظر"
+            ).strip()[:1000]
+            body = str(
+                item.get("tseDesc") or item.get("content") or item.get("desc") or ""
+            ).strip()[:3000]
+            searchable_text = normalize_symbol(digits_ascii(title + " " + body))
+            matched_symbols = [
+                symbols_by_key[key]
+                for key, pattern in patterns.items()
+                if pattern.search(searchable_text)
+            ]
+            if not matched_symbols:
+                continue
+
+            summary["messages_matched"] += 1
+            if len(matched_symbols) > 1:
+                summary["multi_symbol_messages"] += 1
+
+            published = parse_tsetmc_date(item)
+            raw_clock = re.sub(
+                r"\D", "", digits_ascii(item.get("hEven") or item.get("time") or "")
+            )[-6:].zfill(6)
+            clock = ""
+            if raw_clock.strip("0"):
+                clock = f"{raw_clock[:2]}:{raw_clock[2:4]}:{raw_clock[4:6]}"
+            sort_epoch = published_epoch if published_epoch is not None else float("inf")
+            candidates.append((
+                (sort_epoch, index),
+                external_id,
+                matched_symbols,
+                title,
+                body,
+                jalali_datetime_text(published, clock),
+                published_epoch,
+            ))
+
+        candidates.sort(key=lambda entry: entry[0])
+        for (
+            _sort_key,
+            external_id,
+            matched_symbols,
+            title,
+            body,
+            published_at,
+            published_epoch,
+        ) in candidates:
+            inserted, deliveries = self.db.enqueue_market_message_for_symbols(
+                external_id=external_id,
+                symbols=matched_symbols,
+                title=title,
+                body=body,
+                published_at=published_at,
+                published_epoch=published_epoch,
+            )
+            if inserted:
+                summary["new_messages"] += 1
+            else:
+                summary["already_stored_skipped"] += 1
+            # Existing per-symbol rows may need newly discovered recipients for
+            # other tickers in the same notice. Count those deliveries too.
+            summary["deliveries_queued"] += deliveries
+
+        # Advance only after the whole response has been processed and stored.
+        # If the request or any database write fails, the previous cursor stays.
+        self.db.set_state(TSETMC_GLOBAL_MESSAGE_CURSOR_KEY, current_ids)
         summary["duration_ms"] = round((time.monotonic() - cycle_started) * 1000)
         self._log(
-            "INFO" if summary["errors"] == 0 else "WARNING",
-            "tsetmc_collector", "poll_cycle_completed",
-            "ok" if summary["errors"] == 0 else "partial",
+            "INFO", "tsetmc_collector", "poll_cycle_completed", "ok",
             **summary,
         )
         return summary
