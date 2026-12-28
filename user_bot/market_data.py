@@ -426,11 +426,7 @@ class UserMarketCollector:
                 and published_epoch >= recent_cutoff_epoch
                 and published_epoch <= now_epoch + 300
             )
-            # The cursor is advanced only after every candidate has been
-            # committed. Each message+delivery set is itself written atomically,
-            # so an ID already in the last successful cursor needs no 72-hour
-            # reprocessing on every poll.
-            if external_id in seen:
+            if external_id in seen and not is_recent_notice:
                 continue
             if previous is None and not is_recent_notice:
                 # First scan is a history baseline: suppress old history, but do
@@ -1094,7 +1090,11 @@ class UserMarketCollector:
                 # The first global scan establishes a baseline for old history,
                 # while still recovering notices from the normal 72-hour window.
                 continue
-            if external_id in seen and not is_recent_notice:
+            # The cursor is advanced only after every candidate has been
+            # committed. Each message+delivery set is itself written atomically,
+            # so an ID already in the last successful cursor needs no 72-hour
+            # reprocessing on every poll.
+            if external_id in seen:
                 continue
 
             title = str(
