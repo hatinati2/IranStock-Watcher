@@ -1013,11 +1013,17 @@ class UserMarketCollector:
         cycle_started = time.monotonic()
         instruments = self.db.get_subscribed_symbols()
         symbols_by_key = {}
+        ins_codes_by_key = {}
         for instrument in instruments:
             display_symbol = str(instrument.get("symbol") or "").strip()
             symbol_key = normalize_symbol(digits_ascii(display_symbol))
+            ins_code = str(instrument.get("ins_code") or "").strip()
             if symbol_key:
                 symbols_by_key.setdefault(symbol_key, display_symbol)
+                if ins_code:
+                    codes = ins_codes_by_key.setdefault(symbol_key, [])
+                    if ins_code not in codes:
+                        codes.append(ins_code)
 
         # Extract parenthesized ticker tokens once per notice and use dictionary
         # lookups. This keeps matching proportional to tokens in the feed, not
@@ -1105,6 +1111,7 @@ class UserMarketCollector:
             searchable_text = normalize_symbol(digits_ascii(title + " " + body))
             matched_keys = set()
             matched_symbols = []
+            matched_ins_codes = []
             for ticker_match in re.finditer(r"\(([^()]*)\)", searchable_text):
                 ticker_key = normalize_symbol(ticker_match.group(1))
                 candidate_keys = [ticker_key]
@@ -1118,6 +1125,7 @@ class UserMarketCollector:
                     if display_symbol and candidate_key not in matched_keys:
                         matched_keys.add(candidate_key)
                         matched_symbols.append(display_symbol)
+                        matched_ins_codes.extend(ins_codes_by_key.get(candidate_key, ()))
             if not matched_symbols:
                 continue
 
@@ -1137,6 +1145,7 @@ class UserMarketCollector:
                 (sort_epoch, index),
                 external_id,
                 matched_symbols,
+                list(dict.fromkeys(matched_ins_codes)),
                 title,
                 body,
                 jalali_datetime_text(published, clock),
@@ -1148,6 +1157,7 @@ class UserMarketCollector:
             _sort_key,
             external_id,
             matched_symbols,
+            matched_ins_codes,
             title,
             body,
             published_at,
@@ -1156,6 +1166,7 @@ class UserMarketCollector:
             inserted, deliveries = self.db.enqueue_market_message_for_symbols(
                 external_id=external_id,
                 symbols=matched_symbols,
+                ins_codes=matched_ins_codes,
                 title=title,
                 body=body,
                 published_at=published_at,

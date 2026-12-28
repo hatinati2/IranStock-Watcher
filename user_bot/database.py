@@ -722,6 +722,7 @@ class UserBotDatabase:
         body: str = "",
         published_at: str = "",
         published_epoch: float | None = None,
+        ins_codes: list[str] | None = None,
     ) -> tuple[bool, int]:
         """Store one global TSETMC notice and queue it once per eligible user.
 
@@ -824,13 +825,36 @@ class UserBotDatabase:
             ):
                 return inserted_new_message, 0
 
-            candidates = con.execute(
-                """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
-                   FROM user_bot_symbols s
-                   JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id"""
-            ).fetchall()
+            # The global feed has already resolved matching symbols to their
+            # subscribed instrument codes. Use the existing ins_code index to
+            # fetch only those subscriptions instead of scanning every user's
+            # entire watchlist once for each matched notice.
+            candidate_rows = []
+            code_values = list(dict.fromkeys(
+                str(value).strip() for value in (ins_codes or []) if str(value).strip()
+            ))
+            if code_values:
+                for offset in range(0, len(code_values), 800):
+                    chunk = code_values[offset:offset + 800]
+                    placeholders = ",".join("?" for _ in chunk)
+                    candidate_rows.extend(con.execute(
+                        """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
+                           FROM user_bot_symbols s
+                           JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
+                           WHERE s.ins_code IN (""" + placeholders + ")",
+                        chunk,
+                    ).fetchall())
+            else:
+                # Preserve compatibility for older/internal callers that do
+                # not yet supply instrument codes.
+                candidate_rows = con.execute(
+                    """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
+                       FROM user_bot_symbols s
+                       JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id"""
+                ).fetchall()
+
             eligible_by_user = {}
-            for row in candidates:
+            for row in candidate_rows:
                 if _normalized_symbol_key(row["symbol"]) not in symbol_keys:
                     continue
                 created_epoch = _iso_epoch(row["created_at"])
