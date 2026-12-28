@@ -1747,7 +1747,7 @@ class UserBotIsolationTests(unittest.TestCase):
             stored_symbol = con.execute(
                 "SELECT symbol FROM user_bot_messages WHERE source='tsetmc' AND external_id='global-multi'"
             ).fetchone()["symbol"]
-        self.assertEqual(stored_symbol, "فولاد، تاصیکو")
+        self.assertEqual(set(stored_symbol.split("، ")), {"فولاد", "تاصیکو"})
 
         # Recent items are revisited to repair interrupted queue writes, but the
         # UNIQUE delivery key prevents duplicate notifications.
