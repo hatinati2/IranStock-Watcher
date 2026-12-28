@@ -426,7 +426,11 @@ class UserMarketCollector:
                 and published_epoch >= recent_cutoff_epoch
                 and published_epoch <= now_epoch + 300
             )
-            if external_id in seen and not is_recent_notice:
+            # The cursor is advanced only after every candidate has been
+            # committed. Each message+delivery set is itself written atomically,
+            # so an ID already in the last successful cursor needs no 72-hour
+            # reprocessing on every poll.
+            if external_id in seen:
                 continue
             if previous is None and not is_recent_notice:
                 # First scan is a history baseline: suppress old history, but do
@@ -1019,10 +1023,10 @@ class UserMarketCollector:
             if symbol_key:
                 symbols_by_key.setdefault(symbol_key, display_symbol)
 
-        patterns = {
-            key: re.compile(r"\(" + re.escape(key) + r"(?:1)?\)")
-            for key in symbols_by_key
-        }
+        # Extract parenthesized ticker tokens once per notice and look them
+        # up in the subscribed-symbol map. Compiling/searching one regex per
+        # subscribed symbol made the first global scan scale as symbols × feed rows.
+        subscribed_symbol_keys = set(symbols_by_key)
         summary = {
             "symbols": len(symbols_by_key),
             "messages_seen": 0,
@@ -1032,7 +1036,7 @@ class UserMarketCollector:
             "deliveries_queued": 0,
             "already_stored_skipped": 0,
         }
-        if not patterns:
+        if not subscribed_symbol_keys:
             summary["duration_ms"] = round((time.monotonic() - cycle_started) * 1000)
             self._log(
                 "INFO", "tsetmc_collector", "poll_cycle_completed", "no_subscriptions",
@@ -1100,10 +1104,19 @@ class UserMarketCollector:
                 item.get("tseDesc") or item.get("content") or item.get("desc") or ""
             ).strip()[:3000]
             searchable_text = normalize_symbol(digits_ascii(title + " " + body))
+            matched_keys = set()
+            for ticker_match in re.finditer(r"\(([^()]*)\)", searchable_text):
+                ticker_key = normalize_symbol(ticker_match.group(1))
+                if ticker_key in subscribed_symbol_keys:
+                    matched_keys.add(ticker_key)
+                # TSETMC also emits an optional trailing "1" for some notices.
+                # Preserve the old exact (SYMBOL)/(SYMBOL1) behavior without
+                # stripping other numeric suffixes such as 07.
+                if ticker_key.endswith("1") and ticker_key[:-1] in subscribed_symbol_keys:
+                    matched_keys.add(ticker_key[:-1])
             matched_symbols = [
-                symbols_by_key[key]
-                for key, pattern in patterns.items()
-                if pattern.search(searchable_text)
+                display for key, display in symbols_by_key.items()
+                if key in matched_keys
             ]
             if not matched_symbols:
                 continue

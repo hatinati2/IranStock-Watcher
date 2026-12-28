@@ -1796,9 +1796,13 @@ class UserBotIsolationTests(unittest.TestCase):
             ).fetchone()["symbol"]
         self.assertEqual(set(stored_symbol.split("، ")), {"فولاد", "تاصیکو"})
 
-        # Recent items are revisited to repair interrupted queue writes, but the
-        # UNIQUE delivery key prevents duplicate notifications.
+        # A committed cursor is the successful poll boundary. Existing recent
+        # notices must not be rescanned on every 45-second poll: message and
+        # recipient rows are committed atomically, and interrupted cycles leave
+        # the previous cursor unchanged so new IDs are retried.
         second = collector.poll_tsetmc()
+        self.assertEqual(second["messages_seen"], 3)
+        self.assertEqual(second["messages_matched"], 0)
         self.assertEqual(second["new_messages"], 0)
         self.assertEqual(second["deliveries_queued"], 0)
         self.assertEqual(len(session.calls), 2)
