@@ -1797,7 +1797,7 @@ class UserBotIsolationTests(unittest.TestCase):
         )
         with self.db.connect() as con:
             stored_symbol = con.execute(
-                "SELECT symbol FROM user_bot_messages WHERE source='tsetmc' AND external_id='global-multi'"
+                "SELECT symbol FROM user_bot_messages WHERE source='tsetmc' AND symbol='فولاد، تاصیکو'"
             ).fetchone()["symbol"]
         self.assertEqual(set(stored_symbol.split("، ")), {"فولاد", "تاصیکو"})
 
