@@ -202,6 +202,8 @@ def init_db():
             FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(id DESC);
+        CREATE INDEX IF NOT EXISTS idx_messages_tsetmc_published
+            ON messages(source, published_at);
         CREATE INDEX IF NOT EXISTS idx_deliveries_pending ON deliveries(status, next_attempt);
         CREATE TABLE IF NOT EXISTS alert_outbox (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
