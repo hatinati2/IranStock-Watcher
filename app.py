@@ -36,7 +36,13 @@ from user_bot.backup import (
     export_user_bot_backup,
     restore_user_bot_backup,
 )
-from user_bot.database import UserBotDatabase
+from user_bot.database import (
+    UserBotDatabase,
+    tsetmc_message_fingerprint,
+    _normalized_tsetmc_content,
+    _tsetmc_symbol_values,
+    _tsetmc_symbols_compatible,
+)
 from user_bot.configuration import (
     UserBotConfigurationError,
     public_user_bot_configuration,
@@ -60,7 +66,7 @@ from user_bot.api_providers import (
     save_api_provider_settings,
     public_api_provider_settings,
 )
-from user_bot.market_data import codal_published_epoch
+from user_bot.market_data import codal_published_epoch, tsetmc_published_epoch
 from full_backup import (
     MAX_BACKUP_BYTES,
     FullBackupError,
@@ -523,12 +529,47 @@ def record_message(source, external_id, symbol, title, body, published, link, se
     now = datetime.now().isoformat(timespec="seconds")
     targets = destinations(settings, source) if settings.get("telegram_token", "").strip() else []
     with db_connect() as con:
-        con.execute(
-            """INSERT OR IGNORE INTO messages(source,external_id,symbol,title,body,published_at,url,created_at)
-               VALUES(?,?,?,?,?,?,?,?)""",
-            (source, str(external_id), symbol, title, body, published, link, now),
-        )
-        row = con.execute("SELECT id FROM messages WHERE source=? AND external_id=?", (source, str(external_id))).fetchone()
+        row = con.execute(
+            "SELECT id,symbol FROM messages WHERE source=? AND external_id=?",
+            (source, str(external_id)),
+        ).fetchone()
+
+        if source == "tsetmc" and row is None and published:
+            # Reuse pre-fingerprint panel rows. Match the exact displayed
+            # publication second, normalized content, and compatible tickers.
+            # The subset rule covers old per-symbol rows rediscovered globally.
+            candidates = con.execute(
+                """SELECT id,symbol,title,body FROM messages
+                   WHERE source='tsetmc' AND published_at=? ORDER BY id DESC""",
+                (str(published),),
+            ).fetchall()
+            normalized_title = _normalized_tsetmc_content(title)
+            normalized_body = _normalized_tsetmc_content(body)
+            for candidate in candidates:
+                if (
+                    _normalized_tsetmc_content(candidate["title"]) == normalized_title
+                    and _normalized_tsetmc_content(candidate["body"]) == normalized_body
+                    and _tsetmc_symbols_compatible(candidate["symbol"], symbol)
+                ):
+                    row = candidate
+                    merged_symbols = _tsetmc_symbol_values(candidate["symbol"]) + _tsetmc_symbol_values(symbol)
+                    merged_text = "، ".join(_tsetmc_symbol_values(merged_symbols))
+                    con.execute(
+                        "UPDATE messages SET symbol=? WHERE id=?",
+                        (merged_text, int(candidate["id"])),
+                    )
+                    break
+
+        if row is None:
+            con.execute(
+                """INSERT OR IGNORE INTO messages(source,external_id,symbol,title,body,published_at,url,created_at)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (source, str(external_id), symbol, title, body, published, link, now),
+            )
+            row = con.execute(
+                "SELECT id FROM messages WHERE source=? AND external_id=?",
+                (source, str(external_id)),
+            ).fetchone()
         message_id = row["id"]
         for target in targets:
             con.execute(
@@ -892,7 +933,12 @@ def store_tsetmc(item, message, settings):
         message.get("tseDesc") or message.get("content") or message.get("desc")
         or message.get("message")
     )
-    external = next((str(message[k]) for k in ("tseMsgIdn", "msgId", "id", "idn") if message.get(k) not in (None, "")), "")
+    published_epoch = tsetmc_published_epoch(message)
+    external = tsetmc_message_fingerprint(
+        published_epoch, [item.get("symbol", "")], title, body
+    )
+    if not external:
+        external = next((str(message[k]) for k in ("tseMsgIdn", "msgId", "id", "idn") if message.get(k) not in (None, "")), "")
     if not external:
         external = hashlib.sha1(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     clock = re.sub(r"\D", "", str(message.get("hEven") or message.get("time") or ""))[-6:].zfill(6)
