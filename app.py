@@ -50,9 +50,11 @@ from user_bot.proxy import (
 )
 from user_bot.api_providers import (
     BRsAPI_CODAL_URL,
+    BRsAPI_OBSERVER_URL,
     BRsAPI_MIN_REQUEST_GAP_SECONDS,
     BRsAPI_REQUEST_GATE_PATH,
     brsapi_request_slot,
+    fetch_brsapi_observer_messages,
     ApiProviderConfigurationError,
     read_api_provider_settings,
     save_api_provider_settings,
@@ -317,10 +319,15 @@ def parse_tsetmc_date(message):
     text = re.sub(r"\D", "", digits_ascii(raw))
     if len(text) < 8:
         return None
+    year, month, day = int(text[:4]), int(text[4:6]), int(text[6:8])
     try:
-        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        if 1200 <= year <= 1600:
+            return jdatetime.date(year, month, day).togregorian()
+        if 1700 <= year <= 2500:
+            return date(year, month, day)
     except ValueError:
         return None
+    return None
 
 
 def format_tsetmc_time(message):
@@ -881,16 +888,168 @@ def store_tsetmc(item, message, settings):
     if not published:
         return
     title = clean(message.get("tseTitle") or message.get("title")) or "پیام جدید ناظر"
-    body = clean(message.get("tseDesc") or message.get("content") or message.get("desc"))
+    body = clean(
+        message.get("tseDesc") or message.get("content") or message.get("desc")
+        or message.get("message")
+    )
     external = next((str(message[k]) for k in ("tseMsgIdn", "msgId", "id", "idn") if message.get(k) not in (None, "")), "")
     if not external:
         external = hashlib.sha1(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    clock = re.sub(r"\D", "", str(message.get("hEven") or ""))[-6:].zfill(6)
+    clock = re.sub(r"\D", "", str(message.get("hEven") or message.get("time") or ""))[-6:].zfill(6)
     publish_text = jalali_text(published) + (f" {clock[:2]}:{clock[2:4]}:{clock[4:]}" if clock.strip("0") else "")
     return enqueue_message("tsetmc", external, item["symbol"], title, body, publish_text.translate(PERSIAN_DIGITS), "", settings)
 
 
+def poll_brsapi_observer(settings, watchlist, api_key):
+    """Collect the latest BrsApi observer feed and route each notice by ticker."""
+    messages = fetch_brsapi_observer_messages(api_key)
+    start = parse_jalali(settings["start_date"])
+    include = [x.strip() for x in settings.get("include_keywords", "").split(",") if x.strip()]
+    exclude = [x.strip() for x in settings.get("exclude_keywords", "").split(",") if x.strip()]
+
+    symbols_by_key = {}
+    symbol_states = {}
+    history_enabled = settings.get("send_history") == "1"
+    for instrument in watchlist:
+        code = str(instrument.get("ins_code") or "").strip()
+        symbol = clean(instrument.get("symbol"))
+        symbol_key = normalize_symbol(symbol)
+        if not code or not symbol_key:
+            continue
+        symbols_by_key.setdefault(symbol_key, []).append(instrument)
+        seen_key = "tsetmc_seen_" + code
+        history_key = "tsetmc_history_done_" + code + "_" + start.isoformat()
+        stored_seen = list(state_get(seen_key, []) or [])
+        symbol_states[code] = {
+            "instrument": instrument,
+            "seen_key": seen_key,
+            "seen": set(str(value) for value in stored_seen),
+            "stored_seen": [str(value) for value in stored_seen],
+            "first_baseline": state_get(seen_key, None) is None,
+            "history_key": history_key,
+            "history_done": bool(state_get(history_key, False)),
+            "new_seen": [],
+        }
+
+    summary = {
+        "provider": "brsapi_observer",
+        "messages_seen": len(messages),
+        "messages_matched": 0,
+        "new_messages": 0,
+        "symbols": len(symbol_states),
+    }
+    candidates = []
+    observed_ids = set()
+
+    for index, message in enumerate(messages):
+        external_id = next(
+            (
+                str(message[key]).strip()
+                for key in ("id", "tseMsgIdn", "msgId", "idn")
+                if message.get(key) not in (None, "")
+            ),
+            "",
+        )
+        if not external_id:
+            external_id = hashlib.sha1(
+                json.dumps(message, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+        if external_id in observed_ids:
+            continue
+        observed_ids.add(external_id)
+
+        published = parse_tsetmc_date(message)
+        if not published or published < start:
+            continue
+        title = clean(message.get("title") or message.get("tseTitle")) or "پیام جدید ناظر"
+        body = clean(
+            message.get("message") or message.get("tseDesc")
+            or message.get("content") or message.get("desc")
+        )
+        combined = title + " " + body
+        if include and not any(word in combined for word in include):
+            continue
+        if exclude and any(word in combined for word in exclude):
+            continue
+
+        searchable = normalize_symbol(combined)
+        matched_instruments = []
+        matched_codes = set()
+        for ticker_match in re.finditer(r"\(([^()]*)\)", searchable):
+            ticker_key = normalize_symbol(ticker_match.group(1))
+            candidate_keys = [ticker_key]
+            if ticker_key.endswith("1"):
+                candidate_keys.append(ticker_key[:-1])
+            for candidate_key in candidate_keys:
+                for instrument in symbols_by_key.get(candidate_key, []):
+                    code = str(instrument.get("ins_code") or "").strip()
+                    if code and code not in matched_codes:
+                        matched_codes.add(code)
+                        matched_instruments.append(instrument)
+        if not matched_instruments:
+            continue
+
+        matched_symbols = list(dict.fromkeys(
+            clean(item.get("symbol")) for item in matched_instruments
+            if clean(item.get("symbol"))
+        ))
+        should_store = False
+        for instrument in matched_instruments:
+            code = str(instrument.get("ins_code") or "").strip()
+            state = symbol_states.get(code)
+            if state is None:
+                continue
+            state["new_seen"].append(external_id)
+            if (
+                (history_enabled and not state["history_done"])
+                or (not state["first_baseline"] and external_id not in state["seen"])
+            ):
+                should_store = True
+
+        if should_store:
+            raw_clock = re.sub(
+                r"\D", "", digits_ascii(message.get("time") or message.get("hEven") or "")
+            )[-6:].zfill(6)
+            candidates.append((
+                (published.toordinal(), raw_clock, index),
+                external_id,
+                matched_symbols,
+                message,
+            ))
+
+    for code, state in symbol_states.items():
+        state_set(
+            state["seen_key"],
+            list(dict.fromkeys(state["new_seen"] + state["stored_seen"]))[:5000],
+        )
+        if history_enabled:
+            state_set(state["history_key"], True)
+
+    candidates.sort(key=lambda item: item[0])
+    for _sort_key, _external_id, matched_symbols, message in candidates:
+        store_tsetmc({"symbol": "، ".join(matched_symbols)}, message, settings)
+        summary["messages_matched"] += 1
+        summary["new_messages"] += 1
+
+    summary["feed_at_limit"] = len(messages) >= 200
+    return summary
+
+
 def poll_tsetmc(settings, watchlist):
+    try:
+        provider_settings = read_api_provider_settings()
+        observer_api_key = str(
+            provider_settings.get("brsapi_observer_api_key", "") or ""
+        ).strip()
+    except Exception as exc:
+        app.logger.warning(
+            "BrsApi observer settings unavailable; keeping direct TSETMC source (%s)",
+            type(exc).__name__,
+        )
+        observer_api_key = ""
+    if observer_api_key:
+        return poll_brsapi_observer(settings, watchlist, observer_api_key)
+
     start = parse_jalali(settings["start_date"])
     include = [x.strip() for x in settings.get("include_keywords", "").split(",") if x.strip()]
     exclude = [x.strip() for x in settings.get("exclude_keywords", "").split(",") if x.strip()]
@@ -2590,6 +2749,23 @@ def full_backup_apply_command() -> str:
     )
 
 
+def brsapi_observer_connection_test() -> dict:
+    """Perform one safe, secret-free test request to the observer-message API."""
+    config = read_api_provider_settings()
+    api_key = config.get("brsapi_observer_api_key", "")
+    if not api_key:
+        raise ApiProviderConfigurationError(
+            "ابتدا کلید مستقل API پیام ناظر BrsApi را ذخیره کن."
+        )
+    messages = fetch_brsapi_observer_messages(api_key)
+    first = messages[0] if messages else {}
+    return {
+        "message_count": len(messages),
+        "first_message_fields": sorted(first.keys()) if isinstance(first, dict) else [],
+        "first_message_id": str(first.get("id", ""))[:40] if isinstance(first, dict) else "",
+    }
+
+
 def brsapi_connection_test() -> dict:
     """Perform exactly one BrsApi request and return secret-free account metadata."""
     config = read_api_provider_settings()
@@ -2679,9 +2855,13 @@ def api_providers_save():
             codal_enabled=enabled,
             brsapi_api_key=request.form.get("brsapi_api_key", ""),
             clear_brsapi_api_key=request.form.get("clear_brsapi_api_key") == "on",
+            brsapi_observer_api_key=request.form.get("brsapi_observer_api_key", ""),
+            clear_brsapi_observer_api_key=(
+                request.form.get("clear_brsapi_observer_api_key") == "on"
+            ),
             brsapi_pages_per_cycle=request.form.get("brsapi_pages_per_cycle", "10"),
         )
-        flash("تنظیمات APIها با موفقیت ذخیره شد؛ در چرخهٔ بعدی جمع‌آوری کدال اعمال می‌شود.", "success")
+        flash("تنظیمات APIها ذخیره شد؛ کلید پیام ناظر در چرخهٔ بعدی هر دو جمع‌آورنده خوانده می‌شود.", "success")
     except ApiProviderConfigurationError as exc:
         flash(str(exc), "error")
     except (TypeError, ValueError):
@@ -2689,6 +2869,25 @@ def api_providers_save():
     except Exception as exc:
         app.logger.warning("API-provider settings save failed (type=%s)", type(exc).__name__)
         flash("ذخیره تنظیمات APIها ناموفق بود.", "error")
+    return redirect(url_for("panel.api_providers_page"))
+
+
+@bp.route("/api-providers/test/brsapi-observer", methods=["POST"])
+@login_required
+def api_providers_test_brsapi_observer():
+    try:
+        result = brsapi_observer_connection_test()
+        flash(
+            "اتصال API پیام ناظر BrsApi موفق بود؛ "
+            f"{result['message_count']} پیام دریافت شد. "
+            f"فیلدهای نمونه: {', '.join(result['first_message_fields']) or 'بدون نمونه'}.",
+            "success",
+        )
+    except Exception as exc:
+        app.logger.warning(
+            "BrsApi observer connection test failed (type=%s)", type(exc).__name__
+        )
+        flash("آزمایش API پیام ناظر BrsApi ناموفق بود: " + str(exc)[:300], "error")
     return redirect(url_for("panel.api_providers_page"))
 
 
