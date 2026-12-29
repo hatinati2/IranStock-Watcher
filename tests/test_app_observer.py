@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import jdatetime
@@ -49,6 +51,68 @@ class PanelBrsApiObserverTests(unittest.TestCase):
         self.assertEqual(result["new_messages"], 1)
         self.assertIn("288658", panel_app.state_get(seen_key, []))
         self.assertTrue(panel_app.state_get(history_key, False))
+
+
+    def test_tsetmc_changed_api_id_is_deduplicated_but_distinct_tickers_are_kept(self):
+        today = jdatetime.date.today()
+        publish_text = (
+            panel_app.jalali_text(today.togregorian()) + " 11:33:26"
+        ).translate(panel_app.PERSIAN_DIGITS)
+        original_db_path = panel_app.DB_PATH
+        settings = {"telegram_token": ""}
+
+        with tempfile.TemporaryDirectory(prefix="panel-tsetmc-fingerprint-") as directory:
+            try:
+                panel_app.DB_PATH = Path(directory) / "iranstock.db"
+                panel_app.init_db()
+
+                # Simulate a row written by the old release with a provider ID.
+                panel_app.record_message(
+                    "tsetmc",
+                    "legacy-api-id-1",
+                    "فولاد",
+                    "توقف نماد معاملاتی (فولاد)",
+                    "متن اطلاعیه شرکت ك",
+                    publish_text,
+                    "",
+                    settings,
+                )
+
+                # The API ID changes and harmless Persian/Arabic character
+                # differences appear, but this is the same notice.
+                same_notice_new_id = {
+                    "id": 998877,
+                    "date": today.strftime("%Y-%m-%d"),
+                    "time": "11:33:26",
+                    "title": "توقف نماد معاملاتی (فولاد)",
+                    "message": "متن اطلاعیه شرکت ک",
+                }
+                panel_app.store_tsetmc({"symbol": "فولاد"}, same_notice_new_id, settings)
+
+                # Same second and same text, but a disjoint ticker is a separate notice.
+                other_ticker = dict(same_notice_new_id, id=998878)
+                panel_app.store_tsetmc({"symbol": "فملی"}, other_ticker, settings)
+
+                # Same ticker and publication second, but different body is also distinct.
+                different_body = dict(
+                    same_notice_new_id,
+                    id=998879,
+                    message="متن متفاوت اطلاعیه",
+                )
+                panel_app.store_tsetmc({"symbol": "فولاد"}, different_body, settings)
+
+                with panel_app.db_connect() as con:
+                    rows = con.execute(
+                        "SELECT external_id,symbol,title,body FROM messages WHERE source='tsetmc' ORDER BY id"
+                    ).fetchall()
+
+                self.assertEqual(len(rows), 3)
+                self.assertEqual(rows[0]["external_id"], "legacy-api-id-1")
+                self.assertEqual(rows[0]["symbol"], "فولاد")
+                self.assertEqual(rows[1]["symbol"], "فملی")
+                self.assertEqual(rows[2]["body"], "متن متفاوت اطلاعیه")
+            finally:
+                panel_app.DB_PATH = original_db_path
 
 
 if __name__ == "__main__":
