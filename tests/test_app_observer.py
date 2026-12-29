@@ -1,17 +1,12 @@
-import os
-import tempfile
 import unittest
 from unittest.mock import patch
 
 import jdatetime
 
-_TEST_DATA = tempfile.TemporaryDirectory(prefix="iranstock-panel-observer-test-")
-os.environ["DATA_DIR"] = _TEST_DATA.name
-os.environ["DB_PATH"] = os.path.join(_TEST_DATA.name, "iranstock.db")
-os.environ["USER_BOT_DB_PATH"] = os.path.join(_TEST_DATA.name, "user-bot.sqlite3")
-os.environ["IRANSTOCK_DISABLE_BACKGROUND_WORKERS"] = "1"
-
-import app as panel_app
+# Reuse the web-test module's fully configured isolated Flask app. Importing
+# app directly here would initialize it before test_web sets its admin/session
+# environment, causing unrelated login tests to fail during discovery.
+from test_web import watcher as panel_app
 
 
 class PanelBrsApiObserverTests(unittest.TestCase):
