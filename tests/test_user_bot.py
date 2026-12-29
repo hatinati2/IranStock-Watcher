@@ -20,6 +20,11 @@ from user_bot.market_data import (
     jalali_datetime_text,
     TSETMCRequestGate,
 )
+from user_bot.api_providers import (
+    BRsAPI_OBSERVER_URL,
+    CODAL_PROVIDER_IDS,
+    save_api_provider_settings,
+)
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
@@ -1807,6 +1812,83 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(second["deliveries_queued"], 0)
         self.assertEqual(len(session.calls), 2)
         self.assertEqual(len(self.db.get_pending_deliveries(limit=20)), 6)
+
+    def test_brsapi_observer_feed_uses_global_ticker_routing_and_jalali_fields(self):
+        import jdatetime
+
+        # A subscriber follows two securities named in one notice; another
+        # follows only the second. The global feed must enqueue once per user.
+        self.db.upsert_user(user_id=66801, chat_id=66801)
+        self.db.add_symbol(user_id=66801, ins_code="ins-brs-folad", symbol="فولاد")
+        self.db.add_symbol(user_id=66801, ins_code="ins-brs-tasi-a", symbol="تاصیکو")
+        self.db.upsert_user(user_id=66802, chat_id=66802)
+        self.db.add_symbol(user_id=66802, ins_code="ins-brs-tasi-b", symbol="تاصیکو")
+        self.db.upsert_user(user_id=66803, chat_id=66803)
+        self.db.add_symbol(user_id=66803, ins_code="ins-brs-folad-b", symbol="فولاد")
+
+        published = future_market_time(60)
+        jalali = jdatetime.datetime.fromgregorian(datetime=published)
+        notice = {
+            "id": 288658,
+            "date": jalali.strftime("%Y-%m-%d"),
+            "time": jalali.strftime("%H:%M:%S"),
+            "title": "توقف نماد معاملاتی (فولاد1)",
+            "message": "اطلاعیه مرتبط با شرکت (تاصیکو)",
+        }
+
+        class ObserverSession(FakeMarketSession):
+            def get(self, url, **kwargs):
+                if url == BRsAPI_OBSERVER_URL:
+                    self.calls.append((url, kwargs))
+                    return FakeResponse([notice])
+                return super().get(url, **kwargs)
+
+        config_path = self.root / "brsapi-observer.json"
+        save_api_provider_settings(
+            config_path,
+            codal_order=list(CODAL_PROVIDER_IDS),
+            codal_enabled=["codal_search"],
+            brsapi_observer_api_key="observer-test-key-123456",
+        )
+        session = ObserverSession()
+        collector = UserMarketCollector(
+            self.db,
+            session=session,
+            api_providers_config_path=str(config_path),
+            api_providers_gate_path=str(self.root / "brsapi-observer.lock"),
+            tsetmc_pause_seconds=0,
+        )
+
+        first = collector.poll_tsetmc()
+        self.assertEqual(first["provider"], "brsapi_observer")
+        self.assertEqual(first["messages_seen"], 1)
+        self.assertEqual(first["messages_matched"], 1)
+        self.assertEqual(first["new_messages"], 1)
+        self.assertEqual(first["deliveries_queued"], 3)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0][0], BRsAPI_OBSERVER_URL)
+        self.assertEqual(
+            session.calls[0][1]["params"], {"key": "observer-test-key-123456"}
+        )
+        self.assertEqual(session.calls[0][1]["timeout"], (5, 25))
+        self.assertFalse(any("/Msg/GetMsgByFlow/" in url for url, _ in session.calls))
+        self.assertFalse(any("/Msg/GetMsgByInsCode/" in url for url, _ in session.calls))
+
+        pending = self.db.get_pending_deliveries(limit=10)
+        self.assertEqual(
+            {row["telegram_user_id"] for row in pending},
+            {66801, 66802, 66803},
+        )
+        self.assertEqual(
+            {row["title"] for row in pending},
+            {"توقف نماد معاملاتی (فولاد1)"},
+        )
+
+        second = collector.poll_tsetmc()
+        self.assertEqual(second["new_messages"], 0)
+        self.assertEqual(second["deliveries_queued"], 0)
+        self.assertEqual(len(self.db.get_pending_deliveries(limit=10)), 3)
+        self.assertEqual(len(session.calls), 2)
 
     def test_global_tsetmc_content_lookup_index_exists(self):
         with self.db.connect() as con:
