@@ -16,6 +16,8 @@ from user_bot.api_providers import (
     save_api_provider_settings,
     public_api_provider_settings,
     BRsAPI_CODAL_URL,
+    BRsAPI_OBSERVER_URL,
+    fetch_brsapi_observer_messages,
 )
 from user_bot.database import UserBotDatabase
 from user_bot.market_data import UserMarketCollector, TEHRAN_TZ
@@ -37,6 +39,76 @@ class ApiProviderSettingsTests(unittest.TestCase):
         public = public_api_provider_settings(values)
         self.assertFalse(public["brsapi_key_configured"])
         self.assertNotIn("brsapi_api_key", public)
+
+    def test_observer_api_key_is_stored_separately_and_can_be_cleared(self):
+        saved = save_api_provider_settings(
+            self.path,
+            codal_order=list(CODAL_PROVIDER_IDS),
+            codal_enabled=["brsapi_codal", "codal_search"],
+            brsapi_api_key="codal-key-123456789",
+            brsapi_observer_api_key="observer-key-987654321",
+        )
+        self.assertEqual(saved["brsapi_api_key"], "codal-key-123456789")
+        self.assertEqual(saved["brsapi_observer_api_key"], "observer-key-987654321")
+        public = public_api_provider_settings(saved)
+        self.assertTrue(public["brsapi_key_configured"])
+        self.assertTrue(public["brsapi_observer_key_configured"])
+        self.assertNotIn("brsapi_api_key", public)
+        self.assertNotIn("brsapi_observer_api_key", public)
+        self.assertNotIn("observer-key-987654321", str(public))
+
+        preserved = save_api_provider_settings(
+            self.path,
+            codal_order=list(CODAL_PROVIDER_IDS),
+            codal_enabled=["brsapi_codal", "codal_search"],
+            brsapi_api_key="",
+            brsapi_observer_api_key="",
+        )
+        self.assertEqual(preserved["brsapi_api_key"], "codal-key-123456789")
+        self.assertEqual(preserved["brsapi_observer_api_key"], "observer-key-987654321")
+
+        cleared = save_api_provider_settings(
+            self.path,
+            codal_order=list(CODAL_PROVIDER_IDS),
+            codal_enabled=["brsapi_codal", "codal_search"],
+            clear_brsapi_observer_api_key=True,
+        )
+        self.assertEqual(cleared["brsapi_api_key"], "codal-key-123456789")
+        self.assertEqual(cleared["brsapi_observer_api_key"], "")
+
+    def test_observer_api_fetch_uses_its_own_endpoint_and_redacts_key(self):
+        payload = [{
+            "id": 288658,
+            "date": "1405-10-08",
+            "time": "11:33:26",
+            "title": "توقف نماد (فولاد)",
+            "message": "متن اطلاعیه",
+        }]
+
+        class Response:
+            status_code = 200
+            def json(self):
+                return payload
+
+        class Session:
+            def __init__(self):
+                self.calls = []
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return Response()
+
+        session = Session()
+        messages = fetch_brsapi_observer_messages(
+            "observer-key-secret",
+            session=session,
+            gate_path=self.path.with_name("observer-gate.lock"),
+        )
+        self.assertEqual(messages, payload)
+        self.assertEqual(session.calls[0][0], BRsAPI_OBSERVER_URL)
+        self.assertEqual(
+            session.calls[0][1]["params"], {"key": "observer-key-secret"}
+        )
+        self.assertEqual(session.calls[0][1]["timeout"], (5, 25))
 
     def test_brsapi_pages_per_cycle_defaults_to_ten_and_can_be_increased(self):
         defaults = read_api_provider_settings(self.path)
