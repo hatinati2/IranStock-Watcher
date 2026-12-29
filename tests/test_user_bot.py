@@ -2862,5 +2862,80 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(self.db.get_pending_deliveries(), [])
 
 
+
+class TsetmcFingerprintDedupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="iranstock-tsetmc-fingerprint-")
+        self.db = UserBotDatabase(Path(self.temp.name) / "user-bot.sqlite3")
+        self.db.initialize()
+        self.db.upsert_user(user_id=70101, chat_id=70101)
+        self.db.add_symbol(user_id=70101, ins_code="ins-fp-folad", symbol="فولاد")
+        self.db.upsert_user(user_id=70102, chat_id=70102)
+        self.db.add_symbol(user_id=70102, ins_code="ins-fp-tasico", symbol="تاصیکو")
+        self.db.upsert_user(user_id=70103, chat_id=70103)
+        self.db.add_symbol(user_id=70103, ins_code="ins-fp-femeli", symbol="فملی")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_changed_provider_id_and_expanded_ticker_set_do_not_duplicate_notice(self):
+        published = future_market_time(60)
+        event_epoch = published.timestamp()
+
+        first = self.db.enqueue_market_message_for_symbols(
+            external_id="provider-id-100",
+            symbols=["فولاد"],
+            ins_codes=["ins-fp-folad"],
+            title="اطلاعیه جدید",
+            body="متن اطلاعیه شرکت ك",
+            published_at="1405/10/08 11:33:26",
+            published_epoch=event_epoch,
+        )
+        self.assertEqual(first, (True, 1))
+
+        # New API ID, normalized Arabic/Persian characters, and a newly
+        # subscribed ticker: reuse the old row and only queue the new recipient.
+        repeated = self.db.enqueue_market_message_for_symbols(
+            external_id="provider-id-random-999",
+            symbols=["فولاد", "تاصیکو"],
+            ins_codes=["ins-fp-folad", "ins-fp-tasico"],
+            title="اطلاعیه جديد",
+            body="متن اطلاعیه شرکت ک",
+            published_at="1405/10/08 11:33:26",
+            published_epoch=event_epoch,
+        )
+        self.assertEqual(repeated, (False, 1))
+
+        # Same time/content but a disjoint ticker set must not collapse into
+        # the previous notice.
+        distinct = self.db.enqueue_market_message_for_symbols(
+            external_id="provider-id-1000",
+            symbols=["فملی"],
+            ins_codes=["ins-fp-femeli"],
+            title="اطلاعیه جدید",
+            body="متن اطلاعیه شرکت ك",
+            published_at="1405/10/08 11:33:26",
+            published_epoch=event_epoch,
+        )
+        self.assertEqual(distinct, (True, 1))
+
+        with self.db.connect() as con:
+            messages = con.execute(
+                "SELECT external_id,symbol FROM user_bot_messages WHERE source='tsetmc' ORDER BY id"
+            ).fetchall()
+            deliveries = con.execute(
+                "SELECT telegram_user_id FROM user_bot_deliveries ORDER BY telegram_user_id"
+            ).fetchall()
+
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(all(str(row["external_id"]).startswith("tsetmc-fp:v1:") for row in messages))
+        self.assertEqual(messages[0]["symbol"], "فولاد، تاصیکو")
+        self.assertEqual(messages[1]["symbol"], "فملی")
+        self.assertEqual(
+            {int(row["telegram_user_id"]) for row in deliveries},
+            {70101, 70102, 70103},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
