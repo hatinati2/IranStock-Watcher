@@ -238,6 +238,9 @@ class UserBotDatabase:
                     UNIQUE(source, external_id)
                 );
 
+                CREATE INDEX IF NOT EXISTS idx_user_bot_messages_source_published
+                    ON user_bot_messages(source, published_epoch);
+
                 CREATE TABLE IF NOT EXISTS user_bot_deliveries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     message_id INTEGER NOT NULL,
