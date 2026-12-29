@@ -4,6 +4,7 @@ This database is deliberately separate from the manager's existing iranstock.db.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -47,8 +48,71 @@ def _normalized_tsetmc_content(value) -> str:
         "‌": "",
         "‍": "",
         "\ufeff": "",
+        "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+        "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+        "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+        "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
     }))
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _tsetmc_symbol_values(value) -> list[str]:
+    """Split one or many displayed ticker names while preserving their labels."""
+    raw_values = value if isinstance(value, (list, tuple, set)) else [value]
+    result = []
+    seen = set()
+    for raw in raw_values:
+        for part in re.split(r"[,،;؛]", str(raw or "")):
+            display = part.strip()
+            key = _normalized_symbol_key(display)
+            if display and key and key not in seen:
+                seen.add(key)
+                result.append(display)
+    return result
+
+
+def _tsetmc_symbols_compatible(left, right) -> bool:
+    """Allow exact ticker sets or a legacy per-symbol row contained in a global set."""
+    left_keys = {_normalized_symbol_key(item) for item in _tsetmc_symbol_values(left)}
+    right_keys = {_normalized_symbol_key(item) for item in _tsetmc_symbol_values(right)}
+    left_keys.discard("")
+    right_keys.discard("")
+    return bool(left_keys and right_keys and (
+        left_keys.issubset(right_keys) or right_keys.issubset(left_keys)
+    ))
+
+
+def tsetmc_message_fingerprint(
+    published_epoch: float | None,
+    symbols,
+    title: str,
+    body: str = "",
+) -> str:
+    """Stable identity for a TSETMC notice, independent of provider-generated IDs."""
+    try:
+        timestamp = int(round(float(published_epoch)))
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if timestamp <= 0:
+        return ""
+
+    symbol_keys = sorted({
+        _normalized_symbol_key(item)
+        for item in _tsetmc_symbol_values(symbols)
+        if _normalized_symbol_key(item)
+    })
+    normalized_title = _normalized_tsetmc_content(title)
+    normalized_body = _normalized_tsetmc_content(body)
+    if not symbol_keys or not normalized_title:
+        return ""
+
+    payload = json.dumps(
+        [1, timestamp, symbol_keys, normalized_title, normalized_body],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return "tsetmc-fp:v1:" + digest
 
 
 def _redact_log_value(value):
@@ -624,18 +688,24 @@ class UserBotDatabase:
         message_title = str(title)[:1000]
         message_body = str(body)[:3000]
         event_epoch = float(published_epoch) if published_epoch is not None else None
+        stored_external_id = (
+            tsetmc_message_fingerprint(
+                event_epoch, [symbol], message_title, message_body
+            )
+            if source == "tsetmc" else ""
+        ) or str(external_id)
         with self.connect() as con:
             if source == "tsetmc" and event_epoch is not None:
-                # The TSETMC message ID is not a stable content identity. The
-                # same notice may reappear with a new ID; compare its instrument,
-                # near-identical publication second, normalized title and body.
+                # Reuse pre-fingerprint rows from older releases. A precise
+                # publication second, instrument code and normalized content
+                # protect against provider ID churn without merging nearby notices.
                 candidates = con.execute(
                     """SELECT title,body
                        FROM user_bot_messages
                        WHERE source='tsetmc'
                          AND ins_code=?
-                         AND published_epoch BETWEEN ? AND ?""",
-                    (message_ins_code, event_epoch - 2, event_epoch + 2),
+                         AND CAST(published_epoch AS INTEGER)=?""",
+                    (message_ins_code, int(round(event_epoch))),
                 ).fetchall()
                 normalized_title = _normalized_tsetmc_content(message_title)
                 normalized_body = _normalized_tsetmc_content(message_body)
@@ -651,7 +721,7 @@ class UserBotDatabase:
                    (source,external_id,ins_code,symbol,title,body,published_at,url,published_epoch,created_at)
                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    source, str(external_id), message_ins_code, str(symbol)[:64],
+                    source, stored_external_id, message_ins_code, str(symbol)[:64],
                     message_title, message_body, str(published_at)[:64],
                     str(url)[:1000],
                     event_epoch,
@@ -743,26 +813,31 @@ class UserBotDatabase:
         message_title = str(title)[:1000]
         message_body = str(body)[:3000]
         event_epoch = float(published_epoch) if published_epoch is not None else None
-        symbol_text = "، ".join(display_symbols)[:64]
+        symbol_text = "، ".join(display_symbols)[:256]
+        stable_external_id = tsetmc_message_fingerprint(
+            event_epoch, display_symbols, message_title, message_body
+        ) or str(external_id)
         inserted_new_message = False
 
         with self.connect() as con:
             existing = con.execute(
-                """SELECT id FROM user_bot_messages
+                """SELECT id,symbol,external_id FROM user_bot_messages
                    WHERE source='tsetmc' AND external_id=? LIMIT 1""",
-                (str(external_id),),
+                (stable_external_id,),
             ).fetchone()
 
-            # TSETMC may reissue the same notice under a different ID. Reuse an
-            # exact content match in the same publication window, independent
-            # of the old per-symbol ins_code stored on that row.
+            # Migrate old ID-keyed rows by matching the exact publication
+            # second, normalized title/body and compatible ticker sets. The
+            # subset rule covers old per-symbol rows rediscovered globally,
+            # while disjoint ticker sets remain distinct notices.
             if existing is None and event_epoch is not None:
                 candidates = con.execute(
-                    """SELECT id,title,body FROM user_bot_messages
+                    """SELECT id,symbol,external_id,title,body
+                       FROM user_bot_messages
                        WHERE source='tsetmc'
-                         AND published_epoch BETWEEN ? AND ?
+                         AND CAST(published_epoch AS INTEGER)=?
                        ORDER BY id DESC""",
-                    (event_epoch - 2, event_epoch + 2),
+                    (int(round(event_epoch)),),
                 ).fetchall()
                 normalized_title = _normalized_tsetmc_content(message_title)
                 normalized_body = _normalized_tsetmc_content(message_body)
@@ -771,18 +846,25 @@ class UserBotDatabase:
                         row for row in candidates
                         if _normalized_tsetmc_content(row["title"]) == normalized_title
                         and _normalized_tsetmc_content(row["body"]) == normalized_body
+                        and _tsetmc_symbols_compatible(row["symbol"], display_symbols)
                     ),
                     None,
                 )
 
             if existing is not None:
                 message_id = int(existing["id"])
-                # Keep the display record useful when a previously stored
-                # single-symbol notice is rediscovered in the global feed.
-                con.execute(
-                    "UPDATE user_bot_messages SET symbol=? WHERE id=?",
-                    (symbol_text, message_id),
-                )
+                merged_symbols = _tsetmc_symbol_values(existing["symbol"]) + display_symbols
+                merged_symbol_text = "، ".join(_tsetmc_symbol_values(merged_symbols))[:256]
+                if stable_external_id and existing["external_id"] != stable_external_id:
+                    con.execute(
+                        "UPDATE user_bot_messages SET external_id=?,symbol=? WHERE id=?",
+                        (stable_external_id, merged_symbol_text, message_id),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE user_bot_messages SET symbol=? WHERE id=?",
+                        (merged_symbol_text, message_id),
+                    )
             else:
                 result = con.execute(
                     """INSERT OR IGNORE INTO user_bot_messages
@@ -790,7 +872,7 @@ class UserBotDatabase:
                         published_epoch,created_at)
                        VALUES('tsetmc',?,'global',?,?,?,'','',?,?)""",
                     (
-                        str(external_id),
+                        stable_external_id,
                         symbol_text,
                         message_title,
                         message_body,
@@ -803,16 +885,18 @@ class UserBotDatabase:
                     inserted_new_message = True
                 else:
                     existing = con.execute(
-                        """SELECT id FROM user_bot_messages
+                        """SELECT id,symbol FROM user_bot_messages
                            WHERE source='tsetmc' AND external_id=? LIMIT 1""",
-                        (str(external_id),),
+                        (stable_external_id,),
                     ).fetchone()
                     if existing is None:
                         return False, 0
                     message_id = int(existing["id"])
+                    merged_symbols = _tsetmc_symbol_values(existing["symbol"]) + display_symbols
+                    merged_symbol_text = "، ".join(_tsetmc_symbol_values(merged_symbols))[:256]
                     con.execute(
                         "UPDATE user_bot_messages SET symbol=? WHERE id=?",
-                        (symbol_text, message_id),
+                        (merged_symbol_text, message_id),
                     )
 
             # Fail closed for missing, stale, or implausibly future publication
