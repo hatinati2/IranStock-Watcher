@@ -115,16 +115,37 @@
             </div>
           </section>
 
-          <button class="primary full" type="submit">ذخیره ترتیب، وضعیت منابع و کلید</button>
+          <section class="panel">
+            <div class="config-panel-heading">
+              <h3>کلید مستقل BrsApi · پیام ناظر TSETMC</h3>
+              <span class="user-bot-state {{ 'member' if config.brsapi_observer_key_configured else 'pending' }}">{{ 'ذخیره شده' if config.brsapi_observer_key_configured else 'ثبت نشده' }}</span>
+            </div>
+            <div class="panel-body">
+              <label for="brsapi-observer-api-key">API Key پیام ناظر</label>
+              <input id="brsapi-observer-api-key" name="brsapi_observer_api_key" type="password"
+                     value="" autocomplete="new-password"
+                     placeholder="{{ 'برای حفظ کلید فعلی خالی بگذار' if config.brsapi_observer_key_configured else 'کلید سرویس پیام ناظر را وارد کن' }}" dir="ltr">
+              <small class="note">این کلید از کلید BrsApi کدال مستقل است. پس از ذخیره، پنل شخصی و ربات کاربران در چرخه بعدی پیام‌های ناظر را از فهرست ۲۰۰ پیام آخر این سرویس دریافت می‌کنند. کلید فقط در فایل محافظت‌شده سرور ذخیره می‌شود.</small>
+              {% if config.brsapi_observer_key_configured %}
+                <label class="check-line"><input type="checkbox" name="clear_brsapi_observer_api_key"> حذف کلید مستقل پیام ناظر</label>
+              {% endif %}
+            </div>
+          </section>
+
+          <button class="primary full" type="submit">ذخیره تنظیمات منابع و کلیدها</button>
         </form>
 
         <form method="post" action="{{ url_for('panel.api_providers_test_brsapi') }}" class="inline-form">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <button class="secondary full" type="submit" {% if not config.brsapi_key_configured %}disabled{% endif %}>آزمایش اتصال BrsApi (۱ درخواست)</button>
         </form>
+        <form method="post" action="{{ url_for('panel.api_providers_test_brsapi_observer') }}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="secondary full" type="submit" {% if not config.brsapi_observer_key_configured %}disabled{% endif %}>آزمایش API پیام ناظر BrsApi (۱ درخواست)</button>
+        </form>
         <p class="note config-security-note">
-          آزمایش اتصال یک درخواست واقعی به BrsApi می‌فرستد و از سهمیهٔ روزانه و محدودیت پنج‌دقیقه‌ای حساب کم می‌کند. هنگام ذخیره تنظیمات، هیچ درخواست آزمایشی خودکاری ارسال نمی‌شود.
-          تنظیمات پس از ذخیره در چرخهٔ بعدی بررسی کدال خوانده می‌شوند؛ نیازی به راه‌اندازی مجدد ربات نیست.
+          هر دکمهٔ آزمایش فقط یک درخواست واقعی به همان API می‌فرستد و ممکن است از سهمیهٔ همان سرویس کم کند. هنگام ذخیره تنظیمات، درخواست آزمایشی خودکار ارسال نمی‌شود.
+          کلیدها جداگانه ذخیره می‌شوند: آزمایش کدال فقط کلید کدال و آزمایش پیام ناظر فقط کلید پیام ناظر را استفاده می‌کند. تنظیمات جدید در چرخه بعدی هر جمع‌آورنده خوانده می‌شود و نیازی به راه‌اندازی مجدد سرویس‌ها نیست.
         </p>
       </div>
     </section>
@@ -133,9 +154,9 @@
       <div class="config-panel-heading"><h2>APIهای مستقل پروژه</h2></div>
       <div class="panel-body link-stack">
         <div class="provider-row">
-          <strong>TSETMC · پیام ناظر</strong>
-          <p class="note">دریافت پیام‌های ناظر هر نماد. در حال حاضر منبع عملیاتی این بخش TSETMC است و زنجیرهٔ جایگزین کدال روی آن اعمال نمی‌شود.</p>
-          <span class="user-bot-state member">فعال در جمع‌آوری پیام ناظر</span>
+          <strong>BrsApi · پیام ناظر TSETMC</strong>
+          <p class="note">در صورت ثبت کلید مستقل پیام ناظر، منبع دریافت پیام ناظر برای پنل شخصی و ربات کاربران همین API است؛ در غیر این صورت هر بخش از مسیر مستقیم فعلی خودش استفاده می‌کند. دریافت تغییر وضعیت نمادها همچنان مستقل و مستقیم از TSETMC انجام می‌شود.</p>
+          <span class="user-bot-state {{ 'member' if config.brsapi_observer_key_configured else 'pending' }}">{{ 'کلید ثبت شده؛ فعال در چرخه بعدی' if config.brsapi_observer_key_configured else 'کلید ثبت نشده؛ مسیر مستقیم TSETMC' }}</span>
         </div>
         <div class="provider-row">
           <strong>TSETMC · جست‌وجوی نماد</strong>
