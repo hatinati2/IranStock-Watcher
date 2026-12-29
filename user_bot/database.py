@@ -688,12 +688,10 @@ class UserBotDatabase:
         message_title = str(title)[:1000]
         message_body = str(body)[:3000]
         event_epoch = float(published_epoch) if published_epoch is not None else None
-        stored_external_id = (
-            tsetmc_message_fingerprint(
-                event_epoch, [symbol], message_title, message_body
-            )
-            if source == "tsetmc" else ""
-        ) or str(external_id)
+        # Keep the provider ID for this legacy per-symbol path: older callers
+        # can retry without a publication timestamp. Content/time matching below
+        # handles changed provider IDs whenever a trustworthy timestamp exists.
+        stored_external_id = str(external_id)
         with self.connect() as con:
             if source == "tsetmc" and event_epoch is not None:
                 # Reuse pre-fingerprint rows from older releases. A precise
@@ -704,8 +702,8 @@ class UserBotDatabase:
                        FROM user_bot_messages
                        WHERE source='tsetmc'
                          AND ins_code=?
-                         AND CAST(published_epoch AS INTEGER)=?""",
-                    (message_ins_code, int(round(event_epoch))),
+                         AND published_epoch BETWEEN ? AND ?""",
+                    (message_ins_code, event_epoch - 2, event_epoch + 2),
                 ).fetchall()
                 normalized_title = _normalized_tsetmc_content(message_title)
                 normalized_body = _normalized_tsetmc_content(message_body)
@@ -835,9 +833,9 @@ class UserBotDatabase:
                     """SELECT id,symbol,external_id,title,body
                        FROM user_bot_messages
                        WHERE source='tsetmc'
-                         AND CAST(published_epoch AS INTEGER)=?
+                         AND published_epoch BETWEEN ? AND ?
                        ORDER BY id DESC""",
-                    (int(round(event_epoch)),),
+                    (event_epoch - 2, event_epoch + 2),
                 ).fetchall()
                 normalized_title = _normalized_tsetmc_content(message_title)
                 normalized_body = _normalized_tsetmc_content(message_body)
