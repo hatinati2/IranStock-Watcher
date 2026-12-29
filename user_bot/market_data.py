@@ -26,6 +26,7 @@ from user_bot.api_providers import (
     DEFAULT_API_PROVIDERS_PATH,
     DEFAULT_SETTINGS as DEFAULT_API_PROVIDER_SETTINGS,
     brsapi_request_slot,
+    fetch_brsapi_observer_messages,
     read_api_provider_settings,
 )
 
@@ -1045,14 +1046,43 @@ class UserMarketCollector:
             )
             return summary
 
-        # Exactly one TSETMC notice request per poll. There is deliberately no
-        # per-symbol fallback: the global feed is the method being evaluated.
-        payload = self._get_json(
-            f"{TSETMC_API_ROOT}/Msg/GetMsgByFlow/0/{TSETMC_FLOW_LIMIT}"
-        )
-        messages = payload.get("msg", [])
-        if not isinstance(messages, list):
-            raise RuntimeError("TSETMC global message list is invalid.")
+        # Prefer the separately purchased BrsApi observer feed when its key is
+        # configured. The older TSETMC global feed remains a backwards-compatible
+        # fallback for installations that have not configured the new API.
+        try:
+            provider_settings = read_api_provider_settings(
+                self.api_providers_config_path
+            )
+        except Exception as exc:
+            self._log(
+                "WARNING", "tsetmc_collector", "observer_provider_config_unavailable",
+                "direct_fallback", error_type=type(exc).__name__,
+            )
+            provider_settings = {}
+        observer_api_key = str(
+            provider_settings.get("brsapi_observer_api_key", "") or ""
+        ).strip()
+
+        if observer_api_key:
+            messages = fetch_brsapi_observer_messages(
+                observer_api_key,
+                session=self.session,
+                gate_path=self.api_providers_gate_path,
+            )
+            feed_limit = 200
+            summary["provider"] = "brsapi_observer"
+        else:
+            # Exactly one TSETMC notice request per poll. There is deliberately
+            # no per-symbol fallback: this preserves the existing global-feed
+            # behavior until the BrsApi observer key is configured.
+            payload = self._get_json(
+                f"{TSETMC_API_ROOT}/Msg/GetMsgByFlow/0/{TSETMC_FLOW_LIMIT}"
+            )
+            messages = payload.get("msg", [])
+            if not isinstance(messages, list):
+                raise RuntimeError("TSETMC global message list is invalid.")
+            feed_limit = TSETMC_FLOW_LIMIT
+            summary["provider"] = "tsetmc_global"
         if not messages:
             # An empty response is not a trustworthy cursor baseline. Keep the
             # old cursor so the same window can be retried on the next cycle.
@@ -1063,7 +1093,7 @@ class UserMarketCollector:
                 **summary,
             )
             return summary
-        summary["feed_at_limit"] = len(messages) >= TSETMC_FLOW_LIMIT
+        summary["feed_at_limit"] = len(messages) >= feed_limit
 
         previous = self.db.get_state(TSETMC_GLOBAL_MESSAGE_CURSOR_KEY, None)
         if not isinstance(previous, list):
@@ -1106,7 +1136,8 @@ class UserMarketCollector:
                 item.get("tseTitle") or item.get("title") or "پیام جدید ناظر"
             ).strip()[:1000]
             body = str(
-                item.get("tseDesc") or item.get("content") or item.get("desc") or ""
+                item.get("tseDesc") or item.get("content") or item.get("desc")
+                or item.get("message") or ""
             ).strip()[:3000]
             searchable_text = normalize_symbol(digits_ascii(title + " " + body))
             matched_keys = set()
