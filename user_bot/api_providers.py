@@ -13,6 +13,8 @@ import stat
 import tempfile
 import time
 from contextlib import contextmanager
+
+import requests
 from pathlib import Path
 
 DEFAULT_API_PROVIDERS_PATH = Path(
@@ -22,6 +24,7 @@ DEFAULT_API_PROVIDERS_PATH = Path(
     )
 )
 BRsAPI_CODAL_URL = "https://api.brsapi.ir/Codal/v2/Announcement.php"
+BRsAPI_OBSERVER_URL = "https://api.brsapi.ir/Tsetmc/Exclusive/ObserverMessage.php"
 BRsAPI_MIN_REQUEST_GAP_SECONDS = 0.36
 BRsAPI_REQUEST_GATE_PATH = DEFAULT_API_PROVIDERS_PATH.with_name("brsapi-request-gate.lock")
 
@@ -68,6 +71,7 @@ DEFAULT_SETTINGS = {
         "tsetmc_prepared_global",
     ],
     "brsapi_api_key": "",
+    "brsapi_observer_api_key": "",
     "brsapi_pages_per_cycle": 10,
 }
 
@@ -137,6 +141,66 @@ def brsapi_request_slot(
             os.close(fd)
 
 
+def fetch_brsapi_observer_messages(
+    api_key: str,
+    *,
+    session=None,
+    timeout=(5, 25),
+    gate_path: str | Path | None = None,
+) -> list[dict]:
+    """Fetch the latest market-supervisor messages from the dedicated BrsApi API.
+
+    The API key is sent only as a query parameter and is never included in
+    raised error messages or structured logs.
+    """
+    key = str(api_key or "").strip()
+    if not key:
+        raise RuntimeError("کلید API پیام ناظر BrsApi ثبت نشده است.")
+    client = session or requests
+    request_gate_path = gate_path or BRsAPI_REQUEST_GATE_PATH
+    try:
+        with brsapi_request_slot(
+            request_gate_path,
+            minimum_gap_seconds=BRsAPI_MIN_REQUEST_GAP_SECONDS,
+        ):
+            response = client.get(
+                BRsAPI_OBSERVER_URL,
+                params={"key": key},
+                timeout=timeout,
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/json",
+                },
+            )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            "ارتباط با API پیام ناظر BrsApi برقرار نشد ("
+            + type(exc).__name__ + ")."
+        ) from None
+    except Exception as exc:
+        # Keep secret-bearing request URLs out of error text and logs.
+        if "key" in str(exc).lower() or isinstance(exc, (ValueError, OSError)):
+            raise RuntimeError(
+                "درخواست API پیام ناظر BrsApi ناموفق بود ("
+                + type(exc).__name__ + ")."
+            ) from None
+        raise
+
+    if int(getattr(response, "status_code", 0) or 0) != 200:
+        raise RuntimeError(
+            "API پیام ناظر BrsApi پاسخ HTTP "
+            + str(int(getattr(response, "status_code", 0) or 0))
+            + " برگرداند."
+        )
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        raise RuntimeError("پاسخ API پیام ناظر BrsApi، JSON معتبر نیست.") from None
+    if not isinstance(payload, list):
+        raise RuntimeError("ساختار پاسخ API پیام ناظر BrsApi معتبر نیست.")
+    return [item for item in payload if isinstance(item, dict)]
+
+
 class ApiProviderConfigurationError(ValueError):
     """Raised when API-provider settings are invalid or unsafe."""
 
@@ -192,6 +256,9 @@ def read_api_provider_settings(path: str | Path = DEFAULT_API_PROVIDERS_PATH) ->
     values["codal_order"] = order
     values["codal_enabled"] = enabled
     values["brsapi_api_key"] = _validate_api_key(values.get("brsapi_api_key", ""))
+    values["brsapi_observer_api_key"] = _validate_api_key(
+        values.get("brsapi_observer_api_key", "")
+    )
     try:
         pages_per_cycle = int(values.get("brsapi_pages_per_cycle", 10))
     except (TypeError, ValueError):
@@ -212,6 +279,8 @@ def save_api_provider_settings(
     codal_enabled,
     brsapi_api_key: str = "",
     clear_brsapi_api_key: bool = False,
+    brsapi_observer_api_key: str = "",
+    clear_brsapi_observer_api_key: bool = False,
     brsapi_pages_per_cycle: int | None = None,
 ) -> dict:
     file_path = Path(path)
@@ -231,6 +300,13 @@ def save_api_provider_settings(
         saved_key = previous["brsapi_api_key"]
     if "brsapi_codal" in enabled and not saved_key:
         raise ApiProviderConfigurationError("برای فعال‌کردن BrsApi ابتدا کلید API را وارد کن.")
+    supplied_observer_key = str(brsapi_observer_api_key or "").strip()
+    if clear_brsapi_observer_api_key:
+        saved_observer_key = ""
+    elif supplied_observer_key:
+        saved_observer_key = _validate_api_key(supplied_observer_key)
+    else:
+        saved_observer_key = previous["brsapi_observer_api_key"]
     try:
         pages_per_cycle = (
             previous["brsapi_pages_per_cycle"]
@@ -247,6 +323,7 @@ def save_api_provider_settings(
         "codal_order": order,
         "codal_enabled": enabled,
         "brsapi_api_key": saved_key,
+        "brsapi_observer_api_key": saved_observer_key,
         "brsapi_pages_per_cycle": pages_per_cycle,
     }
     file_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -303,6 +380,7 @@ def public_api_provider_settings(values: dict) -> dict:
     return {
         "providers": providers,
         "brsapi_key_configured": bool(values.get("brsapi_api_key")),
+        "brsapi_observer_key_configured": bool(values.get("brsapi_observer_api_key")),
         "brsapi_pages_per_cycle": int(values.get("brsapi_pages_per_cycle", 10)),
         "codal_enabled_count": len(enabled),
         "config_path": str(DEFAULT_API_PROVIDERS_PATH),
