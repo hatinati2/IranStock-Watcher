@@ -1017,6 +1017,15 @@ def poll_brsapi_observer(settings, watchlist, api_key):
                 message,
             ))
 
+    # Persist every candidate before advancing per-symbol cursors. If a database
+    # write fails, the old cursor remains intact and the next cycle retries the
+    # same API window instead of silently losing an observer notice.
+    candidates.sort(key=lambda item: item[0])
+    for _sort_key, _external_id, matched_symbols, message in candidates:
+        store_tsetmc({"symbol": "، ".join(matched_symbols)}, message, settings)
+        summary["messages_matched"] += 1
+        summary["new_messages"] += 1
+
     for code, state in symbol_states.items():
         state_set(
             state["seen_key"],
@@ -1024,12 +1033,6 @@ def poll_brsapi_observer(settings, watchlist, api_key):
         )
         if history_enabled:
             state_set(state["history_key"], True)
-
-    candidates.sort(key=lambda item: item[0])
-    for _sort_key, _external_id, matched_symbols, message in candidates:
-        store_tsetmc({"symbol": "، ".join(matched_symbols)}, message, settings)
-        summary["messages_matched"] += 1
-        summary["new_messages"] += 1
 
     summary["feed_at_limit"] = len(messages) >= 200
     return summary
