@@ -111,6 +111,9 @@ class UserBot:
         self.tsetmc_state_collector = UserMarketCollector(
             self.db, tsetmc_request_gate=self.tsetmc_request_gate
         )
+        # Only the state-change collector rotates across the TSETMC host/IP
+        # routes. The observer-message and Codal collectors remain unchanged.
+        self.tsetmc_state_collector.enable_tsetmc_state_route_rotation()
         self.codal_collector = UserMarketCollector(
             self.db, tsetmc_request_gate=self.tsetmc_request_gate
         )
@@ -542,6 +545,18 @@ class UserBot:
         request_method = getattr(request, "method", None)
         if request_method:
             details["request_method"] = str(request_method)[:16].upper()
+
+        for attr, detail_name in (
+            ("tsetmc_route", "tsetmc_route"),
+            ("tsetmc_route_ip", "tsetmc_route_ip"),
+            ("tsetmc_route_attempts", "tsetmc_route_attempts"),
+        ):
+            value = getattr(exc, attr, None)
+            if value is not None:
+                details[detail_name] = value
+        routes_tried = getattr(exc, "tsetmc_routes_tried", None)
+        if routes_tried:
+            details["tsetmc_routes_tried"] = routes_tried
 
         if response is None:
             return details
