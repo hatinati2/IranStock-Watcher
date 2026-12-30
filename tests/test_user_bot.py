@@ -19,6 +19,7 @@ from user_bot.market_data import (
     codal_datetime_text,
     jalali_datetime_text,
     TSETMCRequestGate,
+    TSETMCStateRoutingAdapter,
 )
 from user_bot.api_providers import (
     BRsAPI_OBSERVER_URL,
@@ -487,6 +488,164 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(payload, {"instrumentState": []})
         self.assertEqual(session.calls[-1][1]["timeout"], (3.05, 12.0))
         collector.close()
+
+
+    def test_tsetmc_state_route_adapter_pins_ip_and_preserves_host_and_sni(self):
+        import requests
+
+        host = "cdn.tsetmc.com"
+        ip = "86.104.39.108"
+        adapter = TSETMCStateRoutingAdapter()
+        adapter.set_route(("IP-" + ip, ip))
+        prepared = requests.Request(
+            "GET",
+            "https://cdn.tsetmc.com/api/MarketData/GetInstrumentStateTop/500",
+        ).prepare()
+        sentinel = object()
+
+        try:
+            with patch.object(
+                adapter.poolmanager,
+                "connection_from_host",
+                return_value=sentinel,
+            ) as connection_from_host:
+                connection = adapter.get_connection_with_tls_context(
+                    prepared, verify=True, proxies=None, cert=None
+                )
+
+            self.assertIs(connection, sentinel)
+            kwargs = connection_from_host.call_args.kwargs
+            self.assertEqual(kwargs["host"], ip)
+            self.assertEqual(
+                kwargs["pool_kwargs"]["server_hostname"], host
+            )
+            self.assertEqual(
+                kwargs["pool_kwargs"]["assert_hostname"], host
+            )
+            self.assertEqual(prepared.headers["Host"], host)
+            self.assertEqual(
+                adapter.last_route(), ("IP-" + ip, ip)
+            )
+        finally:
+            adapter.close()
+
+    def test_tsetmc_state_route_adapter_offers_domain_and_all_three_ips(self):
+        routes = TSETMCStateRoutingAdapter.routes_in_random_order()
+        self.assertEqual(len(routes), 4)
+        self.assertEqual(set(routes), set(TSETMCStateRoutingAdapter.ROUTES))
+        self.assertEqual(
+            sum(1 for _name, ip in routes if ip is None), 1
+        )
+
+    def test_tsetmc_state_request_retries_once_on_a_different_route(self):
+        import requests
+
+        class RetrySession(FakeMarketSession):
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                if len(self.calls) == 1:
+                    raise requests.ReadTimeout("temporary read timeout")
+                return FakeResponse({"instrumentState": []})
+
+        class FakeRouteAdapter:
+            def __init__(self):
+                self.routes = [
+                    ("IP-212.16.75.245", "212.16.75.245"),
+                    ("DOMAIN-DNS", None),
+                ]
+                self.forced = None
+                self.last = None
+
+            def routes_in_random_order(self):
+                return list(self.routes)
+
+            def set_route(self, route):
+                self.forced = tuple(route)
+                self.last = tuple(route)
+
+            def clear_route(self):
+                self.forced = None
+
+            def last_route(self):
+                return self.last
+
+        session = RetrySession()
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+        adapter = FakeRouteAdapter()
+        collector._tsetmc_state_route_adapter = adapter
+
+        try:
+            payload = collector._get_state_top_json(
+                "https://cdn.tsetmc.com/api/MarketData/GetInstrumentStateTop/500"
+            )
+            self.assertEqual(payload, {"instrumentState": []})
+            self.assertEqual(len(session.calls), 2)
+            self.assertEqual(
+                collector._last_tsetmc_state_request_info,
+                {
+                    "state_request_route": "DOMAIN-DNS",
+                    "state_request_ip": "dns",
+                    "state_request_attempts": 2,
+                    "state_request_fallback_errors": [{
+                        "route": "IP-212.16.75.245",
+                        "ip": "212.16.75.245",
+                        "error_type": "ReadTimeout",
+                    }],
+                },
+            )
+        finally:
+            collector.close()
+
+    def test_tsetmc_state_request_does_not_retry_non_transient_http_error(self):
+        import requests
+
+        class FailSession(FakeMarketSession):
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                response = requests.Response()
+                response.status_code = 404
+                response.url = url
+                response.request = requests.Request("GET", url).prepare()
+                raise requests.HTTPError("not found", response=response)
+
+        class FakeRouteAdapter:
+            def __init__(self):
+                self.routes = [
+                    ("DOMAIN-DNS", None),
+                    ("IP-212.16.75.245", "212.16.75.245"),
+                ]
+                self.forced = None
+                self.last = None
+
+            def routes_in_random_order(self):
+                return list(self.routes)
+
+            def set_route(self, route):
+                self.forced = tuple(route)
+                self.last = tuple(route)
+
+            def clear_route(self):
+                self.forced = None
+
+            def last_route(self):
+                return self.last
+
+        session = FailSession()
+        collector = UserMarketCollector(
+            self.db, session=session, tsetmc_pause_seconds=0
+        )
+        collector._tsetmc_state_route_adapter = FakeRouteAdapter()
+
+        try:
+            with self.assertRaises(requests.HTTPError):
+                collector._get_state_top_json(
+                    "https://cdn.tsetmc.com/api/MarketData/GetInstrumentStateTop/500"
+                )
+            self.assertEqual(len(session.calls), 1)
+        finally:
+            collector.close()
 
     def test_tsetmc_state_worker_runs_independently_and_closes_its_collector(self):
         stop_event = threading.Event()
