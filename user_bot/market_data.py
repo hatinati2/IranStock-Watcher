@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import threading
 import time
@@ -17,6 +18,8 @@ TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 import jdatetime
 import requests
+from requests.adapters import HTTPAdapter
+from requests.utils import select_proxy
 
 from user_bot.database import UserBotDatabase
 from user_bot.api_providers import (
@@ -46,6 +49,106 @@ USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "Chrome/126 Safari/537.36"
 )
+
+
+
+class TSETMCStateRoutingAdapter(HTTPAdapter):
+    """Route only the market-wide state endpoint through the hostname or pinned IPs.
+
+    For pinned-IP routes the URL and TLS hostname remain cdn.tsetmc.com. The
+    TCP connection is directed to the selected IP, while SNI, certificate
+    verification and the HTTP Host header continue to use the original host.
+    """
+
+    ROUTES = (
+        ("DOMAIN-DNS", None),
+        ("IP-212.16.75.245", "212.16.75.245"),
+        ("IP-86.104.39.108", "86.104.39.108"),
+        ("IP-94.182.113.115", "94.182.113.115"),
+    )
+
+    def __init__(self):
+        super().__init__(max_retries=0)
+        self._route_lock = threading.Lock()
+        self._forced_route = None
+        self._last_route = ("DOMAIN-DNS", None)
+
+    @classmethod
+    def routes_in_random_order(cls):
+        routes = list(cls.ROUTES)
+        random.SystemRandom().shuffle(routes)
+        return routes
+
+    def set_route(self, route):
+        with self._route_lock:
+            self._forced_route = tuple(route)
+
+    def clear_route(self):
+        with self._route_lock:
+            self._forced_route = None
+
+    def last_route(self):
+        with self._route_lock:
+            return tuple(self._last_route)
+
+    def get_connection_with_tls_context(
+        self, request, verify, proxies=None, cert=None
+    ):
+        parsed = urllib.parse.urlsplit(request.url)
+        if (
+            parsed.scheme.lower() != "https"
+            or (parsed.hostname or "").lower() != "cdn.tsetmc.com"
+            or parsed.path != "/api/MarketData/GetInstrumentStateTop/500"
+        ):
+            return super().get_connection_with_tls_context(
+                request, verify, proxies=proxies, cert=cert
+            )
+
+        with self._route_lock:
+            route = self._forced_route
+        if route is None:
+            route = random.SystemRandom().choice(self.ROUTES)
+
+        route_name, route_ip = route
+        original_host = parsed.hostname
+        proxy = select_proxy(request.url, proxies)
+
+        # A proxy resolves the destination itself, so client-side IP pinning
+        # cannot be honored. Keep the normal hostname route in that case.
+        if proxy and route_ip:
+            route_name, route_ip = "DOMAIN-DNS-PROXY", None
+
+        with self._route_lock:
+            self._last_route = (route_name, route_ip)
+
+        # Explicit Host is required when the underlying connection pool is
+        # keyed by an IP. It does not change TLS SNI or certificate checking.
+        request.headers["Host"] = original_host
+
+        if route_ip is None:
+            return super().get_connection_with_tls_context(
+                request, verify, proxies=proxies, cert=cert
+            )
+
+        host_params, pool_kwargs = self.build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        host_params = dict(host_params)
+        pool_kwargs = dict(pool_kwargs)
+        host_params["host"] = route_ip
+        pool_kwargs["server_hostname"] = original_host
+        pool_kwargs["assert_hostname"] = original_host
+
+        if proxy:
+            # Defensive fallback; the proxy case above normally takes the
+            # hostname branch, but retain correct behavior if selection changes.
+            return super().get_connection_with_tls_context(
+                request, verify, proxies=proxies, cert=cert
+            )
+
+        return self.poolmanager.connection_from_host(
+            **host_params, pool_kwargs=pool_kwargs
+        )
 
 
 def digits_ascii(value) -> str:
@@ -287,6 +390,8 @@ class UserMarketCollector:
     ):
         self.db = database
         self.session = session or requests.Session()
+        self._tsetmc_state_route_adapter = None
+        self._last_tsetmc_state_request_info = {}
         self.tsetmc_pause_seconds = max(0.0, float(tsetmc_pause_seconds))
         self.codal_pause_seconds = max(1.0, float(codal_pause_seconds))
         self.tsetmc_request_gate = (
@@ -372,6 +477,89 @@ class UserMarketCollector:
         if not isinstance(payload, dict):
             raise RuntimeError("TSETMC returned an invalid response.")
         return payload
+
+
+    def enable_tsetmc_state_route_rotation(self) -> bool:
+        """Enable four-route rotation for this collector's state endpoint only."""
+        if not isinstance(self.session, requests.Session):
+            return False
+        adapter = TSETMCStateRoutingAdapter()
+        self.session.mount("https://cdn.tsetmc.com/", adapter)
+        self._tsetmc_state_route_adapter = adapter
+        return True
+
+    @staticmethod
+    def _is_retryable_tsetmc_state_error(exc) -> bool:
+        if isinstance(exc, requests.exceptions.SSLError):
+            return False
+        if isinstance(exc, requests.exceptions.Timeout):
+            return True
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            return True
+        if isinstance(exc, requests.exceptions.HTTPError):
+            response = getattr(exc, "response", None)
+            return getattr(response, "status_code", None) in {
+                500, 502, 503, 504
+            }
+        return False
+
+    def _get_state_top_json(self, url: str) -> dict:
+        """Try a random state route, then one different route on transient failure."""
+        adapter = self._tsetmc_state_route_adapter
+        self._last_tsetmc_state_request_info = {}
+        if adapter is None:
+            return self._get_json(url)
+
+        route_order = adapter.routes_in_random_order()
+        max_attempts = min(2, len(route_order))
+        failures = []
+
+        for attempt, route in enumerate(route_order[:max_attempts], start=1):
+            adapter.set_route(route)
+            try:
+                payload = self._get_json(url)
+            except requests.RequestException as exc:
+                route_name, route_ip = adapter.last_route()
+                failure = {
+                    "route": route_name,
+                    "ip": route_ip or "dns",
+                    "error_type": type(exc).__name__,
+                }
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", None)
+                if status is not None:
+                    failure["http_status"] = status
+                failures.append(failure)
+
+                try:
+                    exc.tsetmc_route = route_name
+                    exc.tsetmc_route_ip = route_ip or "dns"
+                    exc.tsetmc_route_attempts = attempt
+                    exc.tsetmc_routes_tried = list(failures)
+                except Exception:
+                    pass
+
+                if (
+                    attempt < max_attempts
+                    and self._is_retryable_tsetmc_state_error(exc)
+                ):
+                    continue
+                raise
+            finally:
+                adapter.clear_route()
+
+            route_name, route_ip = adapter.last_route()
+            info = {
+                "state_request_route": route_name,
+                "state_request_ip": route_ip or "dns",
+                "state_request_attempts": attempt,
+            }
+            if failures:
+                info["state_request_fallback_errors"] = failures
+            self._last_tsetmc_state_request_info = info
+            return payload
+
+        raise RuntimeError("TSETMC state endpoint failed without a response.")
 
     @staticmethod
     def _tsetmc_external_id(message: dict) -> str:
@@ -881,9 +1069,10 @@ class UserMarketCollector:
         if not subscribed_by_ins_code:
             return result
 
-        payload = self._get_json(
+        payload = self._get_state_top_json(
             f"{TSETMC_API_ROOT}/MarketData/GetInstrumentStateTop/{TSETMC_STATE_TOP_LIMIT}"
         )
+        result.update(self._last_tsetmc_state_request_info)
         rows = payload.get("instrumentState", [])
         if not isinstance(rows, list):
             raise RuntimeError("TSETMC instrument-state list is invalid.")
