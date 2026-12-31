@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from datetime import date
 
 import jdatetime
 import requests
+
+from user_bot.telegram_api import TelegramAPIError
 
 TSETMC_API_ROOT = "https://cdn.tsetmc.com/api"
 _REQUEST_HEADERS = {
@@ -194,8 +197,11 @@ def build_daily_symbol_report(
         # TSETMC monetary values are in Rials; report in billion Rials.
         return _isolated(_format_number(value / 1_000_000_000, 1, signed=True) + " میلیارد ریال")
 
-    def pct_text(value: float | None) -> str:
-        return _isolated(_format_number(value, 2, signed=True) + "٪") if value is not None else "ناموجود"
+    def pct_text(value: float | None, *, signed: bool = True) -> str:
+        return (
+            _isolated(_format_number(value, 2, signed=signed) + "٪")
+            if value is not None else "ناموجود"
+        )
 
     def volume_text(value: float | None) -> str:
         return _isolated(_format_number(value, 0)) if value is not None else "ناموجود"
@@ -217,10 +223,10 @@ def build_daily_symbol_report(
         _net_direction(net_n, "حقوقی"),
         "━━━━━━━━━━━━━━",
         "💰 ترکیب ارزش معاملات",
-        f"سهم حقیقی از خرید: {pct_text(buy_i_pct)}",
-        f"سهم حقوقی از خرید: {pct_text(buy_n_pct)}",
-        f"سهم حقیقی از فروش: {pct_text(sell_i_pct)}",
-        f"سهم حقوقی از فروش: {pct_text(sell_n_pct)}",
+        f"سهم حقیقی از خرید: {pct_text(buy_i_pct, signed=False)}",
+        f"سهم حقوقی از خرید: {pct_text(buy_n_pct, signed=False)}",
+        f"سهم حقیقی از فروش: {pct_text(sell_i_pct, signed=False)}",
+        f"سهم حقوقی از فروش: {pct_text(sell_n_pct, signed=False)}",
         "━━━━━━━━━━━━━━",
         "👥 میانگین حجم معاملات",
         f"میانگین حجم خرید حقیقی: {volume_text(avg_buy_i_volume)}",
@@ -238,7 +244,7 @@ def build_daily_symbol_report(
         "━━━━━━━━━━━━━━",
         "📦 آمار کل معاملات",
         f"حجم معاملات: {volume_text(total_volume)} سهم",
-        f"ارزش معاملات: {_isolated(_format_number(total_value / 1_000_000_000, 1))} میلیارد ریال",
+        f"ارزش معاملات: {_isolated(_format_number(total_value / 1_000_000_000, 1) + ' میلیارد ریال')}",
     ])
     report = "\n".join(lines)
     if len(report) > 3900:
@@ -255,12 +261,14 @@ class DailySymbolReportWorker:
         telegram_api,
         *,
         request_gate=None,
+        required_channel: str = "",
         session=None,
         max_queue_size: int = 100,
     ):
         self.db = database
         self.api = telegram_api
         self.request_gate = request_gate
+        self.required_channel = str(required_channel or "").strip()
         self.session = session or requests.Session()
         self.session.headers.update(_REQUEST_HEADERS)
         self._queue = queue.Queue(maxsize=max(1, int(max_queue_size)))
@@ -341,8 +349,49 @@ class DailySymbolReportWorker:
             if callable(close):
                 close()
 
+    @staticmethod
+    def _is_blocked_error(exc) -> bool:
+        return bool(
+            isinstance(exc, TelegramAPIError)
+            and exc.error_code == 403
+            and "bot was blocked by the user"
+            in str(exc.description or "").casefold()
+        )
+
+    def _handle_blocked_user(self, task: dict, exc) -> None:
+        if not self._is_blocked_error(exc):
+            return
+        try:
+            self.db.mark_user_blocked(
+                task["user_id"],
+                reason="Telegram 403: bot was blocked by the user.",
+            )
+        except Exception:
+            pass
+
     def _process(self, task: dict):
         try:
+            # Re-check both subscription and channel access when the queued job
+            # is actually executed, not only when the inline button was pressed.
+            still_selected = any(
+                str(item.get("ins_code") or "") == task["ins_code"]
+                for item in self.db.get_user_symbols(task["user_id"])
+            )
+            if not still_selected:
+                self._log(
+                    "INFO", "daily_report_skipped", "symbol_no_longer_selected",
+                    user_id=task["user_id"], symbol=task["symbol"],
+                )
+                return
+            if self.required_channel and not self.db.has_valid_membership(
+                task["user_id"], self.required_channel, time.time()
+            ):
+                self._log(
+                    "WARNING", "daily_report_skipped", "membership_not_valid",
+                    user_id=task["user_id"], symbol=task["symbol"],
+                )
+                return
+
             report = build_daily_symbol_report(
                 self.session,
                 self.request_gate,
@@ -360,13 +409,14 @@ class DailySymbolReportWorker:
                     task["chat_id"],
                     f"تهیه گزارش روزانه {task['symbol']} ناموفق بود. کمی بعد دوباره تلاش کن.",
                 )
-            except Exception:
-                pass
+            except Exception as send_exc:
+                self._handle_blocked_user(task, send_exc)
             return
 
         try:
             self.api.send_message(task["chat_id"], report)
         except Exception as exc:
+            self._handle_blocked_user(task, exc)
             self._log(
                 "ERROR", "daily_report_send_failed", type(exc).__name__,
                 user_id=task["user_id"], symbol=task["symbol"],

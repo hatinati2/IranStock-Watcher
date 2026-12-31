@@ -985,6 +985,81 @@ class UserBotIsolationTests(unittest.TestCase):
         )
         self.assertEqual(self.api.menu_button, {"type": "commands"})
 
+    def test_daily_report_menu_only_lists_current_users_selected_symbols(self):
+        user_id = 10104
+        other_user_id = 20204
+        self.activate_user(user_id, 70)
+        self.db.add_symbol(
+            user_id=user_id, ins_code="ins-own", symbol="فولاد",
+            name="فولاد مبارکه",
+        )
+        self.db.upsert_user(user_id=other_user_id, chat_id=other_user_id)
+        self.db.add_symbol(
+            user_id=other_user_id, ins_code="ins-other", symbol="شستا",
+            name="سرمایه‌گذاری تأمین اجتماعی",
+        )
+
+        self.api.messages.clear()
+        self.api.edits.clear()
+        self.bot._send_main_menu(user_id)
+        menu_markup = self.api.messages[-1][2]
+        menu_callbacks = [
+            button["callback_data"]
+            for row in menu_markup["inline_keyboard"]
+            for button in row
+            if "callback_data" in button
+        ]
+        self.assertIn("dr:list", menu_callbacks)
+
+        class FakeReportWorker:
+            def __init__(self):
+                self.calls = []
+
+            def enqueue(self, **kwargs):
+                self.calls.append(kwargs)
+                return "queued"
+
+        report_worker = FakeReportWorker()
+        self.bot.daily_report_worker = report_worker
+
+        self.press_callback(user_id, 71, "dr:list", message_id=1)
+        report_markup = self.api.edits[-1][3]
+        report_callbacks = [
+            button["callback_data"]
+            for row in report_markup["inline_keyboard"]
+            for button in row
+            if "callback_data" in button
+        ]
+        self.assertIn("dr:s:ins-own", report_callbacks)
+        self.assertNotIn("dr:s:ins-other", report_callbacks)
+        self.assertFalse(any(value.startswith("dr:p:") for value in report_callbacks))
+
+        self.press_callback(user_id, 72, "dr:s:ins-own", message_id=1)
+        self.assertEqual(len(report_worker.calls), 1)
+        self.assertEqual(report_worker.calls[0]["user_id"], user_id)
+        self.assertEqual(report_worker.calls[0]["instrument"]["ins_code"], "ins-own")
+
+        # A guessed callback for a symbol outside this user's own list is rejected.
+        self.press_callback(user_id, 73, "dr:s:ins-other", message_id=1)
+        self.assertEqual(len(report_worker.calls), 1)
+
+    def test_daily_report_list_offers_symbol_addition_only_when_user_has_no_symbols(self):
+        user_id = 10105
+        self.activate_user(user_id, 74)
+        self.api.messages.clear()
+
+        self.bot._send_daily_report_symbol_list(user_id, user_id)
+
+        markup = self.api.messages[-1][2]
+        callbacks = [
+            button.get("callback_data")
+            for row in markup["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("symbols:search", callbacks)
+        self.assertIn("menu:main", callbacks)
+        self.assertEqual(len(callbacks), 2)
+
     def test_symbols_command_shows_saved_user_symbols(self):
         self.activate_user(10101, 21)
         self.db.add_symbol(
