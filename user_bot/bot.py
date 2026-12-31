@@ -1169,6 +1169,13 @@ class UserBot:
             self._clear_symbol_flow(user_id)
             self._send_symbol_list(user_id, chat_id, message_id=message_id)
             return
+        if text == "/dailyreport":
+            message_id = self._symbol_flow_message_id(user_id)
+            self._clear_symbol_flow(user_id)
+            self._send_daily_report_symbol_list(
+                user_id, chat_id, message_id=message_id
+            )
+            return
         if text == "/search":
             self._begin_symbol_search(
                 user_id, chat_id, message_id=self._symbol_flow_message_id(user_id)
@@ -1376,11 +1383,12 @@ class UserBot:
                 {"command": "start", "description": "شروع و منوی اصلی"},
                 {"command": "search", "description": "جستجو و افزودن نماد"},
                 {"command": "symbols", "description": "نمایش نمادهای من"},
+                {"command": "dailyreport", "description": "گزارش روزانه نماد"},
             ])
             self.api.set_chat_menu_button({"type": "commands"})
             self._log(
                 "INFO", "telegram_menu", "commands_registered", "ok",
-                details={"commands": ["start", "search", "symbols"]},
+                details={"commands": ["start", "search", "symbols", "dailyreport"]},
             )
         except Exception as exc:
             # Menu setup must not prevent the polling worker from starting.
