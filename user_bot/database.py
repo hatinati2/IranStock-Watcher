@@ -521,7 +521,9 @@ class UserBotDatabase:
                    FROM user_bot_logs l
                    JOIN user_bot_deliveries d
                      ON l.correlation_id='delivery-' || d.id
-                   WHERE l.component='telegram_delivery'
+                   JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
+                   WHERE u.access_state<>'blocked'
+                     AND l.component='telegram_delivery'
                      AND l.event='delivery_failed' AND l.result='failed'
                      AND l.details_json LIKE '%"telegram_error_code": 403%'
                      AND lower(l.details_json) LIKE '%bot was blocked by the user%'
@@ -530,7 +532,9 @@ class UserBotDatabase:
                    FROM user_bot_logs l
                    JOIN user_bot_manual_broadcast_deliveries d
                      ON l.correlation_id='manual-broadcast-' || d.broadcast_id || '-' || d.id
-                   WHERE l.component='manual_broadcast'
+                   JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
+                   WHERE u.access_state<>'blocked'
+                     AND l.component='manual_broadcast'
                      AND l.event='manual_broadcast_delivery_failed' AND l.result='failed'
                      AND l.details_json LIKE '%"telegram_error_code": 403%'
                      AND lower(l.details_json) LIKE '%bot was blocked by the user%'"""
