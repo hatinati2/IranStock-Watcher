@@ -246,21 +246,129 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(overview["broadcasts"][0]["failed_count"], 0)
         self.assertEqual(overview["broadcasts"][0]["pending_count"], 0)
 
-    def test_manual_broadcast_marks_permanent_telegram_errors_as_failed(self):
+    def test_manual_broadcast_marks_blocked_user_and_suppresses_future_campaigns(self):
         self.db.upsert_user(user_id=81201, chat_id=81201)
         broadcast_id, target_count = self.db.create_manual_unverified_broadcast(
             "پیام آزمایشی"
         )
         self.assertEqual(target_count, 1)
-        self.api.send_error = TelegramAPIError(403, "bot was blocked by the user")
+        self.api.send_error = TelegramAPIError(
+            403, "Forbidden: bot was blocked by the user", method="sendMessage"
+        )
 
         summary = self.bot.dispatch_manual_broadcasts(limit=10)
         self.assertEqual(summary["failed"], 1)
+        self.assertTrue(self.db.is_user_blocked(81201))
+        self.assertEqual(self.db.get_pending_manual_broadcast_deliveries(limit=10), [])
         overview = self.db.get_manual_broadcast_overview()
         self.assertFalse(overview["active"])
         self.assertEqual(overview["broadcasts"][0]["id"], broadcast_id)
         self.assertEqual(overview["broadcasts"][0]["status"], "completed_with_errors")
         self.assertEqual(overview["broadcasts"][0]["failed_count"], 1)
+
+    def test_blocked_user_is_suppressed_until_start_then_delivery_resumes(self):
+        user_id = 81211
+        self.db.upsert_user(user_id=user_id, chat_id=user_id, username="blocked-user")
+        self.db.add_symbol(
+            user_id=user_id, ins_code="ins-blocked", symbol="فولاد", name="فولاد مبارکه"
+        )
+        self.db.record_membership(
+            user_id=user_id,
+            channel_id="@required_channel",
+            member_status="member",
+            is_member=True,
+            valid_until=time.time() + 600,
+        )
+
+        inserted, queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-before-block",
+            ins_code="ins-blocked",
+            symbol="فولاد",
+            title="اطلاعیه پیش از بلاک",
+            published_epoch=time.time() + 30,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 1)
+
+        self.api.send_error = TelegramAPIError(
+            403, "Forbidden: bot was blocked by the user", method="sendMessage"
+        )
+        with self.assertLogs("iranstock_user_bot", level="WARNING") as captured:
+            summary = self.bot.dispatch_pending(limit=10)
+
+        self.assertEqual(summary["skipped"], 1)
+        self.assertEqual(summary["failed"], 0)
+        self.assertIn("recipient_blocked", "\\n".join(captured.output))
+        self.assertTrue(self.db.is_user_blocked(user_id))
+        self.assertEqual(self.db.get_pending_deliveries(limit=10), [])
+        self.assertEqual(
+            [item["symbol"] for item in self.db.get_user_symbols(user_id)],
+            ["فولاد"],
+        )
+        with self.db.connect() as con:
+            status = con.execute(
+                "SELECT status FROM user_bot_deliveries WHERE telegram_user_id=?",
+                (user_id,),
+            ).fetchone()["status"]
+        self.assertEqual(status, "skipped")
+
+        # Both symbol-specific Codal and multi-symbol TSETMC notices must
+        # ignore the blocked account while retaining its subscription.
+        _, codal_queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-while-blocked",
+            ins_code="ins-blocked",
+            symbol="فولاد",
+            title="اطلاعیه هنگام بلاک",
+            published_epoch=time.time() + 60,
+        )
+        self.assertEqual(codal_queued, 0)
+        _, global_queued = self.db.enqueue_market_message_for_symbols(
+            external_id="tsetmc-global-while-blocked",
+            symbols=["فولاد"],
+            ins_codes=["ins-blocked"],
+            title="پیام ناظر هنگام بلاک",
+            body="متن پیام",
+            published_epoch=time.time() + 90,
+        )
+        self.assertEqual(global_queued, 0)
+
+        # A fresh /start after the user unblocks the bot restores normal access.
+        self.api.send_error = None
+        self.assertTrue(self.bot.process_update({
+            "update_id": 90001,
+            "message": {
+                "text": "/start",
+                "chat": {"id": user_id, "type": "private"},
+                "from": {"id": user_id, "username": "blocked-user", "first_name": "Test"},
+            },
+        }))
+        self.assertFalse(self.db.is_user_blocked(user_id))
+        with self.db.connect() as con:
+            access_state = con.execute(
+                "SELECT access_state FROM user_bot_users WHERE telegram_user_id=?",
+                (user_id,),
+            ).fetchone()["access_state"]
+        self.assertEqual(access_state, "active")
+        self.assertEqual(
+            [item["symbol"] for item in self.db.get_user_symbols(user_id)],
+            ["فولاد"],
+        )
+
+        _, resumed_queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-after-start",
+            ins_code="ins-blocked",
+            symbol="فولاد",
+            title="اطلاعیه پس از شروع مجدد",
+            published_epoch=time.time() + 120,
+        )
+        self.assertEqual(resumed_queued, 1)
+        with patch("user_bot.bot.time.sleep"):
+            resumed = self.bot.dispatch_pending(limit=10)
+        self.assertEqual(resumed["sent"], 1)
+        self.assertEqual(self.api.messages[-1][0], user_id)
 
     def test_user_database_uses_wal_for_concurrent_workers(self):
         with self.db.connect() as con:
@@ -1141,6 +1249,7 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(self.db.next_update_offset(), 16)
         self.assertIn("update_skipped_permanent_telegram_error", "\\n".join(captured.output))
         self.assertIn("user=***1515", "\\n".join(captured.output))
+        self.assertTrue(self.db.is_user_blocked(51515))
 
         # A later user must be processed even though Telegram rejected the
         # previous user's outgoing message with a permanent 403.
