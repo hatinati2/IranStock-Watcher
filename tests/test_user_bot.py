@@ -1035,18 +1035,24 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertNotIn("dr:s:ins-other", report_callbacks)
         self.assertFalse(any(value.startswith("dr:p:") for value in report_callbacks))
 
-        with patch.object(self.bot, "_start_daily_report_countdown") as start_timer:
-            self.press_callback(user_id, 72, "dr:s:ins-own", message_id=1)
+        self.press_callback(user_id, 72, "dr:s:ins-own", message_id=1)
         self.assertEqual(len(report_worker.calls), 1)
         self.assertEqual(report_worker.calls[0]["user_id"], user_id)
         self.assertEqual(report_worker.calls[0]["instrument"]["ins_code"], "ins-own")
-        start_timer.assert_called_once_with(user_id, user_id, 1, "فولاد")
+        self.assertIn("درخواست گزارش فولاد ثبت شد", self.api.edits[-1][2])
+        self.assertIn("10 ثانیه", self.api.edits[-1][2])
+        next_callbacks = [
+            button.get("callback_data")
+            for row in self.api.edits[-1][3]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("dr:s:ins-own", next_callbacks)
 
         # A guessed callback for a symbol outside this user's own list is rejected.
         self.press_callback(user_id, 73, "dr:s:ins-other", message_id=1)
         self.assertEqual(len(report_worker.calls), 1)
 
-    def test_daily_report_countdown_restores_symbol_picker_after_ten_seconds(self):
+    def test_daily_report_cooldown_notice_keeps_picker_available_without_timer_thread(self):
         user_id = 10112
         self.activate_user(user_id, 80)
         self.db.add_symbol(
@@ -1055,18 +1061,18 @@ class UserBotIsolationTests(unittest.TestCase):
             symbol="خودرو",
             name="ایران خودرو",
         )
-        self.bot._daily_report_ui_tokens[user_id] = 1
 
-        with patch("user_bot.bot.time.sleep", return_value=None):
-            self.bot._daily_report_countdown_worker(
-                user_id, user_id, 81, "خودرو", 10.0, 1
-            )
+        self.bot._send_daily_report_symbol_list(
+            user_id,
+            user_id,
+            notice="درخواست گزارش خودرو ثبت شد. برای انتخاب نماد بعدی 10 ثانیه صبر کن.",
+        )
 
-        self.assertTrue(any("5 ثانیه" in item[2] for item in self.api.edits))
-        self.assertIn("زمان انتظار تمام شد", self.api.edits[-1][2])
+        text = self.api.messages[-1][1]
+        self.assertIn("10 ثانیه", text)
         callbacks = [
             button.get("callback_data")
-            for row in self.api.edits[-1][3]["inline_keyboard"]
+            for row in self.api.messages[-1][2]["inline_keyboard"]
             for button in row
         ]
         self.assertIn("dr:s:ins-countdown", callbacks)
