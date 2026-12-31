@@ -1260,6 +1260,15 @@ class UserBot:
     def run(self, stop_event=None):
         stop_event = stop_event or _STOP_EVENT
         self.db.initialize()
+        recovered = self.db.recover_blocked_users_from_logs()
+        if recovered["users_recovered"]:
+            self._log(
+                "WARNING",
+                "telegram_delivery",
+                "blocked_users_recovered_from_history",
+                "blocked",
+                details=recovered,
+            )
         try:
             self.api.get_me()
         except Exception as exc:
