@@ -161,6 +161,8 @@ class UserBotDatabase:
                     first_name TEXT NOT NULL DEFAULT '',
                     access_state TEXT NOT NULL DEFAULT 'pending'
                         CHECK(access_state IN ('pending','active','blocked')),
+                    telegram_blocked INTEGER NOT NULL DEFAULT 0
+                        CHECK(telegram_blocked IN (0,1)),
                     created_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 );
@@ -323,6 +325,15 @@ class UserBotDatabase:
             # Existing databases are migrated in place. Legacy queued rows have
             # no trustworthy publication/cutoff metadata, so suppress them
             # rather than replaying months of historical reports.
+            user_columns = {
+                row["name"] for row in con.execute("PRAGMA table_info(user_bot_users)")
+            }
+            if "telegram_blocked" not in user_columns:
+                con.execute(
+                    "ALTER TABLE user_bot_users ADD COLUMN telegram_blocked "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(telegram_blocked IN (0,1))"
+                )
+
             message_columns = {
                 row["name"] for row in con.execute("PRAGMA table_info(user_bot_messages)")
             }
@@ -457,8 +468,8 @@ class UserBotDatabase:
         """Allow a user who has unblocked the bot to resume after /start."""
         with self.connect() as con:
             result = con.execute(
-                """UPDATE user_bot_users SET access_state='pending'
-                   WHERE telegram_user_id=? AND access_state='blocked'""",
+                """UPDATE user_bot_users SET telegram_blocked=0
+                   WHERE telegram_user_id=? AND telegram_blocked=1""",
                 (int(user_id),),
             )
         return result.rowcount == 1
@@ -467,7 +478,7 @@ class UserBotDatabase:
         with self.connect() as con:
             row = con.execute(
                 """SELECT 1 FROM user_bot_users
-                   WHERE telegram_user_id=? AND access_state='blocked'""",
+                   WHERE telegram_user_id=? AND telegram_blocked=1""",
                 (int(user_id),),
             ).fetchone()
         return row is not None
@@ -479,8 +490,8 @@ class UserBotDatabase:
         message = str(reason)[:500]
         with self.connect() as con:
             user_result = con.execute(
-                """UPDATE user_bot_users SET access_state='blocked'
-                   WHERE telegram_user_id=? AND access_state<>'blocked'""",
+                """UPDATE user_bot_users SET telegram_blocked=1
+                   WHERE telegram_user_id=? AND telegram_blocked=0""",
                 (int(user_id),),
             )
             deliveries_result = con.execute(
@@ -522,7 +533,7 @@ class UserBotDatabase:
                    JOIN user_bot_deliveries d
                      ON l.correlation_id='delivery-' || d.id
                    JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
-                   WHERE u.access_state<>'blocked'
+                   WHERE u.telegram_blocked=0
                      AND l.component='telegram_delivery'
                      AND l.event='delivery_failed' AND l.result='failed'
                      AND l.details_json LIKE '%"telegram_error_code": 403%'
@@ -533,7 +544,7 @@ class UserBotDatabase:
                    JOIN user_bot_manual_broadcast_deliveries d
                      ON l.correlation_id='manual-broadcast-' || d.broadcast_id || '-' || d.id
                    JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
-                   WHERE u.access_state<>'blocked'
+                   WHERE u.telegram_blocked=0
                      AND l.component='manual_broadcast'
                      AND l.event='manual_broadcast_delivery_failed' AND l.result='failed'
                      AND l.details_json LIKE '%"telegram_error_code": 403%'
@@ -846,7 +857,7 @@ class UserBotDatabase:
                     """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
                        FROM user_bot_symbols s
                        JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
-                       WHERE u.access_state<>'blocked'"""
+                       WHERE u.access_state<>'blocked' AND u.telegram_blocked=0"""
                 ).fetchall()
                 symbol_key = _normalized_symbol_key(symbol)
                 by_user = {}
@@ -863,7 +874,7 @@ class UserBotDatabase:
                     """SELECT s.telegram_user_id,s.added_at,u.created_at
                        FROM user_bot_symbols s
                        JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
-                       WHERE s.ins_code=? AND u.access_state<>'blocked'""",
+                       WHERE s.ins_code=? AND u.access_state<>'blocked' AND u.telegram_blocked=0""",
                     (str(ins_code),),
                 ).fetchall()
             queued = 0
@@ -1027,7 +1038,7 @@ class UserBotDatabase:
                            FROM user_bot_symbols s
                            JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
                            WHERE s.ins_code IN (""" + placeholders + """)
-                             AND u.access_state<>'blocked'""",
+                             AND u.access_state<>'blocked' AND u.telegram_blocked=0""",
                         chunk,
                     ).fetchall())
             else:
@@ -1037,7 +1048,7 @@ class UserBotDatabase:
                     """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
                        FROM user_bot_symbols s
                        JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
-                       WHERE u.access_state<>'blocked'"""
+                       WHERE u.access_state<>'blocked' AND u.telegram_blocked=0"""
                 ).fetchall()
 
             eligible_by_user = {}
@@ -1080,7 +1091,7 @@ class UserBotDatabase:
                    JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
                    JOIN user_bot_messages m ON m.id=d.message_id
                    WHERE d.status='pending' AND d.next_attempt<=?
-                     AND u.access_state<>'blocked'
+                     AND u.access_state<>'blocked' AND u.telegram_blocked=0
                      AND d.eligible_after>0
                      AND m.published_epoch IS NOT NULL
                      AND m.published_epoch>=d.eligible_after
@@ -1195,7 +1206,7 @@ class UserBotDatabase:
                    LEFT JOIN user_bot_memberships m
                      ON m.telegram_user_id=u.telegram_user_id
                    WHERE COALESCE(m.is_member,0)=0
-                     AND u.access_state<>'blocked'"""
+                     AND u.access_state<>'blocked' AND u.telegram_blocked=0"""
             ).fetchone()
         return int(row["count"] or 0)
 
@@ -1225,7 +1236,7 @@ class UserBotDatabase:
                    LEFT JOIN user_bot_memberships m
                      ON m.telegram_user_id=u.telegram_user_id
                    WHERE COALESCE(m.is_member,0)=0
-                     AND u.access_state<>'blocked'"""
+                     AND u.access_state<>'blocked' AND u.telegram_blocked=0"""
             ).fetchone()
             target_count = int(recipients["count"] or 0)
             if target_count <= 0:
@@ -1246,7 +1257,7 @@ class UserBotDatabase:
                    LEFT JOIN user_bot_memberships m
                      ON m.telegram_user_id=u.telegram_user_id
                    WHERE COALESCE(m.is_member,0)=0
-                     AND u.access_state<>'blocked'
+                     AND u.access_state<>'blocked' AND u.telegram_blocked=0
                    ORDER BY u.telegram_user_id""",
                 (broadcast_id,),
             )
@@ -1266,7 +1277,7 @@ class UserBotDatabase:
                    JOIN user_bot_manual_broadcasts b ON b.id=d.broadcast_id
                    JOIN user_bot_users u ON u.telegram_user_id=d.telegram_user_id
                    WHERE d.status='pending' AND d.next_attempt<=?
-                     AND u.access_state<>'blocked'
+                     AND u.access_state<>'blocked' AND u.telegram_blocked=0
                      AND b.status IN ('queued','sending')
                    ORDER BY d.id LIMIT ?""",
                 (timestamp, max(1, min(int(limit), 50))),
