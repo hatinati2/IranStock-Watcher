@@ -981,6 +981,7 @@ class UserBotIsolationTests(unittest.TestCase):
                 {"command": "start", "description": "شروع و منوی اصلی"},
                 {"command": "search", "description": "جستجو و افزودن نماد"},
                 {"command": "symbols", "description": "نمایش نمادهای من"},
+                {"command": "dailyreport", "description": "گزارش روزانه نماد"},
             ],
         )
         self.assertEqual(self.api.menu_button, {"type": "commands"})
@@ -1076,6 +1077,27 @@ class UserBotIsolationTests(unittest.TestCase):
             any("نمادهای انتخابی شما" in item[1] for item in self.api.messages)
         )
         self.assertTrue(any("فولاد" in item[1] for item in self.api.messages))
+
+    def test_daily_report_command_opens_personal_symbol_picker(self):
+        user_id = 10106
+        self.activate_user(user_id, 25)
+        self.db.add_symbol(
+            user_id=user_id,
+            ins_code="ins-daily-command",
+            symbol="فولاد",
+            name="فولاد مبارکه",
+        )
+        self.api.messages.clear()
+
+        self.send_private_text(user_id, 26, "/dailyreport")
+
+        self.assertIn("📊 گزارش روزانه نماد", self.api.messages[-1][1])
+        callbacks = [
+            button.get("callback_data")
+            for row in self.api.messages[-1][2]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("dr:s:ins-daily-command", callbacks)
 
     def test_membership_gate_accepts_only_verified_member_states(self):
         self.assertTrue(self.bot._is_member({"status": "creator"}))
