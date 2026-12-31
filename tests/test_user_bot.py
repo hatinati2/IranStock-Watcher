@@ -370,6 +370,58 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(resumed["sent"], 1)
         self.assertEqual(self.api.messages[-1][0], user_id)
 
+    def test_recovers_pre_upgrade_blocked_users_from_delivery_logs(self):
+        user_id = 81221
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(
+            user_id=user_id, ins_code="ins-legacy-blocked", symbol="خودرو"
+        )
+        inserted, queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-legacy-blocked",
+            ins_code="ins-legacy-blocked",
+            symbol="خودرو",
+            title="اطلاعیه پیش از ارتقا",
+            published_epoch=time.time() + 30,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 1)
+        delivery = self.db.get_pending_deliveries(limit=1)[0]
+
+        self.db.log(
+            level="ERROR",
+            component="telegram_delivery",
+            event="delivery_failed",
+            result="failed",
+            correlation_id=f"delivery-{delivery['delivery_id']}",
+            user_id=user_id,
+            details={
+                "attempt": 1,
+                "error_type": "TelegramAPIError",
+                "retry_delay_seconds": 0,
+                "telegram_error_code": 403,
+                "telegram_error_description": "Forbidden: bot was blocked by the user",
+                "telegram_method": "sendMessage",
+            },
+        )
+
+        recovered = self.db.recover_blocked_users_from_logs()
+        self.assertEqual(recovered["users_recovered"], 1)
+        self.assertTrue(self.db.is_user_blocked(user_id))
+        self.assertEqual(self.db.get_pending_deliveries(limit=10), [])
+        with self.db.connect() as con:
+            status = con.execute(
+                "SELECT status FROM user_bot_deliveries WHERE telegram_user_id=?",
+                (user_id,),
+            ).fetchone()["status"]
+        self.assertEqual(status, "skipped")
+
+        # Historical evidence is applied only once; later starts do not
+        # repeatedly report the same blocked account as newly recovered.
+        self.assertEqual(
+            self.db.recover_blocked_users_from_logs()["users_recovered"], 0
+        )
+
     def test_user_database_uses_wal_for_concurrent_workers(self):
         with self.db.connect() as con:
             self.assertEqual(
