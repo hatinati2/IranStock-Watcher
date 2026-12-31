@@ -2,6 +2,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import requests
+from unittest.mock import patch
+
+from user_bot.market_data import TSETMCStateRoutingAdapter
 from user_bot.daily_report import (
     DailySymbolReportWorker,
     build_daily_symbol_report,
@@ -116,6 +120,114 @@ class DailySymbolReportTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 2)
         for non_ascii_numeric in "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٬٫−٪":
             self.assertNotIn(non_ascii_numeric, report)
+
+    def test_report_retries_all_four_routes_after_temporary_http_errors(self):
+        routes = list(TSETMCStateRoutingAdapter.ROUTES)
+
+        class FakeRouteAdapter:
+            def __init__(self):
+                self.forced = None
+                self.last = None
+
+            def routes_in_random_order(self):
+                return list(routes)
+
+            def set_route(self, route):
+                self.forced = tuple(route)
+                self.last = tuple(route)
+
+            def clear_route(self):
+                self.forced = None
+
+            def last_route(self):
+                return self.last
+
+        route_adapter = FakeRouteAdapter()
+
+        class RetryMarketSession(FakeMarketSession):
+            def __init__(self):
+                super().__init__()
+                self.price_routes = []
+
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                if "ClosingPrice/GetClosingPriceDailyList/" in url:
+                    self.price_routes.append(route_adapter.forced)
+                    if len(self.price_routes) <= 3:
+                        response = requests.Response()
+                        response.status_code = 503
+                        response.url = url
+                        response.request = requests.Request("GET", url).prepare()
+                        raise requests.HTTPError(
+                            "temporary upstream failure", response=response
+                        )
+                    return FakeResponse({"closingPriceDaily": [dict(PRICE)]})
+                if "ClientType/GetClientTypeHistory/" in url:
+                    return FakeResponse({"clientType": [dict(CLIENTS)]})
+                raise AssertionError("Unexpected URL: " + url)
+
+        session = RetryMarketSession()
+        report = build_daily_symbol_report(
+            session,
+            None,
+            ins_code="46348559193224090",
+            symbol="فولاد",
+            route_adapter=route_adapter,
+        )
+
+        self.assertIn("گزارش ورود و خروج پول", report)
+        self.assertEqual(session.price_routes, routes)
+        self.assertEqual(len(session.calls), 5)
+        self.assertIsNone(route_adapter.forced)
+
+    def test_route_adapter_pins_ip_for_client_type_history_endpoint(self):
+        host = "cdn.tsetmc.com"
+        ip = "86.104.39.108"
+        adapter = TSETMCStateRoutingAdapter()
+        adapter.set_route(("IP-" + ip, ip))
+        prepared = requests.Request(
+            "GET",
+            "https://cdn.tsetmc.com/api/ClientType/GetClientTypeHistory/123",
+        ).prepare()
+        sentinel = object()
+
+        try:
+            with patch.object(
+                adapter.poolmanager,
+                "connection_from_host",
+                return_value=sentinel,
+            ) as connection_from_host:
+                connection = adapter.get_connection_with_tls_context(
+                    prepared, verify=True, proxies=None, cert=None
+                )
+
+            self.assertIs(connection, sentinel)
+            kwargs = connection_from_host.call_args.kwargs
+            self.assertEqual(kwargs["host"], ip)
+            self.assertEqual(kwargs["pool_kwargs"]["server_hostname"], host)
+            self.assertEqual(kwargs["pool_kwargs"]["assert_hostname"], host)
+            self.assertEqual(prepared.headers["Host"], host)
+        finally:
+            adapter.close()
+
+    def test_worker_mounts_four_route_adapter_on_its_own_http_session(self):
+        session = requests.Session()
+        worker = DailySymbolReportWorker(
+            self.db, FakeTelegramAPI(), session=session
+        )
+        try:
+            self.assertIsInstance(worker.route_adapter, TSETMCStateRoutingAdapter)
+            self.assertIs(
+                session.get_adapter("https://cdn.tsetmc.com/api/"),
+                worker.route_adapter,
+            )
+            self.assertEqual(len(worker.route_adapter.ROUTES), 4)
+            self.assertEqual(
+                sum(1 for _name, ip in worker.route_adapter.ROUTES if ip is None),
+                1,
+            )
+        finally:
+            session.close()
 
     def test_report_handles_missing_per_investor_count_without_division_by_zero(self):
         clients = dict(CLIENTS)

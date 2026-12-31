@@ -53,7 +53,7 @@ USER_AGENT = (
 
 
 class TSETMCStateRoutingAdapter(HTTPAdapter):
-    """Route only the market-wide state endpoint through the hostname or pinned IPs.
+    """Route TSETMC API requests through the hostname or one of three pinned IPs.
 
     For pinned-IP routes the URL and TLS hostname remain cdn.tsetmc.com. The
     TCP connection is directed to the selected IP, while SNI, certificate
@@ -98,7 +98,7 @@ class TSETMCStateRoutingAdapter(HTTPAdapter):
         if (
             parsed.scheme.lower() != "https"
             or (parsed.hostname or "").lower() != "cdn.tsetmc.com"
-            or parsed.path != "/api/MarketData/GetInstrumentStateTop/500"
+            or not parsed.path.startswith("/api/")
         ):
             return super().get_connection_with_tls_context(
                 request, verify, proxies=proxies, cert=cert

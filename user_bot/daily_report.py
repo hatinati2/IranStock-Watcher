@@ -14,6 +14,7 @@ import jdatetime
 import requests
 
 from user_bot.telegram_api import TelegramAPIError
+from user_bot.market_data import TSETMCStateRoutingAdapter
 
 TSETMC_API_ROOT = "https://cdn.tsetmc.com/api"
 _REQUEST_HEADERS = {
@@ -86,22 +87,82 @@ def _net_direction(value: float, actor: str) -> str:
     return f"⚪ خالص خرید و فروش {actor} متعادل"
 
 
-def _fetch_rows(session, request_gate, path: str, key: str) -> list[dict]:
+def _is_retryable_tsetmc_error(exc: Exception) -> bool:
+    if isinstance(exc, requests.exceptions.SSLError):
+        return False
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        response = getattr(exc, "response", None)
+        return getattr(response, "status_code", None) in {
+            403, 408, 425, 429, 500, 502, 503, 504
+        }
+    return False
+
+
+def _fetch_rows(
+    session, request_gate, path: str, key: str, *, route_adapter=None
+) -> list[dict]:
+    """Fetch one TSETMC endpoint, failing over across all configured routes."""
     url = f"{TSETMC_API_ROOT}/{path}"
     kwargs = {
         "timeout": (5, 25),
         "headers": _REQUEST_HEADERS,
     }
-    if request_gate is None:
-        response = session.get(url, **kwargs)
-    else:
-        response = request_gate.get(session, url, priority="normal", **kwargs)
-    response.raise_for_status()
-    payload = response.json()
-    rows = payload.get(key) if isinstance(payload, dict) else None
-    if not isinstance(rows, list) or not rows:
-        raise RuntimeError(f"TSETMC returned no {key} rows.")
-    return [row for row in rows if isinstance(row, dict)]
+    routes = (
+        route_adapter.routes_in_random_order()
+        if route_adapter is not None
+        else [None]
+    )
+    failures = []
+
+    for attempt, route in enumerate(routes, start=1):
+        if route_adapter is not None:
+            route_adapter.set_route(route)
+        try:
+            if request_gate is None:
+                response = session.get(url, **kwargs)
+            else:
+                response = request_gate.get(
+                    session, url, priority="normal", **kwargs
+                )
+            response.raise_for_status()
+            payload = response.json()
+        except requests.RequestException as exc:
+            if route_adapter is not None:
+                route_name, route_ip = route_adapter.last_route()
+                failure = {
+                    "route": route_name,
+                    "ip": route_ip or "dns",
+                    "error_type": type(exc).__name__,
+                }
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", None)
+                if status is not None:
+                    failure["http_status"] = status
+                failures.append(failure)
+                try:
+                    exc.tsetmc_routes_tried = list(failures)
+                except Exception:
+                    pass
+
+            if (
+                route_adapter is not None
+                and attempt < len(routes)
+                and _is_retryable_tsetmc_error(exc)
+            ):
+                continue
+            raise
+        finally:
+            if route_adapter is not None:
+                route_adapter.clear_route()
+
+        rows = payload.get(key) if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise RuntimeError(f"TSETMC returned no {key} rows.")
+        return [row for row in rows if isinstance(row, dict)]
+
+    raise RuntimeError("TSETMC routes exhausted without a response.")
 
 
 def build_daily_symbol_report(
@@ -111,6 +172,7 @@ def build_daily_symbol_report(
     ins_code: str,
     symbol: str,
     name: str = "",
+    route_adapter=None,
 ) -> str:
     """Fetch and format one completed trading session using TSETMC data only."""
     from urllib.parse import quote
@@ -121,12 +183,14 @@ def build_daily_symbol_report(
         request_gate,
         f"ClosingPrice/GetClosingPriceDailyList/{safe_code}/45",
         "closingPriceDaily",
+        route_adapter=route_adapter,
     )
     client_rows = _fetch_rows(
         session,
         request_gate,
         f"ClientType/GetClientTypeHistory/{safe_code}",
         "clientType",
+        route_adapter=route_adapter,
     )
 
     prices = {
@@ -268,6 +332,7 @@ class DailySymbolReportWorker:
         request_gate=None,
         required_channel: str = "",
         session=None,
+        route_adapter=None,
         max_queue_size: int = 100,
     ):
         self.db = database
@@ -276,6 +341,10 @@ class DailySymbolReportWorker:
         self.required_channel = str(required_channel or "").strip()
         self.session = session or requests.Session()
         self.session.headers.update(_REQUEST_HEADERS)
+        self.route_adapter = route_adapter
+        if self.route_adapter is None and isinstance(self.session, requests.Session):
+            self.route_adapter = TSETMCStateRoutingAdapter()
+            self.session.mount("https://cdn.tsetmc.com/", self.route_adapter)
         self._queue = queue.Queue(maxsize=max(1, int(max_queue_size)))
         self._pending = set()
         self._lock = threading.Lock()
@@ -309,7 +378,10 @@ class DailySymbolReportWorker:
         )
         return "queued"
 
-    def _log(self, level: str, event: str, result: str, *, user_id: int, symbol: str):
+    def _log(
+        self, level: str, event: str, result: str, *,
+        user_id: int, symbol: str, details: dict | None = None,
+    ):
         try:
             self.db.log(
                 level=level,
@@ -317,7 +389,7 @@ class DailySymbolReportWorker:
                 event=event,
                 result=result,
                 user_id=user_id,
-                details={"symbol": symbol},
+                details={"symbol": symbol, **(details or {})},
             )
         except Exception:
             pass
@@ -403,11 +475,20 @@ class DailySymbolReportWorker:
                 ins_code=task["ins_code"],
                 symbol=task["symbol"],
                 name=task["name"],
+                route_adapter=self.route_adapter,
             )
         except Exception as exc:
+            error_details = {"error_type": type(exc).__name__}
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) is not None:
+                error_details["http_status"] = response.status_code
+            route_failures = getattr(exc, "tsetmc_routes_tried", None)
+            if route_failures:
+                error_details["tsetmc_routes_tried"] = route_failures
             self._log(
                 "WARNING", "daily_report_failed", type(exc).__name__,
                 user_id=task["user_id"], symbol=task["symbol"],
+                details=error_details,
             )
             try:
                 self.api.send_message(
