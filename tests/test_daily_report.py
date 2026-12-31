@@ -210,6 +210,29 @@ class DailySymbolReportTests(unittest.TestCase):
         finally:
             adapter.close()
 
+    def test_route_adapter_prefers_last_successful_route_then_forgets_on_failure(self):
+        adapter = TSETMCStateRoutingAdapter()
+        routes = list(adapter.ROUTES)
+        preferred = routes[2]
+
+        adapter.set_route(preferred)
+        adapter.mark_route_success()
+
+        with patch.object(
+            adapter, "routes_in_random_order",
+            return_value=[routes[0], routes[1], routes[3], preferred],
+        ):
+            self.assertEqual(adapter.routes_with_preferred()[0], preferred)
+
+        adapter.mark_route_failure()
+        with patch.object(
+            adapter, "routes_in_random_order",
+            return_value=[routes[0], routes[1], routes[3], preferred],
+        ):
+            self.assertNotEqual(adapter.routes_with_preferred()[0], preferred)
+
+        adapter.close()
+
     def test_worker_mounts_four_route_adapter_on_its_own_http_session(self):
         session = requests.Session()
         worker = DailySymbolReportWorker(

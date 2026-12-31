@@ -109,11 +109,15 @@ def _fetch_rows(
         "timeout": (5, 25),
         "headers": _REQUEST_HEADERS,
     }
-    routes = (
-        route_adapter.routes_in_random_order()
-        if route_adapter is not None
-        else [None]
-    )
+    if route_adapter is None:
+        routes = [None]
+    else:
+        preferred_order = getattr(route_adapter, "routes_with_preferred", None)
+        routes = (
+            preferred_order()
+            if callable(preferred_order)
+            else route_adapter.routes_in_random_order()
+        )
     failures = []
 
     for attempt, route in enumerate(routes, start=1):
@@ -128,6 +132,10 @@ def _fetch_rows(
                 )
             response.raise_for_status()
             payload = response.json()
+            if route_adapter is not None:
+                mark_success = getattr(route_adapter, "mark_route_success", None)
+                if callable(mark_success):
+                    mark_success()
         except requests.RequestException as exc:
             if route_adapter is not None:
                 route_name, route_ip = route_adapter.last_route()
@@ -141,6 +149,9 @@ def _fetch_rows(
                 if status is not None:
                     failure["http_status"] = status
                 failures.append(failure)
+                mark_failure = getattr(route_adapter, "mark_route_failure", None)
+                if callable(mark_failure):
+                    mark_failure()
                 try:
                     exc.tsetmc_routes_tried = list(failures)
                 except Exception:
@@ -390,6 +401,7 @@ class DailySymbolReportWorker:
                     "ins_code": ins_code,
                     "symbol": symbol,
                     "name": name,
+                    "queued_at_monotonic": now,
                 })
             except queue.Full:
                 return "full"
@@ -471,6 +483,13 @@ class DailySymbolReportWorker:
             pass
 
     def _process(self, task: dict):
+        process_started = time.monotonic()
+        queue_wait_ms = round(
+            max(0.0, process_started - task.get("queued_at_monotonic", process_started))
+            * 1000
+        )
+        report_build_ms = None
+        report_started = None
         try:
             # Re-check both subscription and channel access when the queued job
             # is actually executed, not only when the inline button was pressed.
@@ -493,6 +512,7 @@ class DailySymbolReportWorker:
                 )
                 return
 
+            report_started = time.monotonic()
             report = build_daily_symbol_report(
                 self.session,
                 self.request_gate,
@@ -501,8 +521,15 @@ class DailySymbolReportWorker:
                 name=task["name"],
                 route_adapter=self.route_adapter,
             )
+            report_build_ms = round((time.monotonic() - report_started) * 1000)
         except Exception as exc:
-            error_details = {"error_type": type(exc).__name__}
+            if report_started is not None:
+                report_build_ms = round((time.monotonic() - report_started) * 1000)
+            error_details = {
+                "error_type": type(exc).__name__,
+                "queue_wait_ms": queue_wait_ms,
+                "report_build_ms": report_build_ms,
+            }
             response = getattr(exc, "response", None)
             if getattr(response, "status_code", None) is not None:
                 error_details["http_status"] = response.status_code
@@ -523,17 +550,30 @@ class DailySymbolReportWorker:
                 self._handle_blocked_user(task, send_exc)
             return
 
+        send_started = time.monotonic()
         try:
             self.api.send_message(task["chat_id"], report)
         except Exception as exc:
+            telegram_send_ms = round((time.monotonic() - send_started) * 1000)
             self._handle_blocked_user(task, exc)
             self._log(
                 "ERROR", "daily_report_send_failed", type(exc).__name__,
                 user_id=task["user_id"], symbol=task["symbol"],
+                details={
+                    "queue_wait_ms": queue_wait_ms,
+                    "report_build_ms": report_build_ms,
+                    "telegram_send_ms": telegram_send_ms,
+                },
             )
             return
 
+        telegram_send_ms = round((time.monotonic() - send_started) * 1000)
         self._log(
             "INFO", "daily_report_sent", "ok",
             user_id=task["user_id"], symbol=task["symbol"],
+            details={
+                "queue_wait_ms": queue_wait_ms,
+                "report_build_ms": report_build_ms,
+                "telegram_send_ms": telegram_send_ms,
+            },
         )

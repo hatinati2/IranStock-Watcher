@@ -72,6 +72,7 @@ class TSETMCStateRoutingAdapter(HTTPAdapter):
         self._route_lock = threading.Lock()
         self._forced_route = None
         self._last_route = ("DOMAIN-DNS", None)
+        self._preferred_route = None
 
     @classmethod
     def routes_in_random_order(cls):
@@ -79,9 +80,37 @@ class TSETMCStateRoutingAdapter(HTTPAdapter):
         random.SystemRandom().shuffle(routes)
         return routes
 
+    def routes_with_preferred(self):
+        """Try the last successful route first while retaining random failover."""
+        routes = self.routes_in_random_order()
+        with self._route_lock:
+            preferred = self._preferred_route
+        if preferred in routes:
+            routes.remove(preferred)
+            routes.insert(0, preferred)
+        return routes
+
+    def mark_route_success(self):
+        """Remember the actual successful route so its pooled TLS connection can be reused."""
+        route = self.last_route()
+        if route[0] == "DOMAIN-DNS-PROXY":
+            route = ("DOMAIN-DNS", None)
+        with self._route_lock:
+            self._preferred_route = route if route in self.ROUTES else None
+
+    def mark_route_failure(self):
+        """Forget a preferred route when it produces a request failure."""
+        route = self.last_route()
+        if route[0] == "DOMAIN-DNS-PROXY":
+            route = ("DOMAIN-DNS", None)
+        with self._route_lock:
+            if self._preferred_route == route:
+                self._preferred_route = None
+
     def set_route(self, route):
         with self._route_lock:
             self._forced_route = tuple(route)
+            self._last_route = tuple(route)
 
     def clear_route(self):
         with self._route_lock:
