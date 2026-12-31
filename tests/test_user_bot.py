@@ -1035,14 +1035,66 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertNotIn("dr:s:ins-other", report_callbacks)
         self.assertFalse(any(value.startswith("dr:p:") for value in report_callbacks))
 
-        self.press_callback(user_id, 72, "dr:s:ins-own", message_id=1)
+        with patch.object(self.bot, "_start_daily_report_countdown") as start_timer:
+            self.press_callback(user_id, 72, "dr:s:ins-own", message_id=1)
         self.assertEqual(len(report_worker.calls), 1)
         self.assertEqual(report_worker.calls[0]["user_id"], user_id)
         self.assertEqual(report_worker.calls[0]["instrument"]["ins_code"], "ins-own")
+        start_timer.assert_called_once_with(user_id, user_id, 1, "فولاد")
 
         # A guessed callback for a symbol outside this user's own list is rejected.
         self.press_callback(user_id, 73, "dr:s:ins-other", message_id=1)
         self.assertEqual(len(report_worker.calls), 1)
+
+    def test_daily_report_countdown_restores_symbol_picker_after_ten_seconds(self):
+        user_id = 10112
+        self.activate_user(user_id, 80)
+        self.db.add_symbol(
+            user_id=user_id,
+            ins_code="ins-countdown",
+            symbol="خودرو",
+            name="ایران خودرو",
+        )
+        self.bot._daily_report_ui_tokens[user_id] = 1
+
+        with patch("user_bot.bot.time.sleep", return_value=None):
+            self.bot._daily_report_countdown_worker(
+                user_id, user_id, 81, "خودرو", 10.0, 1
+            )
+
+        self.assertTrue(any("5 ثانیه" in item[2] for item in self.api.edits))
+        self.assertIn("زمان انتظار تمام شد", self.api.edits[-1][2])
+        callbacks = [
+            button.get("callback_data")
+            for row in self.api.edits[-1][3]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("dr:s:ins-countdown", callbacks)
+
+    def test_daily_report_cooldown_response_shows_remaining_seconds(self):
+        user_id = 10113
+        self.activate_user(user_id, 82)
+        self.db.add_symbol(
+            user_id=user_id,
+            ins_code="ins-wait",
+            symbol="خودرو",
+            name="ایران خودرو",
+        )
+
+        class CooldownReportWorker:
+            cooldown_seconds = 10
+
+            def enqueue(self, **kwargs):
+                return "cooldown"
+
+            def cooldown_remaining(self, _user_id):
+                return 4.2
+
+        self.bot.daily_report_worker = CooldownReportWorker()
+        self.api.messages.clear()
+        self.press_callback(user_id, 83, "dr:s:ins-wait", message_id=1)
+
+        self.assertIn("5 ثانیه", self.api.messages[-1][1])
 
     def test_daily_report_list_offers_symbol_addition_only_when_user_has_no_symbols(self):
         user_id = 10105
