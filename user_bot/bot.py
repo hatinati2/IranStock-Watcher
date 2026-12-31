@@ -25,6 +25,7 @@ from user_bot.daily_report import DailySymbolReportWorker
 LOGGER = logging.getLogger("iranstock_user_bot")
 MEMBERSHIP_CACHE_SECONDS = 300
 POLL_TIMEOUT_SECONDS = 25
+DAILY_REPORT_COOLDOWN_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class UserBot:
             self.report_api,
             request_gate=self.tsetmc_request_gate,
             required_channel=self.config.required_channel,
+            cooldown_seconds=DAILY_REPORT_COOLDOWN_SECONDS,
         )
         self.tsetmc_collector = UserMarketCollector(
             self.db, tsetmc_request_gate=self.tsetmc_request_gate
@@ -960,9 +962,14 @@ class UserBot:
         )
 
     def _send_daily_report_symbol_list(
-        self, user_id: int, chat_id: int, message_id: int | None = None
+        self,
+        user_id: int,
+        chat_id: int,
+        message_id: int | None = None,
+        *,
+        notice: str = "",
     ):
-        """Show only symbols already selected by this Telegram user."""
+        """Show the saved symbols and an optional cooldown notice."""
         symbols = self.db.get_user_symbols(user_id)
         if not symbols:
             self._send_or_edit_message(
@@ -995,8 +1002,9 @@ class UserBot:
             "callback_data": "menu:main",
         }])
         text = (
-            "📊 گزارش روزانه نماد\n"
-            "یکی از نمادهای فهرست شخصی‌ات را انتخاب کن:"
+            (notice + "\n\n" if notice else "")
+            + "📊 گزارش روزانه نماد\n"
+            + "یکی از نمادهای فهرست شخصی‌ات را انتخاب کن:"
         )
         self._send_or_edit_message(
             chat_id, text, {"inline_keyboard": keyboard}, message_id=message_id
@@ -1272,6 +1280,29 @@ class UserBot:
                 self._send_daily_report_symbol_list(
                     user_id, chat_id, message_id=message_id
                 )
+            elif result == "cooldown":
+                remaining = 0.0
+                remaining_getter = getattr(
+                    self.daily_report_worker, "cooldown_remaining", None
+                )
+                if callable(remaining_getter):
+                    remaining = float(remaining_getter(user_id) or 0.0)
+                wait_seconds = max(1, int(remaining + 0.999))
+                self._send_bot_message(
+                    chat_id,
+                    f"⏳ برای انتخاب نماد بعدی، {wait_seconds} ثانیه دیگر صبر کن.",
+                )
+            elif result == "queued":
+                symbol = instrument.get("symbol") or ins_code
+                self._send_daily_report_symbol_list(
+                    user_id,
+                    chat_id,
+                    message_id=message_id,
+                    notice=(
+                        f"✅ درخواست گزارش {symbol} ثبت شد.\n"
+                        "⏳ برای انتخاب نماد بعدی 10 ثانیه صبر کن."
+                    ),
+                )
             return
         if data == "menu:main":
             self._clear_symbol_flow(user_id)
@@ -1409,6 +1440,7 @@ class UserBot:
                 self.report_api,
                 request_gate=self.tsetmc_request_gate,
                 required_channel=self.config.required_channel,
+                cooldown_seconds=DAILY_REPORT_COOLDOWN_SECONDS,
             )
         workers = [
             threading.Thread(

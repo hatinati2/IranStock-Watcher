@@ -1039,10 +1039,68 @@ class UserBotIsolationTests(unittest.TestCase):
         self.assertEqual(len(report_worker.calls), 1)
         self.assertEqual(report_worker.calls[0]["user_id"], user_id)
         self.assertEqual(report_worker.calls[0]["instrument"]["ins_code"], "ins-own")
+        self.assertIn("درخواست گزارش فولاد ثبت شد", self.api.edits[-1][2])
+        self.assertIn("10 ثانیه", self.api.edits[-1][2])
+        next_callbacks = [
+            button.get("callback_data")
+            for row in self.api.edits[-1][3]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("dr:s:ins-own", next_callbacks)
 
         # A guessed callback for a symbol outside this user's own list is rejected.
         self.press_callback(user_id, 73, "dr:s:ins-other", message_id=1)
         self.assertEqual(len(report_worker.calls), 1)
+
+    def test_daily_report_cooldown_notice_keeps_picker_available_without_timer_thread(self):
+        user_id = 10112
+        self.activate_user(user_id, 80)
+        self.db.add_symbol(
+            user_id=user_id,
+            ins_code="ins-countdown",
+            symbol="خودرو",
+            name="ایران خودرو",
+        )
+
+        self.bot._send_daily_report_symbol_list(
+            user_id,
+            user_id,
+            notice="درخواست گزارش خودرو ثبت شد. برای انتخاب نماد بعدی 10 ثانیه صبر کن.",
+        )
+
+        text = self.api.messages[-1][1]
+        self.assertIn("10 ثانیه", text)
+        callbacks = [
+            button.get("callback_data")
+            for row in self.api.messages[-1][2]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("dr:s:ins-countdown", callbacks)
+
+    def test_daily_report_cooldown_response_shows_remaining_seconds(self):
+        user_id = 10113
+        self.activate_user(user_id, 82)
+        self.db.add_symbol(
+            user_id=user_id,
+            ins_code="ins-wait",
+            symbol="خودرو",
+            name="ایران خودرو",
+        )
+
+        class CooldownReportWorker:
+            cooldown_seconds = 10
+
+            def enqueue(self, **kwargs):
+                return "cooldown"
+
+            def cooldown_remaining(self, _user_id):
+                return 4.2
+
+        self.bot.daily_report_worker = CooldownReportWorker()
+        self.api.messages.clear()
+        self.press_callback(user_id, 83, "dr:s:ins-wait", message_id=1)
+
+        self.assertIn("5 ثانیه", self.api.messages[-1][1])
 
     def test_daily_report_list_offers_symbol_addition_only_when_user_has_no_symbols(self):
         user_id = 10105

@@ -264,6 +264,52 @@ class DailySymbolReportTests(unittest.TestCase):
         self.assertEqual(second, "duplicate")
         self.assertEqual(worker._queue.qsize(), 1)
 
+    def test_worker_applies_ten_second_cooldown_per_user(self):
+        worker = DailySymbolReportWorker(
+            self.db,
+            FakeTelegramAPI(),
+            session=FakeMarketSession(),
+            cooldown_seconds=10,
+        )
+        first_instrument = {
+            "ins_code": "ins-first",
+            "symbol": "خودرو",
+            "name": "ایران خودرو",
+        }
+        next_instrument = {
+            "ins_code": "ins-next",
+            "symbol": "خساپا",
+            "name": "سایپا",
+        }
+
+        first = worker.enqueue(
+            user_id=10111, chat_id=10111, instrument=first_instrument
+        )
+        duplicate = worker.enqueue(
+            user_id=10111, chat_id=10111, instrument=first_instrument
+        )
+        blocked = worker.enqueue(
+            user_id=10111, chat_id=10111, instrument=next_instrument
+        )
+        remaining = worker.cooldown_remaining(10111)
+
+        other_user = worker.enqueue(
+            user_id=20211, chat_id=20211, instrument=next_instrument
+        )
+        worker._last_enqueued_at[10111] -= 10
+        after_wait = worker.enqueue(
+            user_id=10111, chat_id=10111, instrument=next_instrument
+        )
+
+        self.assertEqual(first, "queued")
+        self.assertEqual(duplicate, "duplicate")
+        self.assertEqual(blocked, "cooldown")
+        self.assertGreater(remaining, 0)
+        self.assertLessEqual(remaining, 10)
+        self.assertEqual(other_user, "queued")
+        self.assertEqual(after_wait, "queued")
+        self.assertEqual(worker._queue.qsize(), 3)
+
     def test_worker_rechecks_user_symbol_subscription_before_fetch(self):
         self.db.upsert_user(user_id=10102, chat_id=10102)
         self.db.add_symbol(

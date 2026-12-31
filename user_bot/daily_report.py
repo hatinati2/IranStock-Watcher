@@ -334,6 +334,7 @@ class DailySymbolReportWorker:
         session=None,
         route_adapter=None,
         max_queue_size: int = 100,
+        cooldown_seconds: float = 10.0,
     ):
         self.db = database
         self.api = telegram_api
@@ -348,6 +349,19 @@ class DailySymbolReportWorker:
         self._queue = queue.Queue(maxsize=max(1, int(max_queue_size)))
         self._pending = set()
         self._lock = threading.Lock()
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._last_enqueued_at = {}
+
+    def cooldown_remaining(self, user_id: int) -> float:
+        """Return the per-user delay remaining before another report can queue."""
+        with self._lock:
+            last_enqueued = self._last_enqueued_at.get(int(user_id))
+            if last_enqueued is None or self.cooldown_seconds <= 0:
+                return 0.0
+            return max(
+                0.0,
+                self.cooldown_seconds - (time.monotonic() - last_enqueued),
+            )
 
     def enqueue(self, *, user_id: int, chat_id: int, instrument: dict) -> str:
         ins_code = str(instrument.get("ins_code") or "").strip()
@@ -356,13 +370,22 @@ class DailySymbolReportWorker:
         if not ins_code or not symbol:
             return "invalid"
 
-        key = (int(user_id), ins_code)
+        user_id = int(user_id)
+        key = (user_id, ins_code)
+        now = time.monotonic()
         with self._lock:
             if key in self._pending:
                 return "duplicate"
+            last_enqueued = self._last_enqueued_at.get(user_id)
+            if (
+                last_enqueued is not None
+                and self.cooldown_seconds > 0
+                and now - last_enqueued < self.cooldown_seconds
+            ):
+                return "cooldown"
             try:
                 self._queue.put_nowait({
-                    "user_id": int(user_id),
+                    "user_id": user_id,
                     "chat_id": int(chat_id),
                     "ins_code": ins_code,
                     "symbol": symbol,
@@ -371,6 +394,7 @@ class DailySymbolReportWorker:
             except queue.Full:
                 return "full"
             self._pending.add(key)
+            self._last_enqueued_at[user_id] = now
 
         self._log(
             "INFO", "daily_report_queued", "queued",
