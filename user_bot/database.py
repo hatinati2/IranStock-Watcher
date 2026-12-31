@@ -513,6 +513,44 @@ class UserBotDatabase:
             "manual_deliveries_failed": max(0, manual_result.rowcount),
         }
 
+    def recover_blocked_users_from_logs(self) -> dict:
+        """Restore blocked-recipient state from pre-upgrade Telegram 403 logs."""
+        with self.connect() as con:
+            rows = con.execute(
+                """SELECT DISTINCT d.telegram_user_id
+                   FROM user_bot_logs l
+                   JOIN user_bot_deliveries d
+                     ON l.correlation_id='delivery-' || d.id
+                   WHERE l.component='telegram_delivery'
+                     AND l.event='delivery_failed' AND l.result='failed'
+                     AND l.details_json LIKE '%"telegram_error_code": 403%'
+                     AND lower(l.details_json) LIKE '%bot was blocked by the user%'
+                   UNION
+                   SELECT DISTINCT d.telegram_user_id
+                   FROM user_bot_logs l
+                   JOIN user_bot_manual_broadcast_deliveries d
+                     ON l.correlation_id='manual-broadcast-' || d.broadcast_id || '-' || d.id
+                   WHERE l.component='manual_broadcast'
+                     AND l.event='manual_broadcast_delivery_failed' AND l.result='failed'
+                     AND l.details_json LIKE '%"telegram_error_code": 403%'
+                     AND lower(l.details_json) LIKE '%bot was blocked by the user%'"""
+            ).fetchall()
+
+        totals = {
+            "users_recovered": 0,
+            "pending_deliveries_skipped": 0,
+            "manual_deliveries_failed": 0,
+        }
+        for row in rows:
+            result = self.mark_user_blocked(
+                int(row["telegram_user_id"]),
+                reason="Historical Telegram 403: bot was blocked by the user.",
+            )
+            totals["users_recovered"] += 1
+            totals["pending_deliveries_skipped"] += result["pending_deliveries_skipped"]
+            totals["manual_deliveries_failed"] += result["manual_deliveries_failed"]
+        return totals
+
     def record_membership(
         self,
         *,
