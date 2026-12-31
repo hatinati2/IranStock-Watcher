@@ -34,13 +34,18 @@ def _number(row: dict, key: str) -> float:
         return 0.0
 
 
-def _fa_digits(value: str) -> str:
-    return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+def _ascii_digits(value: str) -> str:
+    return str(value).translate(
+        str.maketrans(
+            "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+            "01234567890123456789",
+        )
+    )
 
 
 def _format_number(value: float, decimals: int = 2, *, signed: bool = False) -> str:
     text = f"{value:+,.{decimals}f}" if signed else f"{value:,.{decimals}f}"
-    return _fa_digits(text.replace(",", "٬").replace(".", "٫").replace("-", "−"))
+    return _ascii_digits(text)
 
 
 def _isolated(value: str) -> str:
@@ -68,7 +73,7 @@ def _jalali_date(value: int) -> str:
     if len(raw) != 8:
         raise ValueError("TSETMC returned an invalid trading date.")
     gregorian = date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
-    return _fa_digits(
+    return _ascii_digits(
         jdatetime.date.fromgregorian(date=gregorian).strftime("%Y/%m/%d")
     )
 
@@ -199,7 +204,7 @@ def build_daily_symbol_report(
 
     def pct_text(value: float | None, *, signed: bool = True) -> str:
         return (
-            _isolated(_format_number(value, 2, signed=signed) + "٪")
+            _isolated(_format_number(value, 2, signed=signed) + "%")
             if value is not None else "ناموجود"
         )
 
