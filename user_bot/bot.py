@@ -1096,7 +1096,6 @@ class UserBot:
             self._clear_symbol_flow(user_id)
             self._log("INFO", "bot_updates", "start_received", "accepted", user_id=user_id, correlation_id=correlation_id)
             if self._has_access(user_id):
-                self.db.set_access_state(user_id, "active")
                 self._send_main_menu(chat_id)
             else:
                 self._send_membership_prompt(chat_id)
