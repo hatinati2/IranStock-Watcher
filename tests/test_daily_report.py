@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 import requests
+from unittest.mock import patch
 
 from user_bot.market_data import TSETMCStateRoutingAdapter
 from user_bot.daily_report import (
@@ -191,7 +192,7 @@ class DailySymbolReportTests(unittest.TestCase):
         sentinel = object()
 
         try:
-            with unittest.mock.patch.object(
+            with patch.object(
                 adapter.poolmanager,
                 "connection_from_host",
                 return_value=sentinel,
