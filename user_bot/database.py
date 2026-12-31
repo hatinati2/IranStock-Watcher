@@ -1026,7 +1026,7 @@ class UserBotDatabase:
                         """SELECT s.telegram_user_id,s.symbol,s.added_at,u.created_at
                            FROM user_bot_symbols s
                            JOIN user_bot_users u ON u.telegram_user_id=s.telegram_user_id
-                           WHERE s.ins_code IN (""" + placeholders + ")
+                           WHERE s.ins_code IN (""" + placeholders + """)
                              AND u.access_state<>'blocked'""",
                         chunk,
                     ).fetchall())
