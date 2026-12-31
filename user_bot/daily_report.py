@@ -197,8 +197,11 @@ def build_daily_symbol_report(
         # TSETMC monetary values are in Rials; report in billion Rials.
         return _isolated(_format_number(value / 1_000_000_000, 1, signed=True) + " میلیارد ریال")
 
-    def pct_text(value: float | None) -> str:
-        return _isolated(_format_number(value, 2, signed=True) + "٪") if value is not None else "ناموجود"
+    def pct_text(value: float | None, *, signed: bool = True) -> str:
+        return (
+            _isolated(_format_number(value, 2, signed=signed) + "٪")
+            if value is not None else "ناموجود"
+        )
 
     def volume_text(value: float | None) -> str:
         return _isolated(_format_number(value, 0)) if value is not None else "ناموجود"
@@ -220,10 +223,10 @@ def build_daily_symbol_report(
         _net_direction(net_n, "حقوقی"),
         "━━━━━━━━━━━━━━",
         "💰 ترکیب ارزش معاملات",
-        f"سهم حقیقی از خرید: {pct_text(buy_i_pct)}",
-        f"سهم حقوقی از خرید: {pct_text(buy_n_pct)}",
-        f"سهم حقیقی از فروش: {pct_text(sell_i_pct)}",
-        f"سهم حقوقی از فروش: {pct_text(sell_n_pct)}",
+        f"سهم حقیقی از خرید: {pct_text(buy_i_pct, signed=False)}",
+        f"سهم حقوقی از خرید: {pct_text(buy_n_pct, signed=False)}",
+        f"سهم حقیقی از فروش: {pct_text(sell_i_pct, signed=False)}",
+        f"سهم حقوقی از فروش: {pct_text(sell_n_pct, signed=False)}",
         "━━━━━━━━━━━━━━",
         "👥 میانگین حجم معاملات",
         f"میانگین حجم خرید حقیقی: {volume_text(avg_buy_i_volume)}",
