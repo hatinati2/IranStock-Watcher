@@ -203,6 +203,32 @@ class UserBot:
         return details
 
     @staticmethod
+    def _is_user_blocked_error(exc) -> bool:
+        """Return true only for Telegram's explicit user-blocked-bot response."""
+        return bool(
+            isinstance(exc, TelegramAPIError)
+            and exc.error_code == 403
+            and "bot was blocked by the user"
+            in str(exc.description or "").casefold()
+        )
+
+    def _mark_user_blocked(self, user_id: int, correlation_id: str = "") -> dict:
+        result = self.db.mark_user_blocked(
+            user_id,
+            reason="Telegram 403: bot was blocked by the user.",
+        )
+        self._log(
+            "WARNING",
+            "telegram_delivery",
+            "recipient_blocked",
+            "blocked",
+            user_id=user_id,
+            correlation_id=correlation_id,
+            details=result,
+        )
+        return result
+
+    @staticmethod
     def _is_member(member: dict) -> bool:
         status = str(member.get("status", "")).lower()
         if status in {"creator", "administrator", "member"}:
@@ -357,6 +383,12 @@ class UserBot:
             user_id = int(item["telegram_user_id"])
             correlation_id = f"delivery-{item['delivery_id']}"
 
+            # A previous delivery in this same batch may have just blocked
+            # this recipient and suppressed all of their queued rows.
+            if self.db.is_user_blocked(user_id):
+                summary["skipped"] += 1
+                continue
+
             if not self._has_access(user_id):
                 membership = self.refresh_membership(
                     user_id,
@@ -398,6 +430,10 @@ class UserBot:
                 # Prevent a recovered queue from becoming a Telegram burst.
                 time.sleep(0.7)
             except Exception as exc:
+                if self._is_user_blocked_error(exc):
+                    self._mark_user_blocked(user_id, correlation_id)
+                    summary["skipped"] += 1
+                    continue
                 error_code = exc.error_code if isinstance(exc, TelegramAPIError) else None
                 retry_after = exc.retry_after if isinstance(exc, TelegramAPIError) else None
                 transient = (
@@ -459,12 +495,19 @@ class UserBot:
             user_id = int(item["telegram_user_id"])
             broadcast_id = int(item["broadcast_id"])
             correlation_id = f"manual-broadcast-{broadcast_id}-{delivery_id}"
+            if self.db.is_user_blocked(user_id):
+                summary["failed"] += 1
+                continue
             try:
                 self.delivery_api.send_message(
                     int(item["chat_id"]),
                     str(item["message"]),
                 )
             except Exception as exc:
+                if self._is_user_blocked_error(exc):
+                    self._mark_user_blocked(user_id, correlation_id)
+                    summary["failed"] += 1
+                    continue
                 error_code = exc.error_code if isinstance(exc, TelegramAPIError) else None
                 retry_after = exc.retry_after if isinstance(exc, TelegramAPIError) else None
                 transient = (
@@ -748,6 +791,8 @@ class UserBot:
                 if isinstance(failed_callback, dict) and not sender:
                     sender = failed_callback.get("from") or {}
                 failed_user_id = sender.get("id")
+                if self._is_user_blocked_error(exc) and failed_user_id is not None:
+                    self._mark_user_blocked(int(failed_user_id), correlation_id)
 
                 # Acknowledge this specific update in the local offset store;
                 # a later /start from the same user gets a new update_id.
@@ -1047,9 +1092,11 @@ class UserBot:
         text = str(message.get("text") or "").strip()
 
         if text.startswith("/start"):
+            self.db.restore_user_from_blocked(user_id)
             self._clear_symbol_flow(user_id)
             self._log("INFO", "bot_updates", "start_received", "accepted", user_id=user_id, correlation_id=correlation_id)
             if self._has_access(user_id):
+                self.db.set_access_state(user_id, "active")
                 self._send_main_menu(chat_id)
             else:
                 self._send_membership_prompt(chat_id)
