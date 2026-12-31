@@ -1393,6 +1393,15 @@ class UserBot:
             )
         self._log("INFO", "worker_health", "bot_started", "ok")
         self._initialize_market_collectors()
+        # Preserve compatibility with tests/integrations that replace the
+        # collector initializer while still keeping the report worker isolated.
+        if self.daily_report_worker is None:
+            self.daily_report_worker = DailySymbolReportWorker(
+                self.db,
+                self.report_api,
+                request_gate=self.tsetmc_request_gate,
+                required_channel=self.config.required_channel,
+            )
         workers = [
             threading.Thread(
                 target=self._tsetmc_worker_loop,
