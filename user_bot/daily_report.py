@@ -489,6 +489,7 @@ class DailySymbolReportWorker:
             * 1000
         )
         report_build_ms = None
+        report_started = None
         try:
             # Re-check both subscription and channel access when the queued job
             # is actually executed, not only when the inline button was pressed.
@@ -522,12 +523,13 @@ class DailySymbolReportWorker:
             )
             report_build_ms = round((time.monotonic() - report_started) * 1000)
         except Exception as exc:
+            if report_started is not None:
+                report_build_ms = round((time.monotonic() - report_started) * 1000)
             error_details = {
                 "error_type": type(exc).__name__,
                 "queue_wait_ms": queue_wait_ms,
+                "report_build_ms": report_build_ms,
             }
-            if report_build_ms is not None:
-                error_details["report_build_ms"] = report_build_ms
             response = getattr(exc, "response", None)
             if getattr(response, "status_code", None) is not None:
                 error_details["http_status"] = response.status_code
