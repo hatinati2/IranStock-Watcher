@@ -20,6 +20,7 @@ from user_bot.proxy import TelegramProxyPoolManager
 from user_bot.telegram_api import TelegramAPIError, TelegramBotAPI
 from user_bot.tsetmc import search_symbols as search_tsetmc_symbols
 from user_bot.market_data import TSETMCRequestGate, UserMarketCollector
+from user_bot.daily_report import DailySymbolReportWorker
 
 LOGGER = logging.getLogger("iranstock_user_bot")
 MEMBERSHIP_CACHE_SECONDS = 300
@@ -84,6 +85,7 @@ class UserBot:
         *,
         symbol_search=None,
         delivery_api=None,
+        report_api=None,
     ):
         self.config = config
         self.db = database
@@ -91,12 +93,14 @@ class UserBot:
         # The long-polling client remains on the update thread. A separate
         # client/session handles delivery-worker requests in production.
         self.delivery_api = delivery_api or api
+        self.report_api = report_api or self.delivery_api
         self.symbol_search = symbol_search or search_tsetmc_symbols
         self.market_collector = None
         self.tsetmc_collector = None
         self.tsetmc_state_collector = None
         self.codal_collector = None
         self.tsetmc_request_gate = None
+        self.daily_report_worker = None
         self._running = False
 
     def _initialize_market_collectors(self):
@@ -104,6 +108,12 @@ class UserBot:
         # one gate so the separate workers cannot overload the CDN concurrently.
         self.tsetmc_request_gate = TSETMCRequestGate(
             minimum_interval_seconds=0.35
+        )
+        self.daily_report_worker = DailySymbolReportWorker(
+            self.db,
+            self.report_api,
+            request_gate=self.tsetmc_request_gate,
+            required_channel=self.config.required_channel,
         )
         self.tsetmc_collector = UserMarketCollector(
             self.db, tsetmc_request_gate=self.tsetmc_request_gate
@@ -943,9 +953,53 @@ class UserBot:
                 "inline_keyboard": [
                     [{"text": "🔎 جست‌وجو و افزودن نماد", "callback_data": "symbols:search"}],
                     [{"text": "📋 نمادهای من", "callback_data": "symbols:list"}],
+                    [{"text": "📊 گزارش روزانه نماد", "callback_data": "dr:list"}],
                 ]
             },
             message_id=message_id,
+        )
+
+    def _send_daily_report_symbol_list(
+        self, user_id: int, chat_id: int, message_id: int | None = None
+    ):
+        """Show only symbols already selected by this Telegram user."""
+        symbols = self.db.get_user_symbols(user_id)
+        if not symbols:
+            self._send_or_edit_message(
+                chat_id,
+                "هنوز نمادی انتخاب نکرده‌ای. ابتدا نماد موردنظرت را به فهرست شخصی اضافه کن.",
+                {
+                    "inline_keyboard": [
+                        [{"text": "➕ افزودن نماد", "callback_data": "symbols:search"}],
+                        [{"text": "بازگشت به منو", "callback_data": "menu:main"}],
+                    ]
+                },
+                message_id=message_id,
+            )
+            return
+
+        keyboard = []
+        for item in symbols:
+            ins_code = str(item.get("ins_code") or "").strip()
+            symbol = str(item.get("symbol") or "").strip()
+            callback_data = "dr:s:" + ins_code
+            if not ins_code or not symbol or len(callback_data.encode("utf-8")) > 64:
+                continue
+            keyboard.append([{
+                "text": f"📊 {symbol}"[:60],
+                "callback_data": callback_data,
+            }])
+
+        keyboard.append([{
+            "text": "بازگشت به منو",
+            "callback_data": "menu:main",
+        }])
+        text = (
+            "📊 گزارش روزانه نماد\n"
+            "یکی از نمادهای فهرست شخصی‌ات را انتخاب کن:"
+        )
+        self._send_or_edit_message(
+            chat_id, text, {"inline_keyboard": keyboard}, message_id=message_id
         )
 
     def _send_symbol_list(
@@ -1144,6 +1198,8 @@ class UserBot:
                 callback_hint = (
                     "در حال بررسی عضویت..."
                     if data == "membership:check"
+                    else "در حال آماده‌سازی گزارش..."
+                    if data.startswith("dr:s:")
                     else "در حال پردازش..."
                 )
                 self.api.answer_callback_query(callback_id, text=callback_hint)
@@ -1174,6 +1230,42 @@ class UserBot:
             self._send_membership_prompt(chat_id)
             return
 
+        if data == "dr:list":
+            self._send_daily_report_symbol_list(
+                user_id, chat_id, message_id=message_id
+            )
+            return
+        if data.startswith("dr:s:"):
+            ins_code = data[len("dr:s:"):]
+            instrument = next(
+                (
+                    item for item in self.db.get_user_symbols(user_id)
+                    if str(item.get("ins_code") or "") == ins_code
+                ),
+                None,
+            )
+            if instrument is None:
+                self._send_daily_report_symbol_list(
+                    user_id, chat_id, message_id=message_id
+                )
+                return
+            if self.daily_report_worker is None:
+                self._send_bot_message(
+                    chat_id, "سرویس گزارش در دسترس نیست. کمی بعد دوباره تلاش کن."
+                )
+                return
+            result = self.daily_report_worker.enqueue(
+                user_id=user_id, chat_id=chat_id, instrument=instrument
+            )
+            if result == "full":
+                self._send_bot_message(
+                    chat_id, "صف گزارش‌ها موقتاً شلوغ است. کمی بعد دوباره تلاش کن."
+                )
+            elif result == "invalid":
+                self._send_daily_report_symbol_list(
+                    user_id, chat_id, message_id=message_id
+                )
+            return
         if data == "menu:main":
             self._clear_symbol_flow(user_id)
             self._send_main_menu(chat_id, message_id=message_id)
@@ -1326,6 +1418,12 @@ class UserBot:
                 name="iranstock-userbot-delivery-worker",
                 daemon=True,
             ),
+            threading.Thread(
+                target=self.daily_report_worker.run,
+                args=(stop_event,),
+                name="iranstock-userbot-daily-report-worker",
+                daemon=True,
+            ),
         ]
         started_workers = []
         # Let Telegram's pending-update queue be the source of truth.
@@ -1416,18 +1514,24 @@ def main():
     proxy = TelegramProxyPoolManager(config.telegram_proxy)
     api = None
     delivery_api = None
+    report_api = None
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
     try:
         proxy.start()
         api = TelegramBotAPI(config.token, proxy_pool=proxy)
         delivery_api = TelegramBotAPI(config.token, proxy_pool=proxy)
-        UserBot(config, db, api, delivery_api=delivery_api).run(_STOP_EVENT)
+        report_api = TelegramBotAPI(config.token, proxy_pool=proxy)
+        UserBot(
+            config, db, api, delivery_api=delivery_api, report_api=report_api
+        ).run(_STOP_EVENT)
     finally:
         if api is not None:
             api.close()
         if delivery_api is not None:
             delivery_api.close()
+        if report_api is not None:
+            report_api.close()
         proxy.close()
 
 
