@@ -25,6 +25,7 @@ from user_bot.daily_report import DailySymbolReportWorker
 LOGGER = logging.getLogger("iranstock_user_bot")
 MEMBERSHIP_CACHE_SECONDS = 300
 POLL_TIMEOUT_SECONDS = 25
+DAILY_REPORT_COOLDOWN_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,9 @@ class UserBot:
         self.tsetmc_request_gate = None
         self.daily_report_worker = None
         self._running = False
+        self._stop_event = None
+        self._daily_report_ui_lock = threading.Lock()
+        self._daily_report_ui_tokens = {}
 
     def _initialize_market_collectors(self):
         # Each collector owns its requests.Session. All TSETMC requests share
@@ -114,6 +118,7 @@ class UserBot:
             self.report_api,
             request_gate=self.tsetmc_request_gate,
             required_channel=self.config.required_channel,
+            cooldown_seconds=DAILY_REPORT_COOLDOWN_SECONDS,
         )
         self.tsetmc_collector = UserMarketCollector(
             self.db, tsetmc_request_gate=self.tsetmc_request_gate
@@ -959,8 +964,119 @@ class UserBot:
             message_id=message_id,
         )
 
+    def _daily_report_timer_is_current(self, user_id: int, token: int) -> bool:
+        with self._daily_report_ui_lock:
+            return self._daily_report_ui_tokens.get(int(user_id)) == token
+
+    def _cancel_daily_report_timer(self, user_id: int) -> None:
+        with self._daily_report_ui_lock:
+            user_id = int(user_id)
+            self._daily_report_ui_tokens[user_id] = (
+                self._daily_report_ui_tokens.get(user_id, 0) + 1
+            )
+
+    def _start_daily_report_countdown(
+        self, user_id: int, chat_id: int, message_id: int | None, symbol: str
+    ) -> None:
+        seconds = float(
+            getattr(
+                self.daily_report_worker,
+                "cooldown_seconds",
+                DAILY_REPORT_COOLDOWN_SECONDS,
+            )
+        )
+        if seconds <= 0:
+            return
+        with self._daily_report_ui_lock:
+            token = self._daily_report_ui_tokens.get(int(user_id), 0) + 1
+            self._daily_report_ui_tokens[int(user_id)] = token
+
+        try:
+            result = self._send_or_edit_message(
+                chat_id,
+                (
+                    f"✅ گزارش روزانه {symbol} ثبت شد.\n\n"
+                    f"⏳ تا انتخاب نماد بعدی: {int(seconds)} ثانیه"
+                ),
+                {"inline_keyboard": []},
+                message_id=message_id,
+            )
+        except Exception:
+            LOGGER.warning("Could not display daily-report cooldown timer", exc_info=True)
+            return
+        timer_message_id = (
+            result.get("message_id") if isinstance(result, dict) else None
+        )
+        if timer_message_id is None:
+            timer_message_id = message_id
+
+        thread = threading.Thread(
+            target=self._daily_report_countdown_worker,
+            args=(
+                int(user_id), int(chat_id), timer_message_id,
+                str(symbol), seconds, token,
+            ),
+            name=f"iranstock-daily-report-timer-{int(user_id)}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _daily_report_countdown_worker(
+        self,
+        user_id: int,
+        chat_id: int,
+        message_id: int | None,
+        symbol: str,
+        seconds: float,
+        token: int,
+    ) -> None:
+        stop_event = self._stop_event
+        first_wait = min(5.0, seconds / 2.0)
+        if stop_event is not None:
+            if stop_event.wait(first_wait):
+                return
+        else:
+            time.sleep(first_wait)
+        if not self._daily_report_timer_is_current(user_id, token):
+            return
+
+        remaining = max(1, int(round(seconds - first_wait)))
+        try:
+            self._send_or_edit_message(
+                chat_id,
+                (
+                    f"✅ گزارش روزانه {symbol} ثبت شد.\n\n"
+                    f"⏳ تا انتخاب نماد بعدی: {remaining} ثانیه"
+                ),
+                {"inline_keyboard": []},
+                message_id=message_id,
+            )
+        except Exception:
+            LOGGER.warning("Could not update daily-report countdown", exc_info=True)
+
+        second_wait = max(0.0, seconds - first_wait)
+        if stop_event is not None:
+            if stop_event.wait(second_wait):
+                return
+        elif second_wait:
+            time.sleep(second_wait)
+        if not self._daily_report_timer_is_current(user_id, token):
+            return
+
+        try:
+            self._send_daily_report_symbol_list(
+                user_id, chat_id, message_id=message_id, ready=True
+            )
+        except Exception:
+            LOGGER.warning("Could not restore daily-report symbol list", exc_info=True)
+
     def _send_daily_report_symbol_list(
-        self, user_id: int, chat_id: int, message_id: int | None = None
+        self,
+        user_id: int,
+        chat_id: int,
+        message_id: int | None = None,
+        *,
+        ready: bool = False,
     ):
         """Show only symbols already selected by this Telegram user."""
         symbols = self.db.get_user_symbols(user_id)
@@ -995,8 +1111,9 @@ class UserBot:
             "callback_data": "menu:main",
         }])
         text = (
-            "📊 گزارش روزانه نماد\n"
-            "یکی از نمادهای فهرست شخصی‌ات را انتخاب کن:"
+            ("✅ زمان انتظار تمام شد؛ حالا می‌تونی نماد بعدی رو انتخاب کنی.\n\n" if ready else "")
+            + "📊 گزارش روزانه نماد\n"
+            + "یکی از نمادهای فهرست شخصی‌ات را انتخاب کن:"
         )
         self._send_or_edit_message(
             chat_id, text, {"inline_keyboard": keyboard}, message_id=message_id
@@ -1145,6 +1262,9 @@ class UserBot:
         )
         text = str(message.get("text") or "").strip()
 
+        if text.startswith(("/start", "/menu", "/symbols", "/dailyreport", "/search")):
+            self._cancel_daily_report_timer(user_id)
+
         if text.startswith("/start"):
             self.db.restore_user_from_blocked(user_id)
             self._clear_symbol_flow(user_id)
@@ -1272,6 +1392,22 @@ class UserBot:
                 self._send_daily_report_symbol_list(
                     user_id, chat_id, message_id=message_id
                 )
+            elif result == "cooldown":
+                remaining = 0.0
+                remaining_getter = getattr(
+                    self.daily_report_worker, "cooldown_remaining", None
+                )
+                if callable(remaining_getter):
+                    remaining = float(remaining_getter(user_id) or 0.0)
+                wait_seconds = max(1, int(remaining + 0.999))
+                self._send_bot_message(
+                    chat_id,
+                    f"⏳ برای انتخاب نماد بعدی، {wait_seconds} ثانیه دیگر صبر کن.",
+                )
+            elif result == "queued":
+                self._start_daily_report_countdown(
+                    user_id, chat_id, message_id, instrument.get("symbol") or ins_code
+                )
             return
         if data == "menu:main":
             self._clear_symbol_flow(user_id)
@@ -1357,6 +1493,7 @@ class UserBot:
 
     def run(self, stop_event=None):
         stop_event = stop_event or _STOP_EVENT
+        self._stop_event = stop_event
         self.db.initialize()
         recovered = self.db.recover_blocked_users_from_logs()
         if recovered["users_recovered"]:
@@ -1409,6 +1546,7 @@ class UserBot:
                 self.report_api,
                 request_gate=self.tsetmc_request_gate,
                 required_channel=self.config.required_channel,
+                cooldown_seconds=DAILY_REPORT_COOLDOWN_SECONDS,
             )
         workers = [
             threading.Thread(
