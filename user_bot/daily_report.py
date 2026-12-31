@@ -244,7 +244,7 @@ def build_daily_symbol_report(
         "━━━━━━━━━━━━━━",
         "📦 آمار کل معاملات",
         f"حجم معاملات: {volume_text(total_volume)} سهم",
-        f"ارزش معاملات: {_isolated(_format_number(total_value / 1_000_000_000, 1))} میلیارد ریال",
+        f"ارزش معاملات: {_isolated(_format_number(total_value / 1_000_000_000, 1) + ' میلیارد ریال')}",
     ])
     report = "\n".join(lines)
     if len(report) > 3900:
