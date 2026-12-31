@@ -422,6 +422,49 @@ class UserBotIsolationTests(unittest.TestCase):
             self.db.recover_blocked_users_from_logs()["users_recovered"], 0
         )
 
+    def test_start_does_not_clear_administrative_access_block(self):
+        user_id = 81231
+        self.db.upsert_user(user_id=user_id, chat_id=user_id)
+        self.db.add_symbol(
+            user_id=user_id, ins_code="ins-admin-block", symbol="فملی"
+        )
+        self.db.record_membership(
+            user_id=user_id,
+            channel_id="@required_channel",
+            member_status="member",
+            is_member=True,
+            valid_until=time.time() + 600,
+        )
+        self.db.set_access_state(user_id, "blocked")
+
+        self.assertTrue(self.bot.process_update({
+            "update_id": 90002,
+            "message": {
+                "text": "/start",
+                "chat": {"id": user_id, "type": "private"},
+                "from": {"id": user_id, "username": "admin-blocked"},
+            },
+        }))
+
+        with self.db.connect() as con:
+            access_state = con.execute(
+                "SELECT access_state FROM user_bot_users WHERE telegram_user_id=?",
+                (user_id,),
+            ).fetchone()["access_state"]
+        self.assertEqual(access_state, "blocked")
+        self.assertFalse(self.db.is_user_blocked(user_id))
+
+        inserted, queued = self.db.enqueue_market_message(
+            source="codal",
+            external_id="codal-admin-blocked",
+            ins_code="ins-admin-block",
+            symbol="فملی",
+            title="نباید برای کاربر مسدود مدیریتی صف شود",
+            published_epoch=time.time() + 30,
+        )
+        self.assertTrue(inserted)
+        self.assertEqual(queued, 0)
+
     def test_user_database_uses_wal_for_concurrent_workers(self):
         with self.db.connect() as con:
             self.assertEqual(
